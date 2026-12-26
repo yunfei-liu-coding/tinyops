@@ -166,3 +166,99 @@ def test_sigmoid_gate_mul_non_default_stream(dtype):
     stream.synchronize()
 
     torch.testing.assert_close(y, _reference(x, gate), **TOLERANCES[dtype])
+
+
+QUANT_SHAPES = [(7,), (1023,), (4, 8), (1024, 33), ((1 << 20) + 3,)]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", QUANT_SHAPES, ids=str)
+def test_sigmoid_gate_mul_quant(device, dtype, shape):
+    torch.manual_seed(3)
+    x = (torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    gate = (torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    x_before, gate_before = x.clone(), gate.clone()
+
+    q, scale = tinyops.sigmoid_gate_mul_quant(x, gate)
+
+    assert q.shape == x.shape and q.dtype == torch.int8 and q.device == x.device
+    assert scale.shape == x.shape[:-1] and scale.dtype == torch.float32
+    sep_q, sep_scale = tinyops.quantize_per_token(tinyops.sigmoid_gate_mul(x, gate))
+    torch.testing.assert_close(q, sep_q, rtol=0, atol=0)
+    torch.testing.assert_close(scale, sep_scale, rtol=1e-6, atol=1e-8)
+    torch.testing.assert_close(x, x_before, rtol=0, atol=0)
+    torch.testing.assert_close(gate, gate_before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sigmoid_gate_mul_quant_zero_empty_and_rejects(device):
+    z = torch.zeros((3, 64), dtype=torch.float32, device=device)
+    q, scale = tinyops.sigmoid_gate_mul_quant(z, z)
+    assert torch.all(q == 0) and torch.all(scale == 0)
+
+    empty = torch.empty((0, 64), dtype=torch.float32, device=device)
+    q0, s0 = tinyops.sigmoid_gate_mul_quant(empty, empty)
+    assert q0.shape == (0, 64) and s0.shape == (0,)
+    k0 = torch.empty((2, 0), dtype=torch.float32, device=device)
+    q1, s1 = tinyops.sigmoid_gate_mul_quant(k0, k0)
+    assert q1.shape == (2, 0) and s1.shape == (2,) and torch.all(s1 == 0)
+
+    x = torch.randn(4, 8, dtype=torch.float32, device=device)
+    with pytest.raises(RuntimeError, match="same shape"):
+        tinyops.sigmoid_gate_mul_quant(x, torch.randn(4, 4, device=device))
+    with pytest.raises(RuntimeError, match="same dtype"):
+        tinyops.sigmoid_gate_mul_quant(x, torch.randn(4, 8, dtype=torch.float16, device=device))
+    with pytest.raises(RuntimeError, match="x must be contiguous"):
+        tinyops.sigmoid_gate_mul_quant(x.t(), torch.randn(8, 4, device=device))
+    if CUDA_AVAILABLE and device == "cpu":
+        with pytest.raises(RuntimeError, match="same device"):
+            tinyops.sigmoid_gate_mul_quant(x, torch.randn(4, 8, device="cuda:0"))
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_sigmoid_gate_mul_quant_cuda_graph(dtype):
+    device = torch.device("cuda:0")
+    torch.manual_seed(4)
+    shape = (4, 4096)
+    static_x = (torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    static_gate = (torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            _ = tinyops.sigmoid_gate_mul_quant(static_x, static_gate)
+    torch.cuda.current_stream(device).wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_q, static_scale = tinyops.sigmoid_gate_mul_quant(static_x, static_gate)
+
+    for seed in (5, 6):
+        torch.manual_seed(seed)
+        static_x.copy_((torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype))
+        static_gate.copy_((torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype))
+        graph.replay()
+        ref_q, ref_scale = tinyops.quantize_per_token(
+            tinyops.sigmoid_gate_mul(static_x, static_gate)
+        )
+        torch.testing.assert_close(static_q, ref_q, rtol=0, atol=0)
+        torch.testing.assert_close(static_scale, ref_scale, rtol=1e-6, atol=1e-8)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_sigmoid_gate_mul_quant_non_default_stream(dtype):
+    device = torch.device("cuda:0")
+    torch.manual_seed(7)
+    x = (torch.randn((1024, 1024), dtype=torch.float32, device=device) * 2.0).to(dtype)
+    gate = (torch.randn((1024, 1024), dtype=torch.float32, device=device) * 2.0).to(dtype)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        q, scale = tinyops.sigmoid_gate_mul_quant(x, gate)
+    stream.synchronize()
+    ref_q, ref_scale = tinyops.quantize_per_token(tinyops.sigmoid_gate_mul(x, gate))
+    torch.testing.assert_close(q, ref_q, rtol=0, atol=0)
+    torch.testing.assert_close(scale, ref_scale, rtol=1e-6, atol=1e-8)

@@ -44,10 +44,15 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `gated_activation` | `gated_activation(x, activation="silu") -> y` | 门控激活（`act(gate) * up`，GeGLU 等） | [docs/gated_activation](docs/gated_activation/README.md) |
 | `silu_and_mul` | `silu_and_mul(gate, up) -> y` | 分离输入 SwiGLU | [docs/silu_and_mul](docs/silu_and_mul/README.md) |
 | `sigmoid_gate_mul` | `sigmoid_gate_mul(x, gate) -> y` | Sigmoid 输出门控 | [docs/sigmoid_gate_mul](docs/sigmoid_gate_mul/README.md) |
+| `sigmoid_gate_mul_quant` | `sigmoid_gate_mul_quant(x, gate) -> (q, scale)` | 融合 Sigmoid 门控 + per-token int8 量化 | [docs/sigmoid_gate_mul_quant](docs/sigmoid_gate_mul_quant/README.md) |
 | `gated_residual` | `gated_residual(residual, out, gate) -> y` | 门控残差（支持广播） | [docs/gated_residual](docs/gated_residual/README.md) |
 | `rmsnorm` | `rmsnorm(x, weight, eps=1e-5) -> y` | RMSNorm | [docs/rmsnorm](docs/rmsnorm/README.md) |
 | `gemma_rmsnorm` | `gemma_rmsnorm(x, weight, eps=1e-6) -> y` | Gemma RMSNorm（`1 + weight`） | [docs/gemma_rmsnorm](docs/gemma_rmsnorm/README.md) |
+| `add_gemma_rmsnorm` | `add_gemma_rmsnorm(x, residual, weight, eps=1e-6, inplace=False) -> (residual_out, y)` | 融合残差相加 + Gemma RMSNorm（可选残差原地更新） | [docs/add_gemma_rmsnorm](docs/add_gemma_rmsnorm/README.md) |
+| `gemma_rmsnorm_quant` | `gemma_rmsnorm_quant(x, weight, eps=1e-6) -> (q, scale)` | 融合 Gemma RMSNorm + per-token int8 量化 | [docs/gemma_rmsnorm_quant](docs/gemma_rmsnorm_quant/README.md) |
+| `add_gemma_rmsnorm_quant` | `add_gemma_rmsnorm_quant(x, residual, weight, eps=1e-6, inplace=False) -> (residual_out, q, scale)` | 融合残差相加 + Gemma RMSNorm + per-token int8 量化（可选残差原地更新） | [docs/gemma_rmsnorm_quant](docs/gemma_rmsnorm_quant/README.md) |
 | `rmsnorm_silu_mul` | `rmsnorm_silu_mul(x, gate, weight, eps=1e-6) -> y` | GatedRMSNorm | [docs/rmsnorm_silu_mul](docs/rmsnorm_silu_mul/README.md) |
+| `rmsnorm_silu_mul_quant` | `rmsnorm_silu_mul_quant(x, gate, weight, eps=1e-6) -> (q, scale)` | 融合 GatedRMSNorm + per-token int8 量化（3-D 输入按 token 合并 scale） | [docs/rmsnorm_silu_mul_quant](docs/rmsnorm_silu_mul_quant/README.md) |
 | `l2_norm` | `l2_norm(x, eps=1e-6) -> y` | per-head L2 归一化 | [docs/l2_norm](docs/l2_norm/README.md) |
 | `layernorm` | `layernorm(x, weight, bias, eps=1e-5) -> y` | LayerNorm | [docs/layernorm](docs/layernorm/README.md) |
 | `adarmsnorm` | `adarmsnorm(x, modulation, eps=1e-6) -> (out, gate)` | AdaRMSNorm（`[scale\|shift\|gate]` 调制） | [docs/adarmsnorm](docs/adarmsnorm/README.md) |
@@ -61,7 +66,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `quantize_per_channel` | `quantize_per_channel(w) -> (q, scale)` | 对称 per-channel int8 权重量化 | [docs/quantize](docs/quantize/README.md) |
 | `dequantize` | `dequantize(q, scale, out_dtype=None) -> y` | int8 反量化（per-row / per-tensor scale） | [docs/quantize](docs/quantize/README.md) |
 | `silu_and_mul_quant` | `silu_and_mul_quant(gate, up) -> (q, scale)` | 融合 SwiGLU + per-token int8 量化 | [docs/quantize](docs/quantize/README.md) |
-| `linear_w8a8` | `linear_w8a8(x_q, x_scale, w_q, w_scale, bias=None, out_dtype=None) -> y` | W8A8 int8 GEMM（CUTLASS int8 Tensor Core） | [docs/linear_w8a8](docs/linear_w8a8/README.md) |
+| `linear_w8a8` | `linear_w8a8(x_q, x_scale, w_q, w_scale, bias=None, *, out_dtype=None, out=None) -> y` | W8A8 int8 GEMM（decode dp4a GEMV / CUTLASS int8 Tensor Core + 融合反量化 epilogue；支持预分配 `out`） | [docs/linear_w8a8](docs/linear_w8a8/README.md) |
 | `pack_int4` | `pack_int4(x) -> packed` | AWQ int4 打包（8×4bit → int32） | [docs/awq](docs/awq/README.md) |
 | `unpack_int4` | `unpack_int4(packed) -> x` | AWQ int4 解包 | [docs/awq](docs/awq/README.md) |
 | `quantize_awq_weight` | `quantize_awq_weight(w, group_size=128, symmetric=False) -> (qweight, scales, qzeros)` | 权重 AWQ int4 量化（对称/非对称） | [docs/awq](docs/awq/README.md) |
@@ -70,7 +75,8 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `linear_w4a16` | `linear_w4a16(x, qweight, scales, qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A16 GEMM（实时反量化 + Tensor Core） | [docs/linear_w4a16](docs/linear_w4a16/README.md) |
 | `linear_w4a8` | `linear_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A8 GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/linear_w4a8](docs/linear_w4a8/README.md) |
 | `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal/non-causal attention prefill（padded/ragged） | [docs/attention_prefill](docs/attention_prefill/README.md) |
-| `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None) -> out` | paged KV cache GQA decode attention（split-K） | [docs/attention_decode](docs/attention_decode/README.md) |
+| `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None, *, k_new=None, v_new=None) -> out` | paged KV cache GQA decode attention（split-K；可选当前 token 直读） | [docs/attention_decode](docs/attention_decode/README.md) |
+| `paged_kv_write` | `paged_kv_write(k_cache, v_cache, ks, vs, block_ids, offsets, *, layer_ids=None) -> None` | 多层 K/V 批量 scatter 写入 paged KV cache（单 kernel） | [docs/paged_kv_write](docs/paged_kv_write/README.md) |
 | `patch_embed` | `patch_embed(x, weight, bias=None) -> y` | 视觉 patch embedding（展平 patches / 2-D 图像） | [docs/patch_embed](docs/patch_embed/README.md) |
 | `bilinear_pos_embed` | `bilinear_pos_embed(pos_weight, indices, weights) -> y` | 双线性位置编码 gather | [docs/bilinear_pos_embed](docs/bilinear_pos_embed/README.md) |
 | `masked_scatter` | `masked_scatter(input, mask, source) -> y` | 按行掩码注入 source 行 | [docs/masked_scatter](docs/masked_scatter/README.md) |

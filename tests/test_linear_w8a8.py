@@ -225,3 +225,33 @@ def test_linear_w8a8_non_default_stream():
 
     ref = _ref_linear_w8a8(xq, xs, wq, ws, out_dtype=torch.float16)
     torch.testing.assert_close(y, ref, **TOLERANCES[torch.float16])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(4, 64, 128), (17, 33, 24), (1, 128, 256), (33, 33, 33)], ids=str)
+@pytest.mark.parametrize("out_dtype", OUT_DTYPES, ids=str)
+def test_linear_w8a8_out_param(device, shape, out_dtype):
+    xq, xs, wq, ws = _make_inputs(shape, device, seed=7)
+    ref = tinyops.linear_w8a8(xq, xs, wq, ws, out_dtype=out_dtype)
+    out = torch.full_like(ref, 123.0)
+    y = tinyops.linear_w8a8(xq, xs, wq, ws, out_dtype=out_dtype, out=out)
+    assert y is out
+    torch.testing.assert_close(y, ref, rtol=0, atol=0)
+
+    # out dtype is taken from out when out_dtype is omitted.
+    y2 = tinyops.linear_w8a8(xq, xs, wq, ws, out=out)
+    torch.testing.assert_close(y2, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_linear_w8a8_out_validation(device):
+    xq, xs, wq, ws = _make_inputs((4, 16, 32), device)
+    with pytest.raises(RuntimeError, match="out must have shape"):
+        tinyops.linear_w8a8(xq, xs, wq, ws, out_dtype=torch.float32, out=torch.empty(4, 8, device=device))
+    with pytest.raises(RuntimeError, match="out dtype must match"):
+        tinyops.linear_w8a8(xq, xs, wq, ws, out_dtype=torch.float32, out=torch.empty(4, 16, dtype=torch.float16, device=device))
+    with pytest.raises(RuntimeError, match="out must be contiguous"):
+        tinyops.linear_w8a8(xq, xs, wq, ws, out_dtype=torch.float32, out=torch.empty(16, 4, device=device).t())
+    if CUDA_AVAILABLE and device == "cpu":
+        with pytest.raises(RuntimeError, match="out must be on the same device"):
+            tinyops.linear_w8a8(xq, xs, wq, ws, out_dtype=torch.float32, out=torch.empty(4, 16, device="cuda:0"))

@@ -17,6 +17,7 @@ def linear_w8a8(
     bias: Optional[torch.Tensor] = None,
     *,
     out_dtype: Optional[torch.dtype] = None,
+    out: Optional[torch.Tensor] = None,
     stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """Apply a W8A8 int8 linear projection.
@@ -41,12 +42,16 @@ def linear_w8a8(
     bias : torch.Tensor, optional
         Contiguous ``(N,)`` bias (float32 / float16 / bfloat16), added in fp32.
     out_dtype : torch.dtype, optional
-        Output dtype: float32 (default), float16 or bfloat16.
+        Output dtype: float32 (default), float16 or bfloat16. When ``out`` is
+        given and ``out_dtype`` is ``None``, ``out.dtype`` is used.
+    out : torch.Tensor, optional
+        Preallocated contiguous output tensor of shape
+        ``x_q.shape[:-1] + (N,)``; written in place and returned (no allocation).
 
     Returns
     -------
     torch.Tensor
-        Newly allocated tensor of shape ``x_q.shape[:-1] + (N,)``.
+        Output tensor (newly allocated unless ``out`` is given).
     """
     return call_with_stream(
         stream,
@@ -57,4 +62,5 @@ def linear_w8a8(
         w_scale,
         bias,
         out_dtype,
+        out,
     )

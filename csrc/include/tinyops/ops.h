@@ -77,6 +77,20 @@ torch::Tensor RmsNormSiluMul(const torch::Tensor& x, const torch::Tensor& gate,
                              const torch::Tensor& weight, double eps);
 
 /*!
+ * \brief Fused gated RMSNorm + symmetric per-token int8 quantization:
+ *   (q, scale) = quantize_per_token(rmsnorm_silu_mul(x, gate, weight, eps))
+ * \param x Contiguous tensor (..., H) on CPU or CUDA (float32/float16/bfloat16).
+ * \param gate Contiguous tensor with the same shape, dtype and device as x.
+ * \param weight Contiguous 1-D tensor (H,), same dtype and device as x.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \return A tuple (q, scale): q int8 with x's shape, scale float32 x.shape[:-1].
+ */
+std::tuple<torch::Tensor, torch::Tensor> RmsNormSiluMulQuant(const torch::Tensor& x,
+                                                             const torch::Tensor& gate,
+                                                             const torch::Tensor& weight,
+                                                             double eps);
+
+/*!
  * \brief L2 normalization over the last dimension (per-head, e.g. Qwen3.5 GDN q/k):
  *   y = x * rsqrt(sum(x^2, dim=-1) + eps)
  * \param x Contiguous tensor (..., D) on CPU or CUDA (float32/float16/bfloat16).
@@ -145,6 +159,16 @@ std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
 torch::Tensor SigmoidGateMul(const torch::Tensor& x, const torch::Tensor& gate);
 
 /*!
+ * \brief Fused sigmoid output gating + symmetric per-token int8 quantization:
+ *   (q, scale) = quantize_per_token(sigmoid_gate_mul(x, gate))
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param gate Contiguous tensor with the same shape, dtype and device as x.
+ * \return A tuple (q, scale): q int8 with x's shape, scale float32 x.shape[:-1].
+ */
+std::tuple<torch::Tensor, torch::Tensor> SigmoidGateMulQuant(const torch::Tensor& x,
+                                                             const torch::Tensor& gate);
+
+/*!
  * \brief Gated residual: y = residual + out * gate (like torch.addcmul).
  * \param residual Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
  * \param out Contiguous tensor, same dtype/device as residual, broadcastable with it.
@@ -172,6 +196,52 @@ torch::Tensor RmsNorm(const torch::Tensor& x, const torch::Tensor& weight, doubl
  * \return A newly allocated tensor with the same shape, dtype and device as x.
  */
 torch::Tensor GemmaRmsNorm(const torch::Tensor& x, const torch::Tensor& weight, double eps);
+
+/*!
+ * \brief Fused residual add + Gemma RMSNorm:
+ *   residual_out = (x + residual).to(x.dtype)
+ *   normed       = gemma_rmsnorm(residual_out, weight, eps)
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
+ * \param residual Contiguous tensor with the same shape/dtype/device as x.
+ * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \param inplace When true, ``residual`` is updated in place and returned as
+ *        ``residual_out`` (no residual allocation).
+ * \return A tuple (residual_out, normed), each with x's shape, dtype and device.
+ */
+std::tuple<torch::Tensor, torch::Tensor> AddGemmaRmsNorm(const torch::Tensor& x,
+                                                         const torch::Tensor& residual,
+                                                         const torch::Tensor& weight, double eps,
+                                                         bool inplace);
+
+/*!
+ * \brief Fused Gemma RMSNorm + symmetric per-token int8 quantization:
+ *   (q, scale) = quantize_per_token(gemma_rmsnorm(x, weight, eps))
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
+ * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \return A tuple (q, scale): q int8 with x's shape, scale float32 x.shape[:-1].
+ */
+std::tuple<torch::Tensor, torch::Tensor> GemmaRmsNormQuant(const torch::Tensor& x,
+                                                           const torch::Tensor& weight,
+                                                           double eps);
+
+/*!
+ * \brief Fused residual add + Gemma RMSNorm + per-token int8 quantization:
+ *   residual_out = (x + residual).to(x.dtype)
+ *   (q, scale)   = quantize_per_token(gemma_rmsnorm(residual_out, weight, eps))
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
+ * \param residual Contiguous tensor with the same shape/dtype/device as x.
+ * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \param inplace When true, ``residual`` is updated in place and returned as
+ *        ``residual_out`` (no residual allocation).
+ * \return A tuple (residual_out, q, scale): residual_out has x's shape/dtype,
+ *         q is int8 with x's shape, scale is float32 x.shape[:-1].
+ */
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> AddGemmaRmsNormQuant(
+    const torch::Tensor& x, const torch::Tensor& residual, const torch::Tensor& weight, double eps,
+    bool inplace);
 
 /*!
  * \brief LayerNorm over the last dimension:
@@ -410,17 +480,44 @@ torch::Tensor CuSeqlensFromGrid(const torch::Tensor& grid_thw);
  * sequence b lives in physical block block_table[b, j / block_size] at slot
  * j % block_size. The split ranges are derived from the device seq_lens, so
  * the kernel replays under CUDA Graph with varying lengths.
+ *
+ * When k_new / v_new (B, Hk, D) are given, token seq_lens[b] - 1 is read from
+ * k_new / v_new and the cache is expected to hold only tokens [0, seq_lens[b] - 1);
+ * this lets the current token be written into the cache by a later kernel.
  * \param q Contiguous (B, Hq, D) tensor on CPU or CUDA (float32/float16/bfloat16).
  * \param k_cache,v_cache Contiguous (num_blocks, Hk, block_size, D) tensors,
  *        same dtype/device as q; head_dim in {32, 64, 128, 256}.
  * \param block_table Contiguous int32/int64 (B, max_blocks) physical block ids.
  * \param seq_lens Contiguous int32/int64 (B,) valid KV length per sequence.
  * \param sm_scale Scale applied to q @ k^T before softmax.
+ * \param k_new,v_new Optional contiguous (B, Hk, D) tensors with q's dtype/device.
  * \return A newly allocated tensor with q's shape/dtype/device.
  */
 torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cache,
                               const torch::Tensor& v_cache, const torch::Tensor& block_table,
-                              const torch::Tensor& seq_lens, double sm_scale);
+                              const torch::Tensor& seq_lens, double sm_scale,
+                              const std::optional<torch::Tensor>& k_new,
+                              const std::optional<torch::Tensor>& v_new);
+
+/*!
+ * \brief Scatter-write several layers' K/V tokens into paged KV caches at once.
+ *
+ * For every i and token t::
+ *   phys = block_ids[t]; off = offsets[t]
+ *   k_cache[layer_ids[i], phys, :, off, :] = ks[i][t]
+ *   v_cache[layer_ids[i], phys, :, off, :] = vs[i][t]
+ * All layers are copied by a single kernel launch (K and V together), so a
+ * forward step can defer every full-attention layer's write and flush once.
+ * \param k_cache,v_cache Contiguous (num_layers, num_blocks, Hk, block_size, D)
+ *        tensors on CPU or CUDA (float32/float16/bfloat16), updated in place.
+ * \param ks,vs Lists of contiguous (T, Hk, D) tensors with the cache's dtype/device.
+ * \param layer_ids Cache layer index per ks/vs entry (values in [0, num_layers)).
+ * \param block_ids,offsets Contiguous int32/int64 (T,) per-token write indices.
+ */
+void PagedKvWrite(const torch::Tensor& k_cache, const torch::Tensor& v_cache,
+                  const std::vector<torch::Tensor>& ks, const std::vector<torch::Tensor>& vs,
+                  const std::vector<int64_t>& layer_ids, const torch::Tensor& block_ids,
+                  const torch::Tensor& offsets);
 
 /*!
  * \brief Fused embedding lookup + masked visual-token injection (vision towers).
@@ -529,12 +626,15 @@ std::tuple<torch::Tensor, torch::Tensor> SiluAndMulQuant(const torch::Tensor& ga
  * \param w_scale Contiguous float32 (N,) (per-output-channel) on the same device.
  * \param bias Optional contiguous (N,) float32/float16/bfloat16 tensor.
  * \param out_dtype Optional output dtype (float32 default; float16/bfloat16 allowed).
- * \return A newly allocated tensor of shape x_q.shape[:-1] + (N,) with out_dtype.
+ * \param out Optional preallocated contiguous output tensor with shape
+ *        x_q.shape[:-1] + (N,) and out_dtype's dtype; written in place and returned.
+ * \return The output tensor (newly allocated unless ``out`` is given).
  */
 torch::Tensor LinearW8A8(const torch::Tensor& x_q, const torch::Tensor& x_scale,
                          const torch::Tensor& w_q, const torch::Tensor& w_scale,
                          const std::optional<torch::Tensor>& bias,
-                         const std::optional<at::ScalarType>& out_dtype);
+                         const std::optional<at::ScalarType>& out_dtype,
+                         const std::optional<torch::Tensor>& out);
 
 /*!
  * \brief Pack int8 / uint8 values in [0, 15] into AWQ int4 order.

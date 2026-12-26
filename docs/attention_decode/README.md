@@ -9,6 +9,7 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 ```
 
 - 序列 `b` 的有效 KV 长度由 `seq_lens[b]` 给出（包含当前 decode token）；token `j` 位于物理块 `block_table[b, j // block_size]` 的槽位 `j % block_size`。
+- 可选 `k_new` / `v_new`（`(B, Hk, D)`，须成对给出）：此时 cache 只保存 token `[0, seq_len - 1)`，最后一个 token `seq_len - 1` 直接从 `k_new` / `v_new` 读取（要求 `seq_len >= 1`）；用于把当前 token 的 KV 写入延迟到步末（见 [paged_kv_write](../paged_kv_write/README.md)）。
 - GQA：`Hq % Hk == 0`，`kv_head = hq // (Hq / Hk)`。
 - 支持 dtype：`float32` / `float16` / `bfloat16`（fp32 累加）
 - 支持设备：CPU、CUDA；`head_dim ∈ {32, 64, 128, 256}`
@@ -19,8 +20,8 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 ## 接口
 
 - C++/CUDA 实现：[csrc/ops/attention_decode.cu](../../csrc/ops/attention_decode.cu)
-- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float sm_scale) -> Tensor`
-- Python 封装：[tinyops/ops/attention_decode.py](../../tinyops/ops/attention_decode.py)，对外暴露 `tinyops.attention_decode(q, k_cache, v_cache, block_table, seq_lens, *, sm_scale=None)`（默认 `1 / sqrt(D)`）
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float sm_scale, Tensor? k_new=None, Tensor? v_new=None) -> Tensor`
+- Python 封装：[tinyops/ops/attention_decode.py](../../tinyops/ops/attention_decode.py)，对外暴露 `tinyops.attention_decode(q, k_cache, v_cache, block_table, seq_lens, *, sm_scale=None, k_new=None, v_new=None)`（默认 `sm_scale = 1 / sqrt(D)`）
 
 ## 设计思路
 
@@ -30,6 +31,7 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 - **warp-per-stream**：每个 warp 独立流式处理 split 内的一部分 token（`j = start + warp; j += 4`），在线 softmax（`m` / `l` / `o` 均在寄存器）；每个 lane 负责 `D/32` 个维度（`d = i*32 + lane`，warp 内 32 lane 连续访问，天然合并）。
 - **QK 点积**：`q` 预乘 `sm_scale` 放入 fp32 寄存器；每 token 读取 `k_row`（lane 连续访问），warp 内 5 次 `__shfl_xor` 归约得到 score。
 - **block 查表**：按 logical block 缓存 `block_table` 查询结果，连续 token 不重复读取表项。
+- **当前 token 直读**（`has_new`）：`j == seq_len - 1` 时 `k_row` / `v_row` 指向 `k_new` / `v_new` 的 `(b, hkv)` 行，跳过 block 查表；其余 token 仍从 cache 读取。
 - **warp 合并**：各 warp 的 `(m, l, o)` 写入共享内存（`sM` / `sL` / `sO[kWarps*kD]`，≤ 4 KB），warp 0 用数值稳定的 `exp(m_w - M)` 合并并归一化；`num_splits == 1` 时直接写回输出，否则写 fp32 partial。
 - **split-K**：host 按静态容量 `max_blocks * block_size` 与 `B*Hq` 选择 `num_splits`（目标 ~`4 × SM` 个 CTA，上限 32，每 split 至少 ~128 token）；每个 CTA 的 token 范围由**设备端** `seq_lens` 计算（`chunk = ceil(seq_len / num_splits)`），因此 `seq_lens` / `block_table` 变化时同一 CUDA Graph 可直接 replay。
 - **reduce kernel**：`num_splits > 1` 时，`AttentionDecodeReduceKernel<T, kD>` 每 `(b, hq)` 一个 block 合并 partial（fp32，`M = max(m_s)`，`L = sum(l_s * exp(m_s - M))`），输出时一次性舍入回输入 dtype。
@@ -42,13 +44,14 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 
 ## 测试
 
-[tests/test_attention_decode.py](../../tests/test_attention_decode.py) 覆盖（共 111 个用例）：
+[tests/test_attention_decode.py](../../tests/test_attention_decode.py) 覆盖（共 160 个用例）：
 
 - `2 device × 3 dtype × 4 head_dim (32/64/128/256) × 3 配置`：
   - GQA（`Hq=8, Hk=2`，含 `seq_len=0`）、MHA + 非 2 的幂 `block_size=7`、split-K（`seq_len=500`，容量 512 触发 4 splits）
+- `k_new` / `v_new` 路径：`2 device × 3 dtype × 2 head_dim × 3 配置`（含 `seq_len=1` 只有新 token、split-K），以及与“先把新 token 写入 cache 再读 cache”结果一致的交叉验证
 - `block_table` / `seq_lens` 的 int32/int64 组合、`sm_scale` 覆盖、全空序列、乱序物理块映射
-- CPU `seq_len` 越界报错、输入校验（维度、head_dim、GQA、dtype、设备、形状、contiguous、sm_scale）
-- `torch.ops.tinyops.attention_decode`、CUDA Graph（capture 后修改 `seq_lens` / `block_table` / cache / `q` 多次 replay）、非默认 stream
+- CPU `seq_len` 越界 / `seq_len=0` 配 `k_new` 报错、输入校验（维度、head_dim、GQA、dtype、设备、形状、contiguous、sm_scale、`k_new/v_new` 成对与形状）
+- `torch.ops.tinyops.attention_decode`、CUDA Graph（capture 后修改 `seq_lens` / `block_table` / cache / `q` 多次 replay，含 `k_new/v_new` 版本）、非默认 stream
 
 ## Benchmark
 

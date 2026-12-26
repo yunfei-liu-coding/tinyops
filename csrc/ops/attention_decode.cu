@@ -34,6 +34,7 @@ struct AttentionDecodeParams {
   int num_splits;
   bool bt_is64;
   bool sl_is64;
+  bool has_new;
   float sm_scale;
 };
 
@@ -42,12 +43,15 @@ struct AttentionDecodeParams {
 // merges the warp states; multiple splits write fp32 partials for the reduce
 // kernel. All ranges are derived from the device seq_lens, so the same grid
 // replays under CUDA Graph with varying lengths.
+//
+// When ``p.has_new`` is set, token ``seq_len - 1`` is read from ``k_new`` /
+// ``v_new`` instead of the cache (the cache holds tokens ``[0, seq_len - 1)``).
 template <typename T, int kD, int kWarps>
 __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
     const T* __restrict__ q, const T* __restrict__ k_cache, const T* __restrict__ v_cache,
+    const T* __restrict__ k_new, const T* __restrict__ v_new,
     const void* __restrict__ block_table, const void* __restrict__ seq_lens,
-    T* __restrict__ out, float* __restrict__ partial_o, float* __restrict__ partial_m,
-    float* __restrict__ partial_l, const AttentionDecodeParams p) {
+    T* __restrict__ out, float* __restrict__ partials, const AttentionDecodeParams p) {
   constexpr int kDPerLane = kD / 32;
   const int split = static_cast<int>(blockIdx.x);
   const int hq = static_cast<int>(blockIdx.y);
@@ -83,15 +87,23 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
   int64_t cur_logical = -1;
   int64_t phys = 0;
   for (int64_t j = start + warp; j < end; j += kWarps) {
-    const int64_t lb = j / p.block_size;
-    if (lb != cur_logical) {
-      cur_logical = lb;
-      phys = LoadIndex(block_table, p.bt_is64, bt_base + lb);
+    const T* k_row;
+    const T* v_row;
+    if (p.has_new && j == seq_len - 1) {
+      const int64_t new_off = (static_cast<int64_t>(b) * p.Hk + hkv) * kD;
+      k_row = k_new + new_off;
+      v_row = v_new + new_off;
+    } else {
+      const int64_t lb = j / p.block_size;
+      if (lb != cur_logical) {
+        cur_logical = lb;
+        phys = LoadIndex(block_table, p.bt_is64, bt_base + lb);
+      }
+      const int off = static_cast<int>(j - lb * p.block_size);
+      const int64_t kv_off = ((phys * p.Hk + hkv) * p.block_size + off) * kD;
+      k_row = k_cache + kv_off;
+      v_row = v_cache + kv_off;
     }
-    const int off = static_cast<int>(j - lb * p.block_size);
-    const int64_t kv_off = ((phys * p.Hk + hkv) * p.block_size + off) * kD;
-    const T* k_row = k_cache + kv_off;
-    const T* v_row = v_cache + kv_off;
     float dot = 0.f;
 #pragma unroll
     for (int i = 0; i < kDPerLane; ++i) {
@@ -140,9 +152,12 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
       L += sL[w] * sw;
     }
     const int64_t key = (static_cast<int64_t>(split) * p.B + b) * p.Hq + hq;
+    // Single partials buffer: per (split, b, hq) slot of kD + 2 floats holding
+    // the partial output, max (at +kD) and sum (at +kD + 1).
+    constexpr int kPartialStride = kD + 2;
     if (tid == 0 && p.num_splits > 1) {
-      partial_m[key] = M;
-      partial_l[key] = L;
+      partials[key * kPartialStride + kD] = M;
+      partials[key * kPartialStride + kD + 1] = L;
     }
     const int64_t out_base = (static_cast<int64_t>(b) * p.Hq + hq) * kD;
 #pragma unroll
@@ -156,85 +171,83 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
       if (p.num_splits == 1) {
         out[out_base + d] = ScalarConv<T>::FromFloat(L > 0.f ? acc / L : 0.f);
       } else {
-        partial_o[key * kD + d] = acc;
+        partials[key * kPartialStride + d] = acc;
       }
     }
   }
 }
 
 template <typename T, int kD>
-__global__ void AttentionDecodeReduceKernel(const float* __restrict__ partial_o,
-                                            const float* __restrict__ partial_m,
-                                            const float* __restrict__ partial_l,
+__global__ void AttentionDecodeReduceKernel(const float* __restrict__ partials,
                                             T* __restrict__ out, int num_splits, int B, int Hq) {
+  constexpr int kPartialStride = kD + 2;
   const int hq = static_cast<int>(blockIdx.x);
   const int b = static_cast<int>(blockIdx.y);
   const int64_t key = static_cast<int64_t>(b) * Hq + hq;
   const int64_t stride = static_cast<int64_t>(B) * Hq;
   float M = -INFINITY;
   for (int s = 0; s < num_splits; ++s) {
-    M = fmaxf(M, partial_m[s * stride + key]);
+    M = fmaxf(M, partials[(s * stride + key) * kPartialStride + kD]);
   }
   float L = 0.f;
   for (int s = 0; s < num_splits; ++s) {
-    const float ms = partial_m[s * stride + key];
+    const float ms = partials[(s * stride + key) * kPartialStride + kD];
     const float w = (ms > -INFINITY && M > -INFINITY) ? __expf(ms - M) : 0.f;
-    L += partial_l[s * stride + key] * w;
+    L += partials[(s * stride + key) * kPartialStride + kD + 1] * w;
   }
   const int64_t out_base = key * kD;
   for (int d = static_cast<int>(threadIdx.x); d < kD; d += static_cast<int>(blockDim.x)) {
     float acc = 0.f;
     for (int s = 0; s < num_splits; ++s) {
-      const float ms = partial_m[s * stride + key];
+      const float ms = partials[(s * stride + key) * kPartialStride + kD];
       const float w = (ms > -INFINITY && M > -INFINITY) ? __expf(ms - M) : 0.f;
-      acc += partial_o[(s * stride + key) * kD + d] * w;
+      acc += partials[(s * stride + key) * kPartialStride + d] * w;
     }
     out[out_base + d] = ScalarConv<T>::FromFloat(L > 0.f ? acc / L : 0.f);
   }
 }
 
 template <typename T, int kD>
-void LaunchAttentionDecodeForD(const T* q, const T* k_cache, const T* v_cache,
-                               const void* block_table, const void* seq_lens, T* out,
-                               float* partial_o, float* partial_m, float* partial_l,
-                               const AttentionDecodeParams& p, cudaStream_t stream) {
+void LaunchAttentionDecodeForD(const T* q, const T* k_cache, const T* v_cache, const T* k_new,
+                               const T* v_new, const void* block_table, const void* seq_lens,
+                               T* out, float* partials, const AttentionDecodeParams& p,
+                               cudaStream_t stream) {
   constexpr int kWarps = 4;
   const dim3 grid(static_cast<unsigned int>(p.num_splits), static_cast<unsigned int>(p.Hq),
                   static_cast<unsigned int>(p.B));
   const dim3 block(32 * kWarps);
   AttentionDecodeKernel<T, kD, kWarps><<<grid, block, 0, stream>>>(
-      q, k_cache, v_cache, block_table, seq_lens, out, partial_o, partial_m, partial_l, p);
+      q, k_cache, v_cache, k_new, v_new, block_table, seq_lens, out, partials, p);
   TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
   if (p.num_splits > 1) {
     const dim3 rgrid(static_cast<unsigned int>(p.Hq), static_cast<unsigned int>(p.B));
     AttentionDecodeReduceKernel<T, kD><<<rgrid, 128, 0, stream>>>(
-        partial_o, partial_m, partial_l, out, p.num_splits, p.B, p.Hq);
+        partials, out, p.num_splits, p.B, p.Hq);
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
   }
 }
 
 template <typename T>
-void LaunchAttentionDecodeCuda(const T* q, const T* k_cache, const T* v_cache,
-                               const void* block_table, const void* seq_lens, T* out,
-                               float* partial_o, float* partial_m, float* partial_l,
-                               const AttentionDecodeParams& p, int64_t head_dim,
-                               cudaStream_t stream) {
+void LaunchAttentionDecodeCuda(const T* q, const T* k_cache, const T* v_cache, const T* k_new,
+                               const T* v_new, const void* block_table, const void* seq_lens,
+                               T* out, float* partials, const AttentionDecodeParams& p,
+                               int64_t head_dim, cudaStream_t stream) {
   switch (head_dim) {
     case 32:
-      LaunchAttentionDecodeForD<T, 32>(q, k_cache, v_cache, block_table, seq_lens, out, partial_o,
-                                       partial_m, partial_l, p, stream);
+      LaunchAttentionDecodeForD<T, 32>(q, k_cache, v_cache, k_new, v_new, block_table, seq_lens,
+                                       out, partials, p, stream);
       break;
     case 64:
-      LaunchAttentionDecodeForD<T, 64>(q, k_cache, v_cache, block_table, seq_lens, out, partial_o,
-                                       partial_m, partial_l, p, stream);
+      LaunchAttentionDecodeForD<T, 64>(q, k_cache, v_cache, k_new, v_new, block_table, seq_lens,
+                                       out, partials, p, stream);
       break;
     case 128:
-      LaunchAttentionDecodeForD<T, 128>(q, k_cache, v_cache, block_table, seq_lens, out,
-                                        partial_o, partial_m, partial_l, p, stream);
+      LaunchAttentionDecodeForD<T, 128>(q, k_cache, v_cache, k_new, v_new, block_table, seq_lens,
+                                        out, partials, p, stream);
       break;
     case 256:
-      LaunchAttentionDecodeForD<T, 256>(q, k_cache, v_cache, block_table, seq_lens, out,
-                                        partial_o, partial_m, partial_l, p, stream);
+      LaunchAttentionDecodeForD<T, 256>(q, k_cache, v_cache, k_new, v_new, block_table, seq_lens,
+                                        out, partials, p, stream);
       break;
     default:
       TORCH_CHECK(false, "attention_decode: unsupported head_dim ", head_dim,
@@ -251,7 +264,8 @@ int64_t ReadIndexCpu(const torch::Tensor& t, int64_t i) {
 
 template <typename scalar_t>
 void AttentionDecodeCpu(const torch::Tensor& q, const torch::Tensor& k_cache,
-                        const torch::Tensor& v_cache, const torch::Tensor& block_table,
+                        const torch::Tensor& v_cache, const scalar_t* k_new,
+                        const scalar_t* v_new, const torch::Tensor& block_table,
                         const torch::Tensor& seq_lens, torch::Tensor& out, float sm_scale) {
   const int64_t B = q.size(0);
   const int64_t Hq = q.size(1);
@@ -272,16 +286,23 @@ void AttentionDecodeCpu(const torch::Tensor& q, const torch::Tensor& k_cache,
     TORCH_CHECK(seq_len >= 0 && seq_len <= max_blocks * block_size,
                 "tinyops.attention_decode: seq_len ", seq_len, " out of range [0, ",
                 max_blocks * block_size, "]");
+    TORCH_CHECK(k_new == nullptr || seq_len >= 1,
+                "tinyops.attention_decode: seq_len must be >= 1 when k_new / v_new are given");
     for (int64_t hq = 0; hq < Hq; ++hq) {
       const int64_t hkv = hq / group;
       const scalar_t* qrow = qp + (b * Hq + hq) * D;
       scores.assign(static_cast<size_t>(seq_len), 0.f);
       float mx = -INFINITY;
       for (int64_t j = 0; j < seq_len; ++j) {
-        const int64_t lb = j / block_size;
-        const int64_t phys = ReadIndexCpu(block_table, b * max_blocks + lb);
-        const int64_t off = j % block_size;
-        const scalar_t* krow = kp + ((phys * Hk + hkv) * block_size + off) * D;
+        const scalar_t* krow;
+        if (k_new != nullptr && j == seq_len - 1) {
+          krow = k_new + (b * Hk + hkv) * D;
+        } else {
+          const int64_t lb = j / block_size;
+          const int64_t phys = ReadIndexCpu(block_table, b * max_blocks + lb);
+          const int64_t off = j % block_size;
+          krow = kp + ((phys * Hk + hkv) * block_size + off) * D;
+        }
         float dot = 0.f;
         for (int64_t d = 0; d < D; ++d) {
           dot += static_cast<float>(qrow[d]) * static_cast<float>(krow[d]);
@@ -299,10 +320,15 @@ void AttentionDecodeCpu(const torch::Tensor& q, const torch::Tensor& k_cache,
       std::fill(acc.begin(), acc.end(), 0.f);
       if (sum > 0.f) {
         for (int64_t j = 0; j < seq_len; ++j) {
-          const int64_t lb = j / block_size;
-          const int64_t phys = ReadIndexCpu(block_table, b * max_blocks + lb);
-          const int64_t off = j % block_size;
-          const scalar_t* vrow = vp + ((phys * Hk + hkv) * block_size + off) * D;
+          const scalar_t* vrow;
+          if (v_new != nullptr && j == seq_len - 1) {
+            vrow = v_new + (b * Hk + hkv) * D;
+          } else {
+            const int64_t lb = j / block_size;
+            const int64_t phys = ReadIndexCpu(block_table, b * max_blocks + lb);
+            const int64_t off = j % block_size;
+            vrow = vp + ((phys * Hk + hkv) * block_size + off) * D;
+          }
           const float w = scores[static_cast<size_t>(j)] / sum;
           for (int64_t d = 0; d < D; ++d) {
             acc[static_cast<size_t>(d)] += w * static_cast<float>(vrow[d]);
@@ -321,7 +347,9 @@ void AttentionDecodeCpu(const torch::Tensor& q, const torch::Tensor& k_cache,
 
 torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cache,
                               const torch::Tensor& v_cache, const torch::Tensor& block_table,
-                              const torch::Tensor& seq_lens, double sm_scale) {
+                              const torch::Tensor& seq_lens, double sm_scale,
+                              const std::optional<torch::Tensor>& k_new,
+                              const std::optional<torch::Tensor>& v_new) {
   TORCH_CHECK(q.is_cpu() || q.is_cuda(),
               "tinyops.attention_decode: expected a CPU or CUDA tensor, got device ", q.device());
   TORCH_CHECK(q.dim() == 3, "tinyops.attention_decode: q must be 3-D (B, Hq, D), got ",
@@ -373,6 +401,23 @@ torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cac
               "tinyops.attention_decode: block_table and seq_lens must be contiguous");
   TORCH_CHECK(sm_scale > 0.0 && std::isfinite(sm_scale),
               "tinyops.attention_decode: sm_scale must be positive and finite");
+  const bool has_new = k_new.has_value() || v_new.has_value();
+  TORCH_CHECK(k_new.has_value() == v_new.has_value(),
+              "tinyops.attention_decode: k_new and v_new must be given together");
+  if (has_new) {
+    for (const torch::Tensor* t : {&k_new.value(), &v_new.value()}) {
+      TORCH_CHECK(t->dim() == 3, "tinyops.attention_decode: k_new / v_new must be 3-D (B, Hk, D), "
+                  "got ", t->sizes());
+      TORCH_CHECK(t->size(0) == B && t->size(1) == Hk && t->size(2) == head_dim,
+                  "tinyops.attention_decode: k_new / v_new must have shape (", B, ", ", Hk, ", ",
+                  head_dim, "), got ", t->sizes());
+      TORCH_CHECK(t->scalar_type() == dtype,
+                  "tinyops.attention_decode: k_new / v_new must have the same dtype as q");
+      TORCH_CHECK(t->device() == q.device(),
+                  "tinyops.attention_decode: k_new / v_new must be on the same device as q");
+      TORCH_CHECK(t->is_contiguous(), "tinyops.attention_decode: k_new / v_new must be contiguous");
+    }
+  }
 
   torch::Tensor out = torch::empty_like(q);
   if (out.numel() == 0) {
@@ -383,7 +428,9 @@ torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cac
   const int64_t group = Hq / Hk;
   if (q.is_cpu()) {
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_decode_cpu", [&] {
-      AttentionDecodeCpu<scalar_t>(q, k_cache, v_cache, block_table, seq_lens, out,
+      const scalar_t* kn = has_new ? k_new->data_ptr<scalar_t>() : nullptr;
+      const scalar_t* vn = has_new ? v_new->data_ptr<scalar_t>() : nullptr;
+      AttentionDecodeCpu<scalar_t>(q, k_cache, v_cache, kn, vn, block_table, seq_lens, out,
                                    static_cast<float>(sm_scale));
     });
     return out;
@@ -430,32 +477,29 @@ torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cac
   params.num_splits = num_splits;
   params.bt_is64 = block_table.scalar_type() == at::kLong;
   params.sl_is64 = seq_lens.scalar_type() == at::kLong;
+  params.has_new = has_new;
   params.sm_scale = static_cast<float>(sm_scale);
 
-  torch::Tensor partial_o;
-  torch::Tensor partial_m;
-  torch::Tensor partial_l;
-  float* po = nullptr;
-  float* pm = nullptr;
-  float* pl = nullptr;
+  torch::Tensor partials;
+  float* pp = nullptr;
   if (num_splits > 1) {
     const auto f32_opts = q.options().dtype(at::kFloat);
-    partial_o = torch::empty({num_splits, B, Hq, head_dim}, f32_opts);
-    partial_m = torch::empty({num_splits, B, Hq}, f32_opts);
-    partial_l = torch::empty({num_splits, B, Hq}, f32_opts);
-    po = partial_o.data_ptr<float>();
-    pm = partial_m.data_ptr<float>();
-    pl = partial_l.data_ptr<float>();
+    partials = torch::empty({num_splits, B, Hq, head_dim + 2}, f32_opts);
+    pp = partials.data_ptr<float>();
   }
 
   AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_decode_cuda", [&] {
     using raw_t = typename DeviceType<scalar_t>::Type;
+    const raw_t* kn =
+        has_new ? reinterpret_cast<const raw_t*>(k_new->data_ptr<scalar_t>()) : nullptr;
+    const raw_t* vn =
+        has_new ? reinterpret_cast<const raw_t*>(v_new->data_ptr<scalar_t>()) : nullptr;
     LaunchAttentionDecodeCuda<raw_t>(
         reinterpret_cast<const raw_t*>(q.data_ptr<scalar_t>()),
         reinterpret_cast<const raw_t*>(k_cache.data_ptr<scalar_t>()),
-        reinterpret_cast<const raw_t*>(v_cache.data_ptr<scalar_t>()), block_table.data_ptr(),
-        seq_lens.data_ptr(), reinterpret_cast<raw_t*>(out.data_ptr<scalar_t>()), po, pm, pl,
-        params, head_dim, stream);
+        reinterpret_cast<const raw_t*>(v_cache.data_ptr<scalar_t>()), kn, vn,
+        block_table.data_ptr(), seq_lens.data_ptr(),
+        reinterpret_cast<raw_t*>(out.data_ptr<scalar_t>()), pp, params, head_dim, stream);
   });
   return out;
 }

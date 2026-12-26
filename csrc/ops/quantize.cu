@@ -433,6 +433,171 @@ void LaunchSiluAndMulQuantCuda(const scalar_t* gate, const scalar_t* up, int8_t*
 }
 
 // ---------------------------------------------------------------------------
+// Fused sigmoid_gate_mul + per-token quantize
+// ---------------------------------------------------------------------------
+__host__ __device__ __forceinline__ float SigmoidGateFloat(float x) {
+#ifdef __CUDA_ARCH__
+  return 1.0f / (1.0f + __expf(-x));
+#else
+  return 1.0f / (1.0f + std::exp(-x));
+#endif
+}
+
+template <typename scalar_t>
+__host__ __device__ __forceinline__ float SigmoidMulQuantValue(float x, float gate) {
+  // Match sigmoid_gate_mul's rounding: y = x * sigmoid(gate) rounded to input dtype.
+  return static_cast<float>(static_cast<scalar_t>(x * SigmoidGateFloat(gate)));
+}
+
+template <typename scalar_t>
+void SigmoidGateMulQuantCpu(const scalar_t* x, const scalar_t* gate, int8_t* q, float* scale,
+                            int64_t rows, int64_t K) {
+  std::vector<float> tmp(static_cast<size_t>(K));
+  for (int64_t row = 0; row < rows; ++row) {
+    const scalar_t* xr = x + row * K;
+    const scalar_t* gr = gate + row * K;
+    float max_abs = 0.0f;
+    for (int64_t c = 0; c < K; ++c) {
+      const float y = SigmoidMulQuantValue<scalar_t>(static_cast<float>(xr[c]),
+                                                     static_cast<float>(gr[c]));
+      tmp[static_cast<size_t>(c)] = y;
+      max_abs = std::max(max_abs, std::fabs(y));
+    }
+    const float s = max_abs / 127.0f;
+    scale[row] = s;
+    int8_t* qr = q + row * K;
+    if (s == 0.0f) {
+      for (int64_t c = 0; c < K; ++c) {
+        qr[c] = 0;
+      }
+    } else {
+      for (int64_t c = 0; c < K; ++c) {
+        const int iv = static_cast<int>(std::nearbyint(tmp[static_cast<size_t>(c)] / s));
+        qr[c] = static_cast<int8_t>(iv < -127 ? -127 : (iv > 127 ? 127 : iv));
+      }
+    }
+  }
+}
+
+template <typename scalar_t, int kThreads>
+__global__ void SigmoidGateMulQuantKernel(const scalar_t* __restrict__ x,
+                                          const scalar_t* __restrict__ gate,
+                                          int8_t* __restrict__ q, float* __restrict__ scale,
+                                          int64_t rows, int64_t K) {
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const int tid = threadIdx.x;
+  const scalar_t* xr = x + row * K;
+  const scalar_t* gr = gate + row * K;
+  float max_abs = 0.0f;
+  for (int64_t c = tid; c < K; c += kThreads) {
+    const float y = SigmoidMulQuantValue<scalar_t>(static_cast<float>(xr[c]),
+                                                   static_cast<float>(gr[c]));
+    max_abs = fmaxf(max_abs, fabsf(y));
+  }
+  __shared__ float smem[kThreads / 32];
+  const float row_max = BlockReduceMax<kThreads>(max_abs, smem);
+  const float s = row_max / 127.0f;
+  if (tid == 0) {
+    scale[row] = s;
+  }
+  int8_t* qr = q + row * K;
+  if (s == 0.0f) {
+    for (int64_t c = tid; c < K; c += kThreads) {
+      qr[c] = 0;
+    }
+  } else {
+    for (int64_t c = tid; c < K; c += kThreads) {
+      const float y = SigmoidMulQuantValue<scalar_t>(static_cast<float>(xr[c]),
+                                                     static_cast<float>(gr[c]));
+      const int iv = __float2int_rn(y / s);
+      qr[c] = static_cast<int8_t>(iv < -127 ? -127 : (iv > 127 ? 127 : iv));
+    }
+  }
+}
+
+template <typename scalar_t, int kThreads>
+__global__ void SigmoidGateMulQuantVecKernel(const scalar_t* __restrict__ x,
+                                             const scalar_t* __restrict__ gate,
+                                             int8_t* __restrict__ q, float* __restrict__ scale,
+                                             int64_t rows, int64_t K) {
+  using Traits = RowVecTraits<scalar_t>;
+  constexpr int kElems = Traits::kElems;
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const int tid = threadIdx.x;
+  const int64_t nvec = K / kElems;
+  const typename Traits::Raw* xv =
+      reinterpret_cast<const typename Traits::Raw*>(x + row * K);
+  const typename Traits::Raw* gv =
+      reinterpret_cast<const typename Traits::Raw*>(gate + row * K);
+  float max_abs = 0.0f;
+  for (int64_t i = tid; i < nvec; i += kThreads) {
+    float xf[kElems];
+    float gf[kElems];
+    Traits::Unpack(xv[i], xf);
+    Traits::Unpack(gv[i], gf);
+#pragma unroll
+    for (int j = 0; j < kElems; ++j) {
+      max_abs = fmaxf(max_abs, fabsf(SigmoidMulQuantValue<scalar_t>(xf[j], gf[j])));
+    }
+  }
+  __shared__ float smem[kThreads / 32];
+  const float row_max = BlockReduceMax<kThreads>(max_abs, smem);
+  const float s = row_max / 127.0f;
+  if (tid == 0) {
+    scale[row] = s;
+  }
+  int8_t* qr = q + row * K;
+  if (s == 0.0f) {
+    for (int64_t i = tid; i < nvec; i += kThreads) {
+      StoreInt8ZeroVec<kElems>(qr + i * kElems);
+    }
+  } else {
+    for (int64_t i = tid; i < nvec; i += kThreads) {
+      float xf[kElems];
+      float gf[kElems];
+      Traits::Unpack(xv[i], xf);
+      Traits::Unpack(gv[i], gf);
+      int vals[kElems];
+#pragma unroll
+      for (int j = 0; j < kElems; ++j) {
+        const int iv = __float2int_rn(SigmoidMulQuantValue<scalar_t>(xf[j], gf[j]) / s);
+        vals[j] = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
+      }
+      StoreInt8Vec<kElems>(qr + i * kElems, vals);
+    }
+  }
+}
+
+template <typename scalar_t>
+void LaunchSigmoidGateMulQuantCuda(const scalar_t* x, const scalar_t* gate, int8_t* q,
+                                   float* scale, int64_t rows, int64_t K, cudaStream_t stream) {
+  if (rows == 0) {
+    return;
+  }
+  if (K == 0) {
+    TINYOPS_CHECK_CUDA_ERROR(cudaMemsetAsync(scale, 0, static_cast<size_t>(rows) * sizeof(float),
+                                             stream));
+    return;
+  }
+  constexpr int kElems = RowVecTraits<scalar_t>::kElems;
+  const bool vec = (K % kElems == 0) && IsAligned16(x) && IsAligned16(gate) && IsAligned16(q);
+  const unsigned int blocks = static_cast<unsigned int>(rows);
+  if (vec) {
+    SigmoidGateMulQuantVecKernel<scalar_t, kQuantThreads>
+        <<<blocks, kQuantThreads, 0, stream>>>(x, gate, q, scale, rows, K);
+  } else {
+    SigmoidGateMulQuantKernel<scalar_t, kQuantThreads>
+        <<<blocks, kQuantThreads, 0, stream>>>(x, gate, q, scale, rows, K);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // CUDA: dequantize
 // ---------------------------------------------------------------------------
 template <typename out_t>
@@ -685,6 +850,60 @@ std::tuple<torch::Tensor, torch::Tensor> SiluAndMulQuant(const torch::Tensor& ga
                                     if constexpr (!std::is_same_v<scalar_t, double>) {
                                       SiluAndMulQuantCpu<scalar_t>(
                                           gate.data_ptr<scalar_t>(), up.data_ptr<scalar_t>(),
+                                          q.data_ptr<int8_t>(), scale.data_ptr<float>(), rows, K);
+                                    }
+                                  });
+  return std::make_tuple(q, scale);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> SigmoidGateMulQuant(const torch::Tensor& x,
+                                                             const torch::Tensor& gate) {
+  CheckFloatInput(x, "tinyops.sigmoid_gate_mul_quant", "x");
+  CheckFloatInput(gate, "tinyops.sigmoid_gate_mul_quant", "gate");
+  TORCH_CHECK(gate.device() == x.device(),
+              "tinyops.sigmoid_gate_mul_quant: x and gate must be on the same device, got ",
+              x.device(), " and ", gate.device());
+  TORCH_CHECK(gate.scalar_type() == x.scalar_type(),
+              "tinyops.sigmoid_gate_mul_quant: x and gate must have the same dtype, got ",
+              x.scalar_type(), " and ", gate.scalar_type());
+  TORCH_CHECK(gate.sizes().equals(x.sizes()),
+              "tinyops.sigmoid_gate_mul_quant: x and gate must have the same shape, got ",
+              x.sizes(), " and ", gate.sizes());
+  TORCH_CHECK(x.dim() >= 1,
+              "tinyops.sigmoid_gate_mul_quant: x must have at least 1 dimension");
+
+  const int64_t dim = x.dim();
+  const int64_t K = x.size(dim - 1);
+  std::vector<int64_t> scale_shape(x.sizes().begin(), x.sizes().end() - 1);
+  int64_t rows = 1;
+  for (int64_t d = 0; d + 1 < dim; ++d) {
+    rows *= x.size(d);
+  }
+  torch::Tensor q = torch::empty(x.sizes(), x.options().dtype(at::kChar));
+  torch::Tensor scale = torch::empty(scale_shape, x.options().dtype(at::kFloat));
+  if (rows == 0) {
+    return std::make_tuple(q, scale);
+  }
+  if (x.is_cuda()) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(),
+                                    "sigmoid_gate_mul_quant_cuda", [&] {
+                                      if constexpr (!std::is_same_v<scalar_t, double>) {
+                                        LaunchSigmoidGateMulQuantCuda<scalar_t>(
+                                            x.data_ptr<scalar_t>(), gate.data_ptr<scalar_t>(),
+                                            q.data_ptr<int8_t>(), scale.data_ptr<float>(), rows, K,
+                                            stream);
+                                      }
+                                    });
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return std::make_tuple(q, scale);
+  }
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(),
+                                  "sigmoid_gate_mul_quant_cpu", [&] {
+                                    if constexpr (!std::is_same_v<scalar_t, double>) {
+                                      SigmoidGateMulQuantCpu<scalar_t>(
+                                          x.data_ptr<scalar_t>(), gate.data_ptr<scalar_t>(),
                                           q.data_ptr<int8_t>(), scale.data_ptr<float>(), rows, K);
                                     }
                                   });

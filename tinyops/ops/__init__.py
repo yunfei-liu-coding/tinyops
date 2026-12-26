@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .adarmsnorm import adarmsnorm
+from .add_gemma_rmsnorm import add_gemma_rmsnorm
 from .apply_rope import apply_rope
 from .attention_decode import attention_decode
 from .attention_gdn import attention_gdn
@@ -18,6 +19,7 @@ from .gated_residual import gated_residual
 from .gelu import gelu
 from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
+from .gemma_rmsnorm_quant import add_gemma_rmsnorm_quant, gemma_rmsnorm_quant
 from .l2_norm import l2_norm
 from .layernorm import layernorm
 from .linear import linear
@@ -28,6 +30,7 @@ from .masked_embedding_lookup import masked_embedding_lookup
 from .masked_scatter import masked_scatter
 from .mrope_cos_sin import mrope_cos_sin
 from .pack_rows import pack_rows, unpad
+from .paged_kv_write import paged_kv_write
 from .patch_embed import patch_embed
 from .quantize import (
     dequantize,
@@ -37,7 +40,9 @@ from .quantize import (
 )
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
+from .rmsnorm_silu_mul_quant import rmsnorm_silu_mul_quant
 from .sigmoid_gate_mul import sigmoid_gate_mul
+from .sigmoid_gate_mul_quant import sigmoid_gate_mul_quant
 from .silu import silu
 from .silu_and_mul import silu_and_mul
 from .silu_and_mul_quant import silu_and_mul_quant
@@ -46,6 +51,8 @@ from .vision_rope_cos_sin import vision_rope_cos_sin
 
 __all__ = [
     "adarmsnorm",
+    "add_gemma_rmsnorm",
+    "add_gemma_rmsnorm_quant",
     "apply_rope",
     "attention_decode",
     "attention_gdn",
@@ -63,6 +70,7 @@ __all__ = [
     "gelu",
     "gelu_tanh",
     "gemma_rmsnorm",
+    "gemma_rmsnorm_quant",
     "l2_norm",
     "layernorm",
     "linear",
@@ -74,6 +82,7 @@ __all__ = [
     "mrope_cos_sin",
     "pack_rows",
     "pack_int4",
+    "paged_kv_write",
     "patch_embed",
     "dequantize",
     "quantize_awq_weight",
@@ -82,7 +91,9 @@ __all__ = [
     "quantize_per_token_group_int8",
     "rmsnorm",
     "rmsnorm_silu_mul",
+    "rmsnorm_silu_mul_quant",
     "sigmoid_gate_mul",
+    "sigmoid_gate_mul_quant",
     "silu",
     "silu_and_mul",
     "silu_and_mul_quant",

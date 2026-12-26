@@ -21,6 +21,9 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("embedding(Tensor weight, Tensor indices) -> Tensor");
   // Gated RMSNorm: y = rmsnorm(x, weight, eps) * silu(gate)
   m.def("rmsnorm_silu_mul(Tensor x, Tensor gate, Tensor weight, float eps) -> Tensor");
+  // Fused gated RMSNorm + per-token int8 quantization: returns (q int8, scale fp32)
+  m.def("rmsnorm_silu_mul_quant(Tensor x, Tensor gate, Tensor weight, float eps) "
+        "-> (Tensor, Tensor)");
   // L2 normalization over the last dim: y = x * rsqrt(sum(x^2) + eps)
   m.def("l2_norm(Tensor x, float eps) -> Tensor");
   // Depthwise causal Conv1d + activation + 3-way split: returns (q, k, v)
@@ -31,12 +34,23 @@ TORCH_LIBRARY(tinyops, m) {
         "str activation, Tensor? state_indices=None) -> Tensor[]");
   // Sigmoid output gate: y = x * sigmoid(gate)
   m.def("sigmoid_gate_mul(Tensor x, Tensor gate) -> Tensor");
+  // Fused sigmoid output gating + per-token int8 quantization: returns (q int8, scale fp32)
+  m.def("sigmoid_gate_mul_quant(Tensor x, Tensor gate) -> (Tensor, Tensor)");
   // Gated residual: y = residual + out * gate (broadcastable)
   m.def("gated_residual(Tensor residual, Tensor out, Tensor gate) -> Tensor");
   // RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
   // Gemma RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1 + weight)
   m.def("gemma_rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
+  // Fused residual add + Gemma RMSNorm: returns (residual_out, normed)
+  m.def("add_gemma_rmsnorm(Tensor x, Tensor residual, Tensor weight, float eps, "
+        "bool inplace=False) -> (Tensor, Tensor)");
+  // Fused Gemma RMSNorm + per-token int8 quantization: returns (q int8, scale fp32)
+  m.def("gemma_rmsnorm_quant(Tensor x, Tensor weight, float eps) -> (Tensor, Tensor)");
+  // Fused residual add + Gemma RMSNorm + per-token int8 quantize:
+  // returns (residual_out, q int8, scale fp32)
+  m.def("add_gemma_rmsnorm_quant(Tensor x, Tensor residual, Tensor weight, float eps, "
+        "bool inplace=False) -> (Tensor, Tensor, Tensor)");
   // LayerNorm over the last dim: y = (x - mean) * rsqrt(var + eps) * weight + bias
   m.def("layernorm(Tensor x, Tensor weight, Tensor bias, float eps) -> Tensor");
   // AdaRMSNorm: modulation -> (scale, shift, gate); returns (out, gate)
@@ -75,7 +89,10 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("cu_seqlens_from_grid(Tensor grid_thw) -> Tensor");
   // Paged-KV GQA decode attention (split-K, CUDA Graph compatible)
   m.def("attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, "
-        "Tensor seq_lens, float sm_scale) -> Tensor");
+        "Tensor seq_lens, float sm_scale, Tensor? k_new=None, Tensor? v_new=None) -> Tensor");
+  // Batched scatter write of per-layer K/V tokens into paged KV caches (one kernel)
+  m.def("paged_kv_write(Tensor k_cache, Tensor v_cache, Tensor[] ks, Tensor[] vs, "
+        "int[] layer_ids, Tensor block_ids, Tensor offsets) -> ()");
   // Fused embedding lookup + masked visual-token injection
   m.def("masked_embedding_lookup(Tensor weight, Tensor indices, Tensor mask, Tensor source) "
         "-> Tensor");
@@ -94,7 +111,7 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("silu_and_mul_quant(Tensor gate, Tensor up) -> (Tensor, Tensor)");
   // W8A8 int8 linear: y = (x_q @ w_q^T) dequantized per token / per channel
   m.def("linear_w8a8(Tensor x_q, Tensor x_scale, Tensor w_q, Tensor w_scale, "
-        "Tensor? bias, ScalarType? out_dtype=None) -> Tensor");
+        "Tensor? bias, ScalarType? out_dtype=None, Tensor? out=None) -> Tensor");
   // AWQ int4 pack / unpack (AWQ nibble order)
   m.def("pack_int4(Tensor x) -> Tensor");
   m.def("unpack_int4(Tensor packed) -> Tensor");
@@ -121,13 +138,18 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
+  m.impl("rmsnorm_silu_mul_quant", &tinyops::RmsNormSiluMulQuant);
   m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("causal_conv", &tinyops::CausalConv);
   m.impl("causal_conv_decode", &tinyops::CausalConvDecode);
   m.impl("sigmoid_gate_mul", &tinyops::SigmoidGateMul);
+  m.impl("sigmoid_gate_mul_quant", &tinyops::SigmoidGateMulQuant);
   m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
+  m.impl("add_gemma_rmsnorm", &tinyops::AddGemmaRmsNorm);
+  m.impl("gemma_rmsnorm_quant", &tinyops::GemmaRmsNormQuant);
+  m.impl("add_gemma_rmsnorm_quant", &tinyops::AddGemmaRmsNormQuant);
   m.impl("layernorm", &tinyops::LayerNorm);
   m.impl("adarmsnorm", &tinyops::AdaRmsNorm);
   m.impl("apply_rope", &tinyops::ApplyRope);
@@ -144,6 +166,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("unpad", &tinyops::Unpad);
   m.impl("cu_seqlens_from_grid", &tinyops::CuSeqlensFromGrid);
   m.impl("attention_decode", &tinyops::AttentionDecode);
+  m.impl("paged_kv_write", &tinyops::PagedKvWrite);
   m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
   m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);
   m.impl("flow_update", &tinyops::FlowUpdate);
@@ -169,13 +192,18 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
+  m.impl("rmsnorm_silu_mul_quant", &tinyops::RmsNormSiluMulQuant);
   m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("causal_conv", &tinyops::CausalConv);
   m.impl("causal_conv_decode", &tinyops::CausalConvDecode);
   m.impl("sigmoid_gate_mul", &tinyops::SigmoidGateMul);
+  m.impl("sigmoid_gate_mul_quant", &tinyops::SigmoidGateMulQuant);
   m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
+  m.impl("add_gemma_rmsnorm", &tinyops::AddGemmaRmsNorm);
+  m.impl("gemma_rmsnorm_quant", &tinyops::GemmaRmsNormQuant);
+  m.impl("add_gemma_rmsnorm_quant", &tinyops::AddGemmaRmsNormQuant);
   m.impl("layernorm", &tinyops::LayerNorm);
   m.impl("adarmsnorm", &tinyops::AdaRmsNorm);
   m.impl("apply_rope", &tinyops::ApplyRope);
@@ -192,6 +220,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("unpad", &tinyops::Unpad);
   m.impl("cu_seqlens_from_grid", &tinyops::CuSeqlensFromGrid);
   m.impl("attention_decode", &tinyops::AttentionDecode);
+  m.impl("paged_kv_write", &tinyops::PagedKvWrite);
   m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
   m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);
   m.impl("flow_update", &tinyops::FlowUpdate);
