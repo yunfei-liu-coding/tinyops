@@ -27,6 +27,8 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation) -> Tensor[]");
   // Sigmoid output gate: y = x * sigmoid(gate)
   m.def("sigmoid_gate_mul(Tensor x, Tensor gate) -> Tensor");
+  // Gated residual: y = residual + out * gate (broadcastable)
+  m.def("gated_residual(Tensor residual, Tensor out, Tensor gate) -> Tensor");
   // RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
   // Gemma RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1 + weight)
@@ -50,6 +52,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("causal_conv", &tinyops::CausalConv);
   m.impl("sigmoid_gate_mul", &tinyops::SigmoidGateMul);
+  m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);
@@ -68,6 +71,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("causal_conv", &tinyops::CausalConv);
   m.impl("sigmoid_gate_mul", &tinyops::SigmoidGateMul);
+  m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);

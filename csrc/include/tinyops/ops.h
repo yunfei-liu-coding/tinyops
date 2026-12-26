@@ -107,6 +107,16 @@ std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tenso
 torch::Tensor SigmoidGateMul(const torch::Tensor& x, const torch::Tensor& gate);
 
 /*!
+ * \brief Gated residual: y = residual + out * gate (like torch.addcmul).
+ * \param residual Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param out Contiguous tensor, same dtype/device as residual, broadcastable with it.
+ * \param gate Contiguous tensor, same dtype/device as residual, broadcastable with it.
+ * \return A newly allocated tensor with the broadcast shape, residual's dtype and device.
+ */
+torch::Tensor GatedResidual(const torch::Tensor& residual, const torch::Tensor& out,
+                            const torch::Tensor& gate);
+
+/*!
  * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
  * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
  * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.

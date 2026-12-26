@@ -6,6 +6,7 @@ from .apply_rope import apply_rope
 from .causal_conv import causal_conv
 from .embedding import embedding
 from .gated_activation import gated_activation
+from .gated_residual import gated_residual
 from .gelu import gelu
 from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
@@ -23,6 +24,7 @@ __all__ = [
     "causal_conv",
     "embedding",
     "gated_activation",
+    "gated_residual",
     "gelu",
     "gelu_tanh",
     "gemma_rmsnorm",

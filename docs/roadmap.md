@@ -59,7 +59,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | GDN q/k L2 normalize | `l2_norm` | ✅ 已实现（per-head 最后一维 L2 归一化，`eps=1e-6`，fp32 归约） |
 | GDN 前置 causal conv | `causal_conv` | ✅ 已实现（depthwise 因果 Conv1d，`kernel=4`，激活 + 3 路 split q/k/v，padded `(B,S,C)`） |
 | Full attention 输出门控 | `sigmoid_gate_mul` | ✅ 已实现：`y = x * sigmoid(gate)`（fp32 计算后 cast） |
-| Gated residual | — | ❌ 需 `addcmul` / `gated_residual`：`residual + out * gate` |
+| Gated residual | `gated_residual` | ✅ 已实现：`residual + out * gate`（等价 `torch.addcmul`，支持广播） |
 | GDN 核心 | — | ❌ 需 `attention_gdn`：prefill chunked delta rule + decode recurrent（state pool/indices） |
 | Conv3d patch embed | — | ❌ 可等价为 reshape + GEMM（kernel = stride 无重叠），封装为 `patch_embed` |
 | Bilinear pos embed | — | ❌ 需 `bilinear_pos_embed`（4 角索引 + 权重加权 gather）或先用 PyTorch 索引组合 |
@@ -78,7 +78,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 6. ✅ `l2_norm`（已实现，per-head L2 normalize，`eps=1e-6`）——Qwen3.5 GDN q/k。
 7. ✅ `causal_conv`（已实现，depthwise causal conv1d，`kernel=4`，激活 + split q/k/v，padded `(B,S,C)`；ragged/decode 状态路径留待 P1 GDN 核心）——Qwen3.5 GDN 前置。
 8. ✅ `sigmoid_gate_mul`（已实现，`y = x * sigmoid(gate)`）——Qwen3.5 full attention 输出门控。
-9. `gated_residual` / `addcmul`（`residual + out * gate`）——残差与门控融合。
+9. ✅ `gated_residual`（已实现，`residual + out * gate`，支持广播，等价 `torch.addcmul`）——残差与门控融合。
 
 **P1：矩阵乘、注意力与 GDN 核心（性能关键）**
 
