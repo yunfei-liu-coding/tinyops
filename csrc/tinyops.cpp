@@ -1,0 +1,48 @@
+/*!
+ * \file tinyops/tinyops.cpp
+ * \brief Registers tinyops operators into the ``torch.ops.tinyops`` namespace.
+ */
+#include <torch/library.h>
+
+#include "tinyops/ops.h"
+
+TORCH_LIBRARY(tinyops, m) {
+  // SiLU (swish) activation: y = x * sigmoid(x) = x / (1 + exp(-x))
+  m.def("silu(Tensor x) -> Tensor");
+  // Exact GELU activation: y = 0.5 * x * (1 + erf(x / sqrt(2)))
+  m.def("gelu(Tensor x) -> Tensor");
+  // Gated activation: y = act(x[..., :N]) * x[..., N:], act in {silu, gelu, gelu_tanh}
+  m.def("gated_activation(Tensor x, str activation) -> Tensor");
+  // RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight
+  m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
+  // Gemma RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1 + weight)
+  m.def("gemma_rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
+  // LayerNorm over the last dim: y = (x - mean) * rsqrt(var + eps) * weight + bias
+  m.def("layernorm(Tensor x, Tensor weight, Tensor bias, float eps) -> Tensor");
+  // AdaRMSNorm: modulation -> (scale, shift, gate); returns (out, gate)
+  m.def("adarmsnorm(Tensor x, Tensor modulation, float eps) -> (Tensor, Tensor)");
+  // NeoX rotate-half RoPE on Q/K with precomputed cos/sin
+  m.def("apply_rope(Tensor q, Tensor k, Tensor cos, Tensor sin) -> (Tensor, Tensor)");
+}
+
+TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
+  m.impl("silu", &tinyops::Silu);
+  m.impl("gelu", &tinyops::Gelu);
+  m.impl("gated_activation", &tinyops::GatedActivation);
+  m.impl("rmsnorm", &tinyops::RmsNorm);
+  m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
+  m.impl("layernorm", &tinyops::LayerNorm);
+  m.impl("adarmsnorm", &tinyops::AdaRmsNorm);
+  m.impl("apply_rope", &tinyops::ApplyRope);
+}
+
+TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
+  m.impl("silu", &tinyops::Silu);
+  m.impl("gelu", &tinyops::Gelu);
+  m.impl("gated_activation", &tinyops::GatedActivation);
+  m.impl("rmsnorm", &tinyops::RmsNorm);
+  m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
+  m.impl("layernorm", &tinyops::LayerNorm);
+  m.impl("adarmsnorm", &tinyops::AdaRmsNorm);
+  m.impl("apply_rope", &tinyops::ApplyRope);
+}

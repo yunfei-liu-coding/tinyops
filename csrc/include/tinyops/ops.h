@@ -1,0 +1,100 @@
+/*!
+ * \file tinyops/ops.h
+ * \brief Operator declarations exposed through the ``torch.ops.tinyops`` namespace.
+ */
+#ifndef TINYOPS_OPS_H_
+#define TINYOPS_OPS_H_
+
+#include <string>
+#include <tuple>
+
+#include <torch/types.h>
+
+namespace tinyops {
+
+/*!
+ * \brief SiLU (swish) activation: y = x * sigmoid(x) = x / (1 + exp(-x)).
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor Silu(const torch::Tensor& x);
+
+/*!
+ * \brief Exact GELU activation: y = 0.5 * x * (1 + erf(x / sqrt(2))).
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor Gelu(const torch::Tensor& x);
+
+/*!
+ * \brief Gated activation: split the last dim of x into (gate, up) halves and compute
+ * y = act(gate) * up, where act is one of "silu", "gelu", "gelu_tanh".
+ * \param x Contiguous floating point tensor (..., 2 * N) on CPU or CUDA.
+ * \param activation Activation name ("silu", "gelu" or "gelu_tanh").
+ * \return A newly allocated tensor of shape (..., N), same dtype and device as x.
+ */
+torch::Tensor GatedActivation(const torch::Tensor& x, const std::string& activation);
+
+/*!
+ * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
+ * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor RmsNorm(const torch::Tensor& x, const torch::Tensor& weight, double eps);
+
+/*!
+ * \brief Gemma RMSNorm over the last dimension:
+ * y = x * rsqrt(mean(x^2) + eps) * (1 + weight).
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
+ * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor GemmaRmsNorm(const torch::Tensor& x, const torch::Tensor& weight, double eps);
+
+/*!
+ * \brief LayerNorm over the last dimension:
+ * y = (x - mean(x)) * rsqrt(var(x) + eps) * weight + bias.
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
+ * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param bias Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param eps Small constant added to the variance before rsqrt.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor LayerNorm(const torch::Tensor& x, const torch::Tensor& weight,
+                        const torch::Tensor& bias, double eps);
+
+/*!
+ * \brief Adaptive RMSNorm with (scale, shift, gate) modulation:
+ *   normed = x * rsqrt(mean(x^2) + eps)
+ *   scale, shift, gate = chunk(modulation, 3, dim=-1)
+ *   out  = (normed * (1 + scale) + shift).to(x.dtype)
+ *   gate = gate.to(x.dtype)
+ * \param x Contiguous floating point tensor (..., H) on CPU or CUDA.
+ * \param modulation Contiguous tensor (..., 3 * H), same dtype and device as x; its leading rows
+ *        broadcast across consecutive groups of x rows (``x_rows / modulation_rows``).
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \return A tuple (out, gate): out has the same shape/dtype/device as x, gate has shape
+ *         ``modulation.shape[:-1] + (H,)`` with the same dtype/device as x.
+ */
+std::tuple<torch::Tensor, torch::Tensor> AdaRmsNorm(const torch::Tensor& x,
+                                                    const torch::Tensor& modulation, double eps);
+
+/*!
+ * \brief NeoX rotate-half RoPE applied to Q/K with precomputed cos/sin:
+ *   out = x * cos + rotate_half(x) * sin,  rotate_half([a, b]) = [-b, a]
+ * \param q Contiguous tensor (..., Hq, D) on CPU or CUDA (float32/float16/bfloat16).
+ * \param k Contiguous tensor (..., Hk, D), same leading dims and dtype as q.
+ * \param cos Contiguous tensor (..., D) with q's leading dims (any floating dtype).
+ * \param sin Contiguous tensor (..., D), same shape and dtype as cos.
+ * \return A tuple (q_out, k_out) with the same shapes/dtypes/devices as q and k.
+ */
+std::tuple<torch::Tensor, torch::Tensor> ApplyRope(const torch::Tensor& q, const torch::Tensor& k,
+                                                   const torch::Tensor& cos,
+                                                   const torch::Tensor& sin);
+
+}  // namespace tinyops
+
+#endif  // TINYOPS_OPS_H_

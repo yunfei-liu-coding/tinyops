@@ -1,0 +1,43 @@
+"""NeoX rotate-half RoPE applied to Q/K with precomputed ``cos`` / ``sin``."""
+from __future__ import annotations
+
+import torch
+
+from .. import _ext
+
+
+def apply_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate ``q`` and ``k`` with precomputed cos/sin tables.
+
+    Applies the NeoX rotate-half convention::
+
+        out = x * cos + rotate_half(x) * sin,  rotate_half([a, b]) = [-b, a]
+
+    ``cos`` and ``sin`` have shape ``q.shape[:-2] + (head_dim,)`` with each half
+    duplicated along the last dim (``[c0..c_{D/2-1}, c0..c_{D/2-1}]``), matching
+    ``gather_cos_sin`` in phyai. They may have a different floating dtype from
+    ``q`` / ``k`` (e.g. fp32 cos/sin with bf16 q/k); rotation is computed in fp32.
+
+    Parameters
+    ----------
+    q : torch.Tensor
+        Contiguous tensor of shape ``(..., Hq, D)`` on CPU or CUDA with dtype
+        float32, float16 or bfloat16.
+    k : torch.Tensor
+        Contiguous tensor of shape ``(..., Hk, D)``, same leading dims and dtype as ``q``.
+    cos : torch.Tensor
+        Contiguous tensor of shape ``(..., D)`` with the same leading dims as ``q``.
+    sin : torch.Tensor
+        Contiguous tensor of shape ``(..., D)``, same shape and dtype as ``cos``.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        ``(q_out, k_out)`` newly allocated, same shapes/dtypes/devices as ``q`` / ``k``.
+    """
+    return _ext.get_namespace().apply_rope(q, k, cos, sin)

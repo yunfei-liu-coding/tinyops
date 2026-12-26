@@ -1,0 +1,127 @@
+"""Benchmark tinyops.gated_activation (gelu) against a torch composite on CUDA.
+
+The input has shape ``(rows, 2 * 8192)`` (pi0.5 MLP gate+up layout) and the
+output has shape ``(rows, 8192)``.
+
+Run with::
+
+    python docs/gated_activation/benchmark.py [--device cuda:0]
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+DOC_DIR = Path(__file__).resolve().parent
+ROOT = DOC_DIR.parents[1]
+for _p in (str(ROOT), str(DOC_DIR.parent)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import tinyops  # noqa: E402
+from _bench_common import (  # noqa: E402
+    DTYPES,
+    TOLERANCES,
+    bench_ms,
+    peak_fp32_tflops,
+    peak_memory_bandwidth_gbs,
+    plot_bandwidth,
+    write_results,
+)
+
+# Approximate gated GELU cost per output element: gelu (8) + multiply (1).
+FLOPS_PER_ELEMENT = 9
+HIDDEN = 8192
+ROWS = [1, 16, 128, 256, 1024, 4096, 16384]
+
+
+def torch_gated(x: torch.Tensor) -> torch.Tensor:
+    gate, up = x.chunk(2, dim=-1)
+    return F.gelu(gate) * up
+
+
+def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
+    x = (torch.randn(rows, 2 * HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    torch.testing.assert_close(
+        tinyops.gated_activation(x, "gelu"), torch_gated(x), **TOLERANCES[dtype]
+    )
+    out_numel = rows * HIDDEN
+    elem = x.element_size()
+    bytes_moved = 3 * out_numel * elem
+    flops = out_numel * FLOPS_PER_ELEMENT
+    rep = max(20, min(2000, 200_000_000 // out_numel))
+    t_ours = bench_ms(lambda: tinyops.gated_activation(x, "gelu"), 10, rep)
+    t_torch = bench_ms(lambda: torch_gated(x), 10, rep)
+
+    def metrics(t_ms: float) -> tuple[float, float]:
+        return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
+
+    bw_ours, tf_ours = metrics(t_ours)
+    bw_torch, tf_torch = metrics(t_torch)
+    return dict(
+        rows=rows,
+        numel=out_numel,
+        mb=bytes_moved / 1e6,
+        t_ours=t_ours,
+        bw_ours=bw_ours,
+        tf_ours=tf_ours,
+        t_torch=t_torch,
+        bw_torch=bw_torch,
+        tf_torch=tf_torch,
+        speedup=t_torch / t_ours,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="cuda:0")
+    args = parser.parse_args()
+    device = torch.device(args.device)
+    props = torch.cuda.get_device_properties(device)
+    peak_bw = peak_memory_bandwidth_gbs(props)
+    peak_tflops = peak_fp32_tflops(props)
+
+    results: dict[str, list[dict]] = {}
+    for name, dtype in DTYPES:
+        results[name] = []
+        for rows in ROWS:
+            r = measure(device, dtype, rows)
+            results[name].append(r)
+            print(
+                f"[{name}] rows={rows:>6,d} hidden={HIDDEN}  ours={r['t_ours']:.4f} ms "
+                f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS)  "
+                f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:7.1f} GB/s)  "
+                f"speedup={r['speedup']:.2f}x"
+            )
+
+    write_results(
+        DOC_DIR / "benchmark_results.md",
+        "Gated Activation (GELU)",
+        props,
+        peak_bw,
+        peak_tflops,
+        FLOPS_PER_ELEMENT,
+        "3 * rows * hidden * elem_size (read gate+up, write out)",
+        results,
+        "rows",
+        "rows",
+    )
+    plot_bandwidth(
+        DOC_DIR / "benchmark.png",
+        f"Gated activation (GELU, hidden={HIDDEN}) benchmark",
+        props,
+        results,
+        "numel",
+        "output elements (rows x hidden)",
+        "tinyops.gated_activation",
+        "torch chunk+gelu+mul",
+    )
+    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,61 @@
+/*!
+ * \file tinyops/activation.h
+ * \brief Host/device scalar activation helpers shared by activation kernels.
+ */
+#ifndef TINYOPS_ACTIVATION_H_
+#define TINYOPS_ACTIVATION_H_
+
+#include <cmath>
+
+namespace tinyops {
+
+__host__ __device__ __forceinline__ float SiluFloat(float x) {
+#ifdef __CUDA_ARCH__
+  return x / (1.0f + __expf(-x));
+#else
+  return x / (1.0f + std::exp(-x));
+#endif
+}
+
+/*! Exact GELU: y = 0.5 * x * (1 + erf(x / sqrt(2))). */
+__host__ __device__ __forceinline__ float GeluFloat(float x) {
+  constexpr float kInvSqrt2 = 0.70710678118654752440f;
+#ifdef __CUDA_ARCH__
+  return 0.5f * x * (1.0f + erff(x * kInvSqrt2));
+#else
+  return 0.5f * x * (1.0f + std::erf(x * kInvSqrt2));
+#endif
+}
+
+/*! Tanh-approximate GELU: y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3))). */
+__host__ __device__ __forceinline__ float GeluTanhFloat(float x) {
+  constexpr float kSqrt2OverPi = 0.7978845608028654f;
+  constexpr float kCoeff = 0.044715f;
+#ifdef __CUDA_ARCH__
+  return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * (x + kCoeff * x * x * x)));
+#else
+  return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + kCoeff * x * x * x)));
+#endif
+}
+
+/*! Activation kinds supported by ``gated_activation``. */
+enum ActKind : int {
+  kActSilu = 0,
+  kActGelu = 1,
+  kActGeluTanh = 2,
+};
+
+template <int kAct>
+__host__ __device__ __forceinline__ float ActFloat(float x) {
+  if constexpr (kAct == kActSilu) {
+    return SiluFloat(x);
+  } else if constexpr (kAct == kActGelu) {
+    return GeluFloat(x);
+  } else {
+    return GeluTanhFloat(x);
+  }
+}
+
+}  // namespace tinyops
+
+#endif  // TINYOPS_ACTIVATION_H_
