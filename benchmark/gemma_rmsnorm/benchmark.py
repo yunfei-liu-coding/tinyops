@@ -1,8 +1,8 @@
-"""Benchmark tinyops.layernorm against torch.nn.functional.layer_norm on CUDA.
+"""Benchmark tinyops.gemma_rmsnorm against a torch reference on CUDA.
 
 Run with::
 
-    python docs/layernorm/benchmark.py [--device cuda:0]
+    python benchmark/gemma_rmsnorm/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -11,11 +11,10 @@ import sys
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -30,33 +29,34 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Per element: subtract mean, square, *inv_std, *weight, +bias.
-FLOPS_PER_ELEMENT = 6
-EPS = 1e-5
+# Per element: x*x, sum add, *inv_rms, *(1 + weight).
+FLOPS_PER_ELEMENT = 4
+EPS = 1e-6
 HIDDEN = 4096
 ROWS = [1, 16, 128, 256, 1024, 4096, 16384]
 
 
-def torch_layernorm(x, weight, bias):
-    return F.layer_norm(x, (x.shape[-1],), weight, bias, EPS)
+def torch_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    x_f = x.float()
+    inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + EPS)
+    return (x_f * inv_rms * (1.0 + weight.float())).to(x.dtype)
 
 
 def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
     x = (torch.randn(rows, HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
-    weight = (torch.randn(HIDDEN, dtype=torch.float32, device=device) * 0.1 + 1.0).to(dtype)
-    bias = (torch.randn(HIDDEN, dtype=torch.float32, device=device) * 0.1).to(dtype)
+    weight = (torch.randn(HIDDEN, dtype=torch.float32, device=device) * 0.1).to(dtype)
     torch.testing.assert_close(
-        tinyops.layernorm(x, weight, bias, EPS),
-        torch_layernorm(x, weight, bias),
+        tinyops.gemma_rmsnorm(x, weight, EPS),
+        torch_gemma_rmsnorm(x, weight),
         **TOLERANCES[dtype],
     )
     numel = rows * HIDDEN
     elem = x.element_size()
-    bytes_moved = (2 * numel + 2 * HIDDEN) * elem
+    bytes_moved = (2 * numel + HIDDEN) * elem
     flops = numel * FLOPS_PER_ELEMENT
     rep = max(20, min(2000, 200_000_000 // numel))
-    t_ours = bench_ms(lambda: tinyops.layernorm(x, weight, bias, EPS), 10, rep)
-    t_torch = bench_ms(lambda: torch_layernorm(x, weight, bias), 10, rep)
+    t_ours = bench_ms(lambda: tinyops.gemma_rmsnorm(x, weight, EPS), 10, rep)
+    t_torch = bench_ms(lambda: torch_gemma_rmsnorm(x, weight), 10, rep)
 
     def metrics(t_ms: float) -> tuple[float, float]:
         return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
@@ -100,28 +100,28 @@ def main() -> None:
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "LayerNorm",
+        BENCH_DIR / "benchmark_results.md",
+        "Gemma RMSNorm",
         props,
         peak_bw,
         peak_tflops,
         FLOPS_PER_ELEMENT,
-        "(2 * numel + 2 * hidden) * elem_size",
+        "(2 * numel + hidden) * elem_size",
         results,
         "rows",
         "rows",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        f"LayerNorm benchmark (hidden={HIDDEN})",
+        BENCH_DIR / "benchmark.png",
+        f"Gemma RMSNorm benchmark (hidden={HIDDEN})",
         props,
         results,
         "numel",
         f"total elements (rows x {HIDDEN})",
-        "tinyops.layernorm",
-        "torch F.layer_norm",
+        "tinyops.gemma_rmsnorm",
+        "torch reference",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

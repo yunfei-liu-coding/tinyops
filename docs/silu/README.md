@@ -102,9 +102,9 @@ g.replay()                # static_y 即为新输入的结果
 
 ### 结果图
 
-![SiLU benchmark](benchmark.png)
+![SiLU benchmark](../../benchmark/silu/benchmark.png)
 
-完整数据（含 1K~64M 全部尺寸）见 [benchmark_results.md](benchmark_results.md)，关键尺寸数据（大尺寸结果稳定，小尺寸受 ~5 µs launch 开销与系统噪声影响）：
+完整数据（含 1K~64M 全部尺寸）见 [benchmark_results.md](../../benchmark/silu/benchmark_results.md)，关键尺寸数据（大尺寸结果稳定，小尺寸受 ~5 µs launch 开销与系统噪声影响）：
 
 | dtype | numel | bytes (MB) | tinyops (ms) | tinyops GB/s | tinyops TFLOPS | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -151,6 +151,6 @@ g.replay()                # static_y 即为新输入的结果
 ### 复现
 
 ```bash
-python docs/silu/benchmark.py
+python benchmark/silu/benchmark.py
 # 可选：--device cuda:0
 ```

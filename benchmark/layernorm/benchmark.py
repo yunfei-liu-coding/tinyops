@@ -1,11 +1,8 @@
-"""Benchmark tinyops.gated_activation (gelu) against a torch composite on CUDA.
-
-The input has shape ``(rows, 2 * 8192)`` (pi0.5 MLP gate+up layout) and the
-output has shape ``(rows, 8192)``.
+"""Benchmark tinyops.layernorm against torch.nn.functional.layer_norm on CUDA.
 
 Run with::
 
-    python docs/gated_activation/benchmark.py [--device cuda:0]
+    python benchmark/layernorm/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -16,9 +13,9 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -33,29 +30,33 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Approximate gated GELU cost per output element: gelu (8) + multiply (1).
-FLOPS_PER_ELEMENT = 9
-HIDDEN = 8192
+# Per element: subtract mean, square, *inv_std, *weight, +bias.
+FLOPS_PER_ELEMENT = 6
+EPS = 1e-5
+HIDDEN = 4096
 ROWS = [1, 16, 128, 256, 1024, 4096, 16384]
 
 
-def torch_gated(x: torch.Tensor) -> torch.Tensor:
-    gate, up = x.chunk(2, dim=-1)
-    return F.gelu(gate) * up
+def torch_layernorm(x, weight, bias):
+    return F.layer_norm(x, (x.shape[-1],), weight, bias, EPS)
 
 
 def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
-    x = (torch.randn(rows, 2 * HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    x = (torch.randn(rows, HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    weight = (torch.randn(HIDDEN, dtype=torch.float32, device=device) * 0.1 + 1.0).to(dtype)
+    bias = (torch.randn(HIDDEN, dtype=torch.float32, device=device) * 0.1).to(dtype)
     torch.testing.assert_close(
-        tinyops.gated_activation(x, "gelu"), torch_gated(x), **TOLERANCES[dtype]
+        tinyops.layernorm(x, weight, bias, EPS),
+        torch_layernorm(x, weight, bias),
+        **TOLERANCES[dtype],
     )
-    out_numel = rows * HIDDEN
+    numel = rows * HIDDEN
     elem = x.element_size()
-    bytes_moved = 3 * out_numel * elem
-    flops = out_numel * FLOPS_PER_ELEMENT
-    rep = max(20, min(2000, 200_000_000 // out_numel))
-    t_ours = bench_ms(lambda: tinyops.gated_activation(x, "gelu"), 10, rep)
-    t_torch = bench_ms(lambda: torch_gated(x), 10, rep)
+    bytes_moved = (2 * numel + 2 * HIDDEN) * elem
+    flops = numel * FLOPS_PER_ELEMENT
+    rep = max(20, min(2000, 200_000_000 // numel))
+    t_ours = bench_ms(lambda: tinyops.layernorm(x, weight, bias, EPS), 10, rep)
+    t_torch = bench_ms(lambda: torch_layernorm(x, weight, bias), 10, rep)
 
     def metrics(t_ms: float) -> tuple[float, float]:
         return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
@@ -64,7 +65,7 @@ def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
     bw_torch, tf_torch = metrics(t_torch)
     return dict(
         rows=rows,
-        numel=out_numel,
+        numel=numel,
         mb=bytes_moved / 1e6,
         t_ours=t_ours,
         bw_ours=bw_ours,
@@ -99,28 +100,28 @@ def main() -> None:
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "Gated Activation (GELU)",
+        BENCH_DIR / "benchmark_results.md",
+        "LayerNorm",
         props,
         peak_bw,
         peak_tflops,
         FLOPS_PER_ELEMENT,
-        "3 * rows * hidden * elem_size (read gate+up, write out)",
+        "(2 * numel + 2 * hidden) * elem_size",
         results,
         "rows",
         "rows",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        f"Gated activation (GELU, hidden={HIDDEN}) benchmark",
+        BENCH_DIR / "benchmark.png",
+        f"LayerNorm benchmark (hidden={HIDDEN})",
         props,
         results,
         "numel",
-        "output elements (rows x hidden)",
-        "tinyops.gated_activation",
-        "torch chunk+gelu+mul",
+        f"total elements (rows x {HIDDEN})",
+        "tinyops.layernorm",
+        "torch F.layer_norm",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ split ``(2048, 2048, 4096)``, SiLU activation.
 
 Run with::
 
-    python docs/causal_conv/benchmark.py [--device cuda:0]
+    python benchmark/causal_conv/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -131,7 +131,7 @@ def main() -> None:
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
+        BENCH_DIR / "benchmark_results.md",
         "Causal Conv1d + SiLU + Split",
         props,
         peak_bw,
@@ -143,7 +143,7 @@ def main() -> None:
         "seq",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
+        BENCH_DIR / "benchmark.png",
         "Causal Conv1d benchmark (channels=8192, kernel=4, split=(2048,2048,4096))",
         props,
         results,
@@ -152,7 +152,7 @@ def main() -> None:
         "tinyops.causal_conv",
         "torch conv1d + silu + split",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

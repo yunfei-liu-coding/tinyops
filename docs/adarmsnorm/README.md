@@ -55,9 +55,9 @@ gate = gate.to(x.dtype)
 - 形状：`x=(rows, 1024)`，`modulation=(1, 3072)`（pi0.5 预计算调制表的单行广播用法），`rows ∈ {1, 16, 128, 256, 1024, 4096, 16384}`，与 PyTorch eager 参考对比
 - 指标：访存量 `(2 * numel + 4 * hidden) * elem_size`（x 读写、modulation 读、gate 写），算力按 `6 FLOPs/elem` 估算
 
-![AdaRMSNorm benchmark](benchmark.png)
+![AdaRMSNorm benchmark](../../benchmark/adarmsnorm/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`rows=16,384, hidden=1024`）：
+完整数据见 [benchmark_results.md](../../benchmark/adarmsnorm/benchmark_results.md)，关键尺寸（`rows=16,384, hidden=1024`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -70,5 +70,5 @@ gate = gate.to(x.dtype)
 ### 复现
 
 ```bash
-python docs/adarmsnorm/benchmark.py
+python benchmark/adarmsnorm/benchmark.py
 ```

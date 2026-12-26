@@ -46,9 +46,9 @@ y = x * rsqrt(sum(x^2, dim=-1) + eps)
 - 形状：`hidden=128`（GDN head_dim），`rows ∈ {64, 256, 1024, 4096, 16384}`，与 PyTorch 组合实现（fp32 平方和 + rsqrt + 缩放）对比
 - 指标：访存量 `2 * numel * elem_size`（读 x、写 y），算力按 `4 FLOPs/elem` 估算
 
-![L2 Norm benchmark](benchmark.png)
+![L2 Norm benchmark](../../benchmark/l2_norm/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`rows=16,384, hidden=128`）：
+完整数据见 [benchmark_results.md](../../benchmark/l2_norm/benchmark_results.md)，关键尺寸（`rows=16,384, hidden=128`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -61,5 +61,5 @@ y = x * rsqrt(sum(x^2, dim=-1) + eps)
 ### 复现
 
 ```bash
-python docs/l2_norm/benchmark.py
+python benchmark/l2_norm/benchmark.py
 ```

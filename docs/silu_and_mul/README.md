@@ -47,9 +47,9 @@ y = silu(gate) * up
 - 扫描：一维张量 `n ∈ {4K, 64K, 256K, 1M, 4M, 16M, 64M}`，与 `F.silu(gate) * up` 对比
 - 指标：访存量 `3 * numel * elem_size`（读 gate/up、写 out），算力按 `6 FLOPs/elem` 估算
 
-![SiLU And Mul benchmark](benchmark.png)
+![SiLU And Mul benchmark](../../benchmark/silu_and_mul/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`n=67,108,864`）：
+完整数据见 [benchmark_results.md](../../benchmark/silu_and_mul/benchmark_results.md)，关键尺寸（`n=67,108,864`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -62,5 +62,5 @@ y = silu(gate) * up
 ### 复现
 
 ```bash
-python docs/silu_and_mul/benchmark.py
+python benchmark/silu_and_mul/benchmark.py
 ```

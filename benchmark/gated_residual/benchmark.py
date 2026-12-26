@@ -8,7 +8,7 @@ Runs two configurations:
 
 Run with::
 
-    python docs/gated_residual/benchmark.py [--device cuda:0]
+    python benchmark/gated_residual/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ from pathlib import Path
 
 import torch
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -120,7 +120,7 @@ def run_config(device: torch.device, props, name: str, mode: str, keys: list[int
                 f"speedup={r['speedup']:.2f}x"
             )
     write_results(
-        DOC_DIR / results_name,
+        BENCH_DIR / results_name,
         f"Gated Residual ({name})",
         props,
         peak_bw,
@@ -132,7 +132,7 @@ def run_config(device: torch.device, props, name: str, mode: str, keys: list[int
         x_label,
     )
     plot_bandwidth(
-        DOC_DIR / plot_name,
+        BENCH_DIR / plot_name,
         f"Gated Residual benchmark ({name})",
         props,
         results,
@@ -141,7 +141,7 @@ def run_config(device: torch.device, props, name: str, mode: str, keys: list[int
         "tinyops.gated_residual",
         "torch.addcmul",
     )
-    print(f"wrote {DOC_DIR / plot_name} and {DOC_DIR / results_name}")
+    print(f"wrote {BENCH_DIR / plot_name} and {BENCH_DIR / results_name}")
 
 
 def main() -> None:

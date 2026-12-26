@@ -1,11 +1,11 @@
-"""Benchmark tinyops.adarmsnorm against a torch reference on CUDA.
+"""Benchmark tinyops.gated_activation (gelu) against a torch composite on CUDA.
 
-Uses pi0.5's broadcast shape: ``x=(rows, 1024)`` and a single modulation row
-``modulation=(1, 3072)`` applied across all rows.
+The input has shape ``(rows, 2 * 8192)`` (pi0.5 MLP gate+up layout) and the
+output has shape ``(rows, 8192)``.
 
 Run with::
 
-    python docs/adarmsnorm/benchmark.py [--device cuda:0]
+    python benchmark/gated_activation/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -14,10 +14,11 @@ import sys
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -32,37 +33,29 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Per element: x*x, sum add, *inv_rms, *(1+scale), +shift.
-FLOPS_PER_ELEMENT = 6
-EPS = 1e-6
-HIDDEN = 1024
+# Approximate gated GELU cost per output element: gelu (8) + multiply (1).
+FLOPS_PER_ELEMENT = 9
+HIDDEN = 8192
 ROWS = [1, 16, 128, 256, 1024, 4096, 16384]
 
 
-def torch_adarmsnorm(x: torch.Tensor, modulation: torch.Tensor):
-    dtype = x.dtype
-    xf = x.float()
-    inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + EPS)
-    scale, shift, gate = modulation.chunk(3, dim=-1)
-    out = (xf * inv_rms * (1.0 + scale.float()) + shift.float()).to(dtype)
-    return out, gate.to(dtype)
+def torch_gated(x: torch.Tensor) -> torch.Tensor:
+    gate, up = x.chunk(2, dim=-1)
+    return F.gelu(gate) * up
 
 
 def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
-    x = (torch.randn(rows, HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
-    modulation = (torch.randn(1, 3 * HIDDEN, dtype=torch.float32, device=device) * 0.5).to(dtype)
-    out, gate = tinyops.adarmsnorm(x, modulation, EPS)
-    ref_out, ref_gate = torch_adarmsnorm(x, modulation)
-    torch.testing.assert_close(out, ref_out, **TOLERANCES[dtype])
-    torch.testing.assert_close(gate, ref_gate, rtol=0, atol=0)
-
-    numel = rows * HIDDEN
+    x = (torch.randn(rows, 2 * HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    torch.testing.assert_close(
+        tinyops.gated_activation(x, "gelu"), torch_gated(x), **TOLERANCES[dtype]
+    )
+    out_numel = rows * HIDDEN
     elem = x.element_size()
-    bytes_moved = (2 * numel + 4 * HIDDEN) * elem
-    flops = numel * FLOPS_PER_ELEMENT
-    rep = max(20, min(2000, 200_000_000 // numel))
-    t_ours = bench_ms(lambda: tinyops.adarmsnorm(x, modulation, EPS), 10, rep)
-    t_torch = bench_ms(lambda: torch_adarmsnorm(x, modulation), 10, rep)
+    bytes_moved = 3 * out_numel * elem
+    flops = out_numel * FLOPS_PER_ELEMENT
+    rep = max(20, min(2000, 200_000_000 // out_numel))
+    t_ours = bench_ms(lambda: tinyops.gated_activation(x, "gelu"), 10, rep)
+    t_torch = bench_ms(lambda: torch_gated(x), 10, rep)
 
     def metrics(t_ms: float) -> tuple[float, float]:
         return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
@@ -71,7 +64,7 @@ def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
     bw_torch, tf_torch = metrics(t_torch)
     return dict(
         rows=rows,
-        numel=numel,
+        numel=out_numel,
         mb=bytes_moved / 1e6,
         t_ours=t_ours,
         bw_ours=bw_ours,
@@ -106,28 +99,28 @@ def main() -> None:
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "AdaRMSNorm",
+        BENCH_DIR / "benchmark_results.md",
+        "Gated Activation (GELU)",
         props,
         peak_bw,
         peak_tflops,
         FLOPS_PER_ELEMENT,
-        "(2 * numel + 4 * hidden) * elem_size (x read/write, modulation read, gate write)",
+        "3 * rows * hidden * elem_size (read gate+up, write out)",
         results,
         "rows",
         "rows",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        f"AdaRMSNorm benchmark (hidden={HIDDEN}, broadcast modulation row)",
+        BENCH_DIR / "benchmark.png",
+        f"Gated activation (GELU, hidden={HIDDEN}) benchmark",
         props,
         results,
         "numel",
-        f"total elements (rows x {HIDDEN})",
-        "tinyops.adarmsnorm",
-        "torch reference",
+        "output elements (rows x hidden)",
+        "tinyops.gated_activation",
+        "torch chunk+gelu+mul",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

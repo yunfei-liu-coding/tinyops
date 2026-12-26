@@ -1,8 +1,8 @@
-"""Benchmark tinyops.gelu_tanh against torch tanh-approximate GELU on CUDA.
+"""Benchmark tinyops.gelu against torch.nn.functional.gelu on CUDA.
 
 Run with::
 
-    python docs/gelu_tanh/benchmark.py [--device cuda:0]
+    python benchmark/gelu/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -30,24 +30,20 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Approximate tanh-GELU cost: x^2, x^3, *0.044715, +x, *sqrt(2/pi), tanh, 1+, 0.5*x, mul.
-FLOPS_PER_ELEMENT = 10
+# Approximate GELU cost: x/sqrt(2), erf, 1+, 0.5*x, mul.
+FLOPS_PER_ELEMENT = 8
 SIZES = [4096, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
-
-
-def reference(x: torch.Tensor) -> torch.Tensor:
-    return F.gelu(x, approximate="tanh")
 
 
 def measure(device: torch.device, dtype: torch.dtype, n: int) -> dict:
     x = (torch.randn(n, dtype=torch.float32, device=device) * 4.0).to(dtype)
-    torch.testing.assert_close(tinyops.gelu_tanh(x), reference(x), **TOLERANCES[dtype])
+    torch.testing.assert_close(tinyops.gelu(x), F.gelu(x), **TOLERANCES[dtype])
     elem = x.element_size()
     bytes_moved = 2 * n * elem
     flops = n * FLOPS_PER_ELEMENT
     rep = max(20, min(2000, 200_000_000 // n))
-    t_ours = bench_ms(lambda: tinyops.gelu_tanh(x), 10, rep)
-    t_torch = bench_ms(lambda: reference(x), 10, rep)
+    t_ours = bench_ms(lambda: tinyops.gelu(x), 10, rep)
+    t_torch = bench_ms(lambda: F.gelu(x), 10, rep)
 
     def metrics(t_ms: float) -> tuple[float, float]:
         return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
@@ -91,8 +87,8 @@ def main() -> None:
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "Tanh GELU",
+        BENCH_DIR / "benchmark_results.md",
+        "GELU",
         props,
         peak_bw,
         peak_tflops,
@@ -103,16 +99,16 @@ def main() -> None:
         "n",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        "Tanh GELU benchmark",
+        BENCH_DIR / "benchmark.png",
+        "GELU benchmark",
         props,
         results,
         "n",
         "total elements",
-        "tinyops.gelu_tanh",
-        "torch F.gelu(approximate='tanh')",
+        "tinyops.gelu",
+        "torch F.gelu",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

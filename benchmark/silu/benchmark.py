@@ -3,12 +3,12 @@
 Measures latency over a range of tensor sizes for float32 / float16 / bfloat16,
 derives achieved memory bandwidth and compute throughput, then writes:
 
-- ``docs/silu/benchmark.png``          (bandwidth & throughput vs. size chart)
-- ``docs/silu/benchmark_results.md``   (per-size result tables)
+- ``benchmark/silu/benchmark.png``          (bandwidth & throughput vs. size chart)
+- ``benchmark/silu/benchmark_results.md``   (per-size result tables)
 
 Run with::
 
-    python docs/silu/benchmark.py [--device cuda:0]
+    python benchmark/silu/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -158,7 +158,7 @@ def main() -> None:
                 f"| {r['tf_ours']:.2f} | {r['t_torch']:.4f} | {r['bw_torch']:.1f} "
                 f"| {r['tf_torch']:.2f} | {r['speedup']:.2f}x |"
             )
-    (DOC_DIR / "benchmark_results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (BENCH_DIR / "benchmark_results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # ------------------------------------------------------------------ chart
     fig, axes = plt.subplots(len(DTYPES), 2, figsize=(12.5, 4.1 * len(DTYPES)))
@@ -200,8 +200,8 @@ def main() -> None:
 
     fig.suptitle(f"SiLU benchmark on {props.name}")
     fig.tight_layout()
-    fig.savefig(DOC_DIR / "benchmark.png", dpi=150)
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    fig.savefig(BENCH_DIR / "benchmark.png", dpi=150)
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

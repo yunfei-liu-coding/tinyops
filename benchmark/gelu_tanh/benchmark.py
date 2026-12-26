@@ -1,8 +1,8 @@
-"""Benchmark tinyops.l2_norm against a torch composite on CUDA.
+"""Benchmark tinyops.gelu_tanh against torch tanh-approximate GELU on CUDA.
 
 Run with::
 
-    python docs/l2_norm/benchmark.py [--device cuda:0]
+    python benchmark/gelu_tanh/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ import sys
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -29,31 +30,24 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Per element: x^2 mul, add into sum, rsqrt amortized, scale mul.
-FLOPS_PER_ELEMENT = 4
-HIDDEN = 128
-EPS = 1e-6
-ROWS = [64, 256, 1024, 4096, 16384]
+# Approximate tanh-GELU cost: x^2, x^3, *0.044715, +x, *sqrt(2/pi), tanh, 1+, 0.5*x, mul.
+FLOPS_PER_ELEMENT = 10
+SIZES = [4096, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
 
 
-def torch_l2_norm(x, eps=EPS):
-    xf = x.float()
-    return (xf * torch.rsqrt(xf.pow(2).sum(dim=-1, keepdim=True) + eps)).to(x.dtype)
+def reference(x: torch.Tensor) -> torch.Tensor:
+    return F.gelu(x, approximate="tanh")
 
 
-def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
-    x = (torch.randn(rows, HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
-
-    y = tinyops.l2_norm(x, EPS)
-    torch.testing.assert_close(y, torch_l2_norm(x), **TOLERANCES[dtype])
-
+def measure(device: torch.device, dtype: torch.dtype, n: int) -> dict:
+    x = (torch.randn(n, dtype=torch.float32, device=device) * 4.0).to(dtype)
+    torch.testing.assert_close(tinyops.gelu_tanh(x), reference(x), **TOLERANCES[dtype])
     elem = x.element_size()
-    numel = rows * HIDDEN
-    bytes_moved = 2 * numel * elem
-    flops = numel * FLOPS_PER_ELEMENT
-    rep = max(20, min(2000, 200_000_000 // numel))
-    t_ours = bench_ms(lambda: tinyops.l2_norm(x, EPS), 10, rep)
-    t_torch = bench_ms(lambda: torch_l2_norm(x), 10, rep)
+    bytes_moved = 2 * n * elem
+    flops = n * FLOPS_PER_ELEMENT
+    rep = max(20, min(2000, 200_000_000 // n))
+    t_ours = bench_ms(lambda: tinyops.gelu_tanh(x), 10, rep)
+    t_torch = bench_ms(lambda: reference(x), 10, rep)
 
     def metrics(t_ms: float) -> tuple[float, float]:
         return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
@@ -61,8 +55,8 @@ def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
     bw_ours, tf_ours = metrics(t_ours)
     bw_torch, tf_torch = metrics(t_torch)
     return dict(
-        rows=rows,
-        numel=numel,
+        n=n,
+        numel=n,
         mb=bytes_moved / 1e6,
         t_ours=t_ours,
         bw_ours=bw_ours,
@@ -86,39 +80,39 @@ def main() -> None:
     results: dict[str, list[dict]] = {}
     for name, dtype in DTYPES:
         results[name] = []
-        for rows in ROWS:
-            r = measure(device, dtype, rows)
+        for n in SIZES:
+            r = measure(device, dtype, n)
             results[name].append(r)
             print(
-                f"[{name}] rows={rows:>6,d}  ours={r['t_ours']:.4f} ms "
+                f"[{name}] n={n:>10,d}  ours={r['t_ours']:.4f} ms "
                 f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS)  "
                 f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:7.1f} GB/s)  "
                 f"speedup={r['speedup']:.2f}x"
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "L2 Norm",
+        BENCH_DIR / "benchmark_results.md",
+        "Tanh GELU",
         props,
         peak_bw,
         peak_tflops,
         FLOPS_PER_ELEMENT,
         "2 * numel * elem_size",
         results,
-        "rows",
-        "rows",
+        "n",
+        "n",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        "L2 Norm benchmark (hidden=128)",
+        BENCH_DIR / "benchmark.png",
+        "Tanh GELU benchmark",
         props,
         results,
-        "rows",
-        "rows (heads)",
-        "tinyops.l2_norm",
-        "torch composite",
+        "n",
+        "total elements",
+        "tinyops.gelu_tanh",
+        "torch F.gelu(approximate='tanh')",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

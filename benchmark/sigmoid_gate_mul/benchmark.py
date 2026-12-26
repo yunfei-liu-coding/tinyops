@@ -1,8 +1,8 @@
-"""Benchmark tinyops.silu_and_mul against torch F.silu(gate) * up on CUDA.
+"""Benchmark tinyops.sigmoid_gate_mul against torch x * sigmoid(gate) on CUDA.
 
 Run with::
 
-    python docs/silu_and_mul/benchmark.py [--device cuda:0]
+    python benchmark/sigmoid_gate_mul/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -11,11 +11,10 @@ import sys
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -30,26 +29,26 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Approximate cost per output element: exp, add, reciprocal/mul, mul.
-FLOPS_PER_ELEMENT = 6
+# Per element: exp, add, reciprocal, mul.
+FLOPS_PER_ELEMENT = 4
 SIZES = [4096, 65536, 262144, 1048576, 4194304, 16777216, 67108864]
 
 
-def reference(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    return F.silu(gate) * up
+def reference(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    return x * torch.sigmoid(gate)
 
 
 def measure(device: torch.device, dtype: torch.dtype, n: int) -> dict:
+    x = (torch.randn(n, dtype=torch.float32, device=device) * 2.0).to(dtype)
     gate = (torch.randn(n, dtype=torch.float32, device=device) * 2.0).to(dtype)
-    up = (torch.randn(n, dtype=torch.float32, device=device) * 2.0).to(dtype)
-    torch.testing.assert_close(tinyops.silu_and_mul(gate, up), reference(gate, up),
-                               **TOLERANCES[dtype])
-    elem = gate.element_size()
+    ref_fp32 = (x.float() * torch.sigmoid(gate.float())).to(dtype)
+    torch.testing.assert_close(tinyops.sigmoid_gate_mul(x, gate), ref_fp32, **TOLERANCES[dtype])
+    elem = x.element_size()
     bytes_moved = 3 * n * elem
     flops = n * FLOPS_PER_ELEMENT
     rep = max(20, min(2000, 200_000_000 // n))
-    t_ours = bench_ms(lambda: tinyops.silu_and_mul(gate, up), 10, rep)
-    t_torch = bench_ms(lambda: reference(gate, up), 10, rep)
+    t_ours = bench_ms(lambda: tinyops.sigmoid_gate_mul(x, gate), 10, rep)
+    t_torch = bench_ms(lambda: reference(x, gate), 10, rep)
 
     def metrics(t_ms: float) -> tuple[float, float]:
         return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
@@ -93,8 +92,8 @@ def main() -> None:
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "SiLU And Mul",
+        BENCH_DIR / "benchmark_results.md",
+        "Sigmoid Gate Mul",
         props,
         peak_bw,
         peak_tflops,
@@ -105,16 +104,16 @@ def main() -> None:
         "n",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        "SiLU And Mul benchmark",
+        BENCH_DIR / "benchmark.png",
+        "Sigmoid Gate Mul benchmark",
         props,
         results,
         "n",
         "total elements",
-        "tinyops.silu_and_mul",
-        "torch F.silu(gate) * up",
+        "tinyops.sigmoid_gate_mul",
+        "torch x * sigmoid(gate)",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

@@ -58,9 +58,9 @@ out = x * cos + rotate_half(x) * sin
   - `T ∈ {16, 128, 1024, 4096, 16384}`，与 PyTorch 组合实现（`rotate_half` + 两次乘加）对比
 - 指标：访存量 `2 * qk_numel * elem_size + 2 * T * rotary_dim * 4`，算力按 `3 * rotary_dim / head_dim FLOPs/元素` 估算
 
-![Apply RoPE full benchmark](benchmark.png)
+![Apply RoPE full benchmark](../../benchmark/apply_rope/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`T=16,384`，full rotary）：
+完整数据见 [benchmark_results.md](../../benchmark/apply_rope/benchmark_results.md)，关键尺寸（`T=16,384`，full rotary）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -68,9 +68,9 @@ out = x * cos + rotate_half(x) * sin
 | float16 | 0.1347 | 373.6 | 0.3874 | 129.9 | 2.88x |
 | bfloat16 | 0.1478 | 340.6 | 0.3978 | 126.5 | 2.69x |
 
-![Apply RoPE partial benchmark](benchmark_partial.png)
+![Apply RoPE partial benchmark](../../benchmark/apply_rope/benchmark_partial.png)
 
-partial rotary 完整数据见 [benchmark_partial_results.md](benchmark_partial_results.md)，关键尺寸（`T=16,384`，`head_dim=256, rotary_dim=64`）：
+partial rotary 完整数据见 [benchmark_partial_results.md](../../benchmark/apply_rope/benchmark_partial_results.md)，关键尺寸（`T=16,384`，`head_dim=256, rotary_dim=64`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -83,5 +83,5 @@ partial rotary 完整数据见 [benchmark_partial_results.md](benchmark_partial_
 ### 复现
 
 ```bash
-python docs/apply_rope/benchmark.py
+python benchmark/apply_rope/benchmark.py
 ```

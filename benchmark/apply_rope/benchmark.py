@@ -10,7 +10,7 @@ Runs two configurations:
 
 Run with::
 
-    python docs/apply_rope/benchmark.py [--device cuda:0]
+    python benchmark/apply_rope/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -20,9 +20,9 @@ from pathlib import Path
 
 import torch
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -156,7 +156,7 @@ def run_config(device: torch.device, props, cfg: dict) -> None:
             )
 
     write_results(
-        DOC_DIR / cfg["results_name"],
+        BENCH_DIR / cfg["results_name"],
         f"Apply RoPE ({cfg['name']} rotary)",
         props,
         peak_bw,
@@ -168,7 +168,7 @@ def run_config(device: torch.device, props, cfg: dict) -> None:
         "tokens",
     )
     plot_bandwidth(
-        DOC_DIR / cfg["plot_name"],
+        BENCH_DIR / cfg["plot_name"],
         f"Apply RoPE benchmark ({cfg['name']} rotary, Hq={Q_HEADS}, Hk={K_HEADS}, "
         f"head_dim={head_dim}, rotary_dim={rotary_dim}, fp32 cos/sin)",
         props,
@@ -178,7 +178,7 @@ def run_config(device: torch.device, props, cfg: dict) -> None:
         "tinyops.apply_rope",
         "torch composite",
     )
-    print(f"wrote {DOC_DIR / cfg['plot_name']} and {DOC_DIR / cfg['results_name']}")
+    print(f"wrote {BENCH_DIR / cfg['plot_name']} and {BENCH_DIR / cfg['results_name']}")
 
 
 def main() -> None:

@@ -60,9 +60,9 @@ q, k, v = torch.split(y, split_sizes, dim=-1)
 - 形状：`x=(1, seq, 8192)`，`weight=(8192, 1, 4)`，`split=(2048, 2048, 4096)`，`seq ∈ {1, 16, 64, 256, 1024, 4096}`，与 PyTorch `conv1d + silu + split` 组合实现对比
 - 指标：访存量 `2 * numel * elem_size + channels * kernel * elem_size`（读 x/weight、写 out），算力按 `2*K + 4 = 12 FLOPs/elem` 估算
 
-![Causal Conv benchmark](benchmark.png)
+![Causal Conv benchmark](../../benchmark/causal_conv/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`seq=4,096, channels=8192`）：
+完整数据见 [benchmark_results.md](../../benchmark/causal_conv/benchmark_results.md)，关键尺寸（`seq=4,096, channels=8192`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -75,5 +75,5 @@ q, k, v = torch.split(y, split_sizes, dim=-1)
 ### 复现
 
 ```bash
-python docs/causal_conv/benchmark.py
+python benchmark/causal_conv/benchmark.py
 ```

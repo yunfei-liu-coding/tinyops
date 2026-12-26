@@ -51,9 +51,9 @@ y    = (x - mean) * rsqrt(var + eps) * weight + bias
 - 扫描：`hidden=4096`，`rows ∈ {1, 16, 128, 256, 1024, 4096, 16384}`，与 `F.layer_norm` 对比
 - 指标：逻辑访存量 `(2 * numel + 2 * hidden) * elem_size`，算力按 `6 FLOPs/elem` 估算
 
-![LayerNorm benchmark](benchmark.png)
+![LayerNorm benchmark](../../benchmark/layernorm/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`rows=16,384, hidden=4096`）：
+完整数据见 [benchmark_results.md](../../benchmark/layernorm/benchmark_results.md)，关键尺寸（`rows=16,384, hidden=4096`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -66,5 +66,5 @@ y    = (x - mean) * rsqrt(var + eps) * weight + bias
 ### 复现
 
 ```bash
-python docs/layernorm/benchmark.py
+python benchmark/layernorm/benchmark.py
 ```

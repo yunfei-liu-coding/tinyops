@@ -44,9 +44,9 @@ y = 0.5 * x * (1 + erf(x / sqrt(2)))
 - 扫描：一维张量 `n ∈ {4K, 64K, 256K, 1M, 4M, 16M, 64M}`，与 `F.gelu` 对比
 - 指标：访存量 `2 * numel * elem_size`，算力按 `8 FLOPs/elem` 估算
 
-![GELU benchmark](benchmark.png)
+![GELU benchmark](../../benchmark/gelu/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`n=67,108,864`）：
+完整数据见 [benchmark_results.md](../../benchmark/gelu/benchmark_results.md)，关键尺寸（`n=67,108,864`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -59,5 +59,5 @@ y = 0.5 * x * (1 + erf(x / sqrt(2)))
 ### 复现
 
 ```bash
-python docs/gelu/benchmark.py
+python benchmark/gelu/benchmark.py
 ```

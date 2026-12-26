@@ -44,9 +44,9 @@ y = x * rsqrt(mean(x^2, dim=-1) + eps) * (1 + weight)
 - 扫描：`hidden=4096`，`rows ∈ {1, 16, 128, 256, 1024, 4096, 16384}`，与 PyTorch eager 组合实现对比
 - 指标：访存量 `(2 * numel + hidden) * elem_size`，算力按 `4 FLOPs/elem` 估算
 
-![Gemma RMSNorm benchmark](benchmark.png)
+![Gemma RMSNorm benchmark](../../benchmark/gemma_rmsnorm/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`rows=16,384, hidden=4096`）：
+完整数据见 [benchmark_results.md](../../benchmark/gemma_rmsnorm/benchmark_results.md)，关键尺寸（`rows=16,384, hidden=4096`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -59,5 +59,5 @@ y = x * rsqrt(mean(x^2, dim=-1) + eps) * (1 + weight)
 ### 复现
 
 ```bash
-python docs/gemma_rmsnorm/benchmark.py
+python benchmark/gemma_rmsnorm/benchmark.py
 ```

@@ -214,8 +214,25 @@ tinyops/
 │   ├── _ext.py            # 编译加载扩展（ninja 增量构建、平台/架构适配）
 │   └── ops/               # Python 封装
 ├── tests/                 # pytest 测试
+├── benchmark/             # 性能测试脚本、结果表与图表（每算子一个子目录）
+│   ├── _bench_common.py   # benchmark 共享工具（计时/峰值带宽/绘图/结果表）
+│   ├── silu/
+│   ├── rmsnorm/
+│   ├── gelu/
+│   ├── gelu_tanh/
+│   ├── gated_activation/
+│   ├── gated_residual/
+│   ├── silu_and_mul/
+│   ├── sigmoid_gate_mul/
+│   ├── layernorm/
+│   ├── gemma_rmsnorm/
+│   ├── rmsnorm_silu_mul/
+│   ├── l2_norm/
+│   ├── causal_conv/
+│   ├── adarmsnorm/
+│   ├── apply_rope/
+│   └── embedding/
 └── docs/                  # 算子文档与规划
-    ├── _bench_common.py   # benchmark 共享工具（计时/峰值带宽/绘图/结果表）
     ├── roadmap.md         # pi0.5 算子优先级与 hpc-ops / phyai 规划算子清单
     ├── silu/
     ├── rmsnorm/
@@ -240,4 +257,4 @@ tinyops/
 1. 在 `csrc/ops/` 下新增 `<op>.cu`，实现 kernel 与入口函数，并在 `csrc/include/tinyops/ops.h` 中声明；
 2. 在 `csrc/tinyops.cpp` 中注册 schema 与 CPU/CUDA 实现；
 3. 在 `tinyops/ops/<op>.py` 添加 Python 封装并在 `tinyops/ops/__init__.py`、`tinyops/__init__.py` 导出；
-4. 在 `tests/` 添加测试，在 `docs/<op>/` 添加 README 与 benchmark。
+4. 在 `tests/` 添加测试，在 `docs/<op>/` 添加 README，在 `benchmark/<op>/` 添加 benchmark 脚本与结果。

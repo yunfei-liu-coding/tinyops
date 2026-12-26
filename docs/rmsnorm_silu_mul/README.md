@@ -48,9 +48,9 @@ y = rmsnorm(x, weight, eps) * silu(gate)
 - 形状：`hidden=4096`，`rows ∈ {1, 16, 64, 256, 1024, 4096}`，与 PyTorch 组合实现（fp32 RMSNorm + SiLU 乘）对比
 - 指标：访存量 `(3 * rows + 1) * hidden * elem_size`（读 x、gate、weight，写 out），算力按 `9 FLOPs/elem` 估算
 
-![RMSNorm + SiLU Mul benchmark](benchmark.png)
+![RMSNorm + SiLU Mul benchmark](../../benchmark/rmsnorm_silu_mul/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`rows=4,096, hidden=4096`）：
+完整数据见 [benchmark_results.md](../../benchmark/rmsnorm_silu_mul/benchmark_results.md)，关键尺寸（`rows=4,096, hidden=4096`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -63,5 +63,5 @@ y = rmsnorm(x, weight, eps) * silu(gate)
 ### 复现
 
 ```bash
-python docs/rmsnorm_silu_mul/benchmark.py
+python benchmark/rmsnorm_silu_mul/benchmark.py
 ```

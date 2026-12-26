@@ -44,9 +44,9 @@ y = x * sigmoid(gate) = x / (1 + exp(-gate))
 - 扫描：一维张量 `n ∈ {4K, 64K, 256K, 1M, 4M, 16M, 64M}`，与 PyTorch `x * torch.sigmoid(gate)` 对比
 - 指标：访存量 `3 * numel * elem_size`（读 x、gate，写 out），算力按 `4 FLOPs/elem` 估算
 
-![Sigmoid Gate Mul benchmark](benchmark.png)
+![Sigmoid Gate Mul benchmark](../../benchmark/sigmoid_gate_mul/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`n=67,108,864`）：
+完整数据见 [benchmark_results.md](../../benchmark/sigmoid_gate_mul/benchmark_results.md)，关键尺寸（`n=67,108,864`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -59,5 +59,5 @@ y = x * sigmoid(gate) = x / (1 + exp(-gate))
 ### 复现
 
 ```bash
-python docs/sigmoid_gate_mul/benchmark.py
+python benchmark/sigmoid_gate_mul/benchmark.py
 ```

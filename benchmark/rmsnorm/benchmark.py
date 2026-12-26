@@ -7,13 +7,13 @@ Two sweeps are measured for float32 / float16 / bfloat16:
 
 Derives achieved memory bandwidth and compute throughput, then writes:
 
-- ``docs/rmsnorm/benchmark.png``          (main sweep chart)
-- ``docs/rmsnorm/benchmark_hidden.png``   (hidden sweep chart)
-- ``docs/rmsnorm/benchmark_results.md``   (result tables)
+- ``benchmark/rmsnorm/benchmark.png``          (main sweep chart)
+- ``benchmark/rmsnorm/benchmark_hidden.png``   (hidden sweep chart)
+- ``benchmark/rmsnorm/benchmark_results.md``   (result tables)
 
 Run with::
 
-    python docs/rmsnorm/benchmark.py [--device cuda:0]
+    python benchmark/rmsnorm/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -196,7 +196,7 @@ def main() -> None:
         _write_rows_table(lines, main_results[name])
         lines += ["", f"## {name} — rows={HIDDEN_ROWS}, varying hidden", ""]
         _write_rows_table(lines, hidden_results[name])
-    (DOC_DIR / "benchmark_results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (BENCH_DIR / "benchmark_results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # ------------------------------------------------------------------ chart 1: main sweep
     fig, axes = plt.subplots(len(DTYPES), 2, figsize=(12.5, 4.1 * len(DTYPES)))
@@ -228,7 +228,7 @@ def main() -> None:
 
     fig.suptitle(f"RMSNorm benchmark (hidden={MAIN_HIDDEN}) on {props.name}")
     fig.tight_layout()
-    fig.savefig(DOC_DIR / "benchmark.png", dpi=150)
+    fig.savefig(BENCH_DIR / "benchmark.png", dpi=150)
 
     # ------------------------------------------------------------------ chart 2: hidden sweep
     fig2, axes2 = plt.subplots(1, len(DTYPES), figsize=(4.6 * len(DTYPES), 4.1))
@@ -247,10 +247,10 @@ def main() -> None:
         ax.legend(loc="lower right")
     fig2.suptitle(f"RMSNorm hidden-size sweep (rows={HIDDEN_ROWS}) on {props.name}")
     fig2.tight_layout()
-    fig2.savefig(DOC_DIR / "benchmark_hidden.png", dpi=150)
+    fig2.savefig(BENCH_DIR / "benchmark_hidden.png", dpi=150)
 
-    print(f"wrote {DOC_DIR / 'benchmark.png'}, {DOC_DIR / 'benchmark_hidden.png'} and "
-          f"{DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'}, {BENCH_DIR / 'benchmark_hidden.png'} and "
+          f"{BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

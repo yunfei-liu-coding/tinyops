@@ -89,13 +89,13 @@ y = x * rsqrt(mean(x^2, dim=-1) + eps) * weight
 
 主扫描（`hidden=4096`，随总元素数变化）：
 
-![RMSNorm benchmark](benchmark.png)
+![RMSNorm benchmark](../../benchmark/rmsnorm/benchmark.png)
 
 hidden 扫描（`rows=4096`，随 hidden 大小变化）：
 
-![RMSNorm hidden sweep](benchmark_hidden.png)
+![RMSNorm hidden sweep](../../benchmark/rmsnorm/benchmark_hidden.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸数据（主扫描，`hidden=4096`）：
+完整数据见 [benchmark_results.md](../../benchmark/rmsnorm/benchmark_results.md)，关键尺寸数据（主扫描，`hidden=4096`）：
 
 | dtype | rows | numel | tinyops (ms) | tinyops GB/s | tinyops TFLOPS | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -136,6 +136,6 @@ hidden 扫描（`rows=4096`，带宽 GB/s）：
 ### 复现
 
 ```bash
-python docs/rmsnorm/benchmark.py
+python benchmark/rmsnorm/benchmark.py
 # 可选：--device cuda:0
 ```

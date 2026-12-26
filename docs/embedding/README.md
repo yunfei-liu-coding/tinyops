@@ -46,9 +46,9 @@ out[i, :] = weight[indices[i], :]
 - 扫描：token 数 `n ∈ {1, 16, 64, 256, 1024, 4096, 16384}`，与 `F.embedding` 对比
 - 指标：访存量 `2 * tokens * hidden * elem_size`（读行 + 写行），纯 gather 无算术
 
-![Embedding benchmark](benchmark.png)
+![Embedding benchmark](../../benchmark/embedding/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`tokens=16,384`）：
+完整数据见 [benchmark_results.md](../../benchmark/embedding/benchmark_results.md)，关键尺寸（`tokens=16,384`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -61,5 +61,5 @@ out[i, :] = weight[indices[i], :]
 ### 复现
 
 ```bash
-python docs/embedding/benchmark.py
+python benchmark/embedding/benchmark.py
 ```

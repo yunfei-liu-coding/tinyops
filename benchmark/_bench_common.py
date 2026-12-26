@@ -1,4 +1,4 @@
-"""Shared helpers for the per-operator benchmark scripts under ``docs/``."""
+"""Shared helpers for the per-operator benchmark scripts under ``benchmark/``."""
 from __future__ import annotations
 
 import matplotlib

@@ -51,9 +51,9 @@ y = residual + out * gate
   - broadcast：`residual/out=(1, seq, 4096)`、`gate=(1, 1, 4096)`，`seq ∈ {16, 64, 256, 1024, 4096, 16384}`，访存量 `(3 * numel + hidden) * elem_size`
 - 算力按 `2 FLOPs/elem` 估算
 
-![Gated Residual benchmark](benchmark.png)
+![Gated Residual benchmark](../../benchmark/gated_residual/benchmark.png)
 
-same-shape 完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`n=67,108,864`）：
+same-shape 完整数据见 [benchmark_results.md](../../benchmark/gated_residual/benchmark_results.md)，关键尺寸（`n=67,108,864`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -61,9 +61,9 @@ same-shape 完整数据见 [benchmark_results.md](benchmark_results.md)，关键
 | float16 | 0.6356 | 844.6 | 0.6364 | 843.7 | 1.00x |
 | bfloat16 | 0.6357 | 844.5 | 0.6363 | 843.7 | 1.00x |
 
-![Gated Residual broadcast benchmark](benchmark_broadcast.png)
+![Gated Residual broadcast benchmark](../../benchmark/gated_residual/benchmark_broadcast.png)
 
-broadcast 完整数据见 [benchmark_broadcast_results.md](benchmark_broadcast_results.md)，关键尺寸（`seq=16,384, hidden=4096`）：
+broadcast 完整数据见 [benchmark_broadcast_results.md](../../benchmark/gated_residual/benchmark_broadcast_results.md)，关键尺寸（`seq=16,384, hidden=4096`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -76,5 +76,5 @@ broadcast 完整数据见 [benchmark_broadcast_results.md](benchmark_broadcast_r
 ### 复现
 
 ```bash
-python docs/gated_residual/benchmark.py
+python benchmark/gated_residual/benchmark.py
 ```

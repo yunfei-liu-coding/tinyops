@@ -52,9 +52,9 @@ y = act(gate) * up
 - 形状：`x=(rows, 2*8192)`，`rows ∈ {1, 16, 128, 256, 1024, 4096, 16384}`，与 `chunk + F.gelu + mul` 组合实现对比
 - 指标：访存量 `3 * rows * 8192 * elem_size`（读 gate/up、写 out），算力按 `9 FLOPs/输出元素` 估算
 
-![Gated Activation benchmark](benchmark.png)
+![Gated Activation benchmark](../../benchmark/gated_activation/benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`rows=16,384, hidden=8192`）：
+完整数据见 [benchmark_results.md](../../benchmark/gated_activation/benchmark_results.md)，关键尺寸（`rows=16,384, hidden=8192`）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
@@ -67,5 +67,5 @@ y = act(gate) * up
 ### 复现
 
 ```bash
-python docs/gated_activation/benchmark.py
+python benchmark/gated_activation/benchmark.py
 ```

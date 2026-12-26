@@ -2,7 +2,7 @@
 
 Run with::
 
-    python docs/embedding/benchmark.py [--device cuda:0]
+    python benchmark/embedding/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -89,7 +89,7 @@ def main() -> None:
         del weight
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
+        BENCH_DIR / "benchmark_results.md",
         "Embedding",
         props,
         peak_bw,
@@ -101,7 +101,7 @@ def main() -> None:
         "tokens",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
+        BENCH_DIR / "benchmark.png",
         "Embedding benchmark",
         props,
         results,
@@ -110,7 +110,7 @@ def main() -> None:
         "tinyops.embedding",
         "torch F.embedding",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":

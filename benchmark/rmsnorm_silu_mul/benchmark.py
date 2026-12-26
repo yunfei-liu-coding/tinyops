@@ -1,8 +1,8 @@
-"""Benchmark tinyops.gemma_rmsnorm against a torch reference on CUDA.
+"""Benchmark tinyops.rmsnorm_silu_mul against a torch composite on CUDA.
 
 Run with::
 
-    python docs/gemma_rmsnorm/benchmark.py [--device cuda:0]
+    python benchmark/rmsnorm_silu_mul/benchmark.py [--device cuda:0]
 """
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ import sys
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
-DOC_DIR = Path(__file__).resolve().parent
-ROOT = DOC_DIR.parents[1]
-for _p in (str(ROOT), str(DOC_DIR.parent)):
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parents[1]
+for _p in (str(ROOT), str(BENCH_DIR.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -29,34 +30,42 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Per element: x*x, sum add, *inv_rms, *(1 + weight).
-FLOPS_PER_ELEMENT = 4
-EPS = 1e-6
+# Per output element: x^2 add/mul (2), rsqrt amortized, normalize*weight (2),
+# silu (4), gate mul (1).
+FLOPS_PER_ELEMENT = 9
 HIDDEN = 4096
-ROWS = [1, 16, 128, 256, 1024, 4096, 16384]
+EPS = 1e-6
+ROWS = [1, 16, 64, 256, 1024, 4096]
 
 
-def torch_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    x_f = x.float()
-    inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + EPS)
-    return (x_f * inv_rms * (1.0 + weight.float())).to(x.dtype)
+def torch_rmsnorm_silu_mul(x, gate, weight, eps=EPS):
+    xf = x.float()
+    inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    normed = (xf * inv_rms * weight.float()).to(x.dtype)
+    return normed * F.silu(gate.float()).to(x.dtype)
+
+
+def reference_fp32(x, gate, weight, eps=EPS):
+    xf = x.float()
+    inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (xf * inv_rms * weight.float() * F.silu(gate.float())).to(x.dtype)
 
 
 def measure(device: torch.device, dtype: torch.dtype, rows: int) -> dict:
     x = (torch.randn(rows, HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
-    weight = (torch.randn(HIDDEN, dtype=torch.float32, device=device) * 0.1).to(dtype)
-    torch.testing.assert_close(
-        tinyops.gemma_rmsnorm(x, weight, EPS),
-        torch_gemma_rmsnorm(x, weight),
-        **TOLERANCES[dtype],
-    )
-    numel = rows * HIDDEN
+    gate = (torch.randn(rows, HIDDEN, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    weight = (torch.randn(HIDDEN, dtype=torch.float32, device=device) * 0.1 + 1.0).to(dtype)
+
+    y = tinyops.rmsnorm_silu_mul(x, gate, weight, EPS)
+    torch.testing.assert_close(y, reference_fp32(x, gate, weight), **TOLERANCES[dtype])
+
     elem = x.element_size()
-    bytes_moved = (2 * numel + HIDDEN) * elem
+    numel = rows * HIDDEN
+    bytes_moved = (3 * rows + 1) * HIDDEN * elem
     flops = numel * FLOPS_PER_ELEMENT
     rep = max(20, min(2000, 200_000_000 // numel))
-    t_ours = bench_ms(lambda: tinyops.gemma_rmsnorm(x, weight, EPS), 10, rep)
-    t_torch = bench_ms(lambda: torch_gemma_rmsnorm(x, weight), 10, rep)
+    t_ours = bench_ms(lambda: tinyops.rmsnorm_silu_mul(x, gate, weight, EPS), 10, rep)
+    t_torch = bench_ms(lambda: torch_rmsnorm_silu_mul(x, gate, weight), 10, rep)
 
     def metrics(t_ms: float) -> tuple[float, float]:
         return bytes_moved / (t_ms * 1e-3) / 1e9, flops / (t_ms * 1e-3) / 1e12
@@ -93,35 +102,35 @@ def main() -> None:
             r = measure(device, dtype, rows)
             results[name].append(r)
             print(
-                f"[{name}] rows={rows:>6,d} hidden={HIDDEN}  ours={r['t_ours']:.4f} ms "
+                f"[{name}] rows={rows:>5,d}  ours={r['t_ours']:.4f} ms "
                 f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS)  "
                 f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:7.1f} GB/s)  "
                 f"speedup={r['speedup']:.2f}x"
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "Gemma RMSNorm",
+        BENCH_DIR / "benchmark_results.md",
+        "RMSNorm + SiLU Mul (GatedRMSNorm)",
         props,
         peak_bw,
         peak_tflops,
         FLOPS_PER_ELEMENT,
-        "(2 * numel + hidden) * elem_size",
+        "(3 * rows + 1) * hidden * elem_size",
         results,
         "rows",
         "rows",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        f"Gemma RMSNorm benchmark (hidden={HIDDEN})",
+        BENCH_DIR / "benchmark.png",
+        "RMSNorm + SiLU Mul benchmark (hidden=4096)",
         props,
         results,
-        "numel",
-        f"total elements (rows x {HIDDEN})",
-        "tinyops.gemma_rmsnorm",
-        "torch reference",
+        "rows",
+        "rows (tokens)",
+        "tinyops.rmsnorm_silu_mul",
+        "torch composite",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
 
 
 if __name__ == "__main__":
