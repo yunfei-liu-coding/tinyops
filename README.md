@@ -27,6 +27,11 @@
 | `apply_rope` | `apply_rope(q, k, cos, sin) -> (q_out, k_out)` | `out = x * cos + rotate_half(x) * sin`（NeoX rotate-half，支持 `rotary_dim <= head_dim` partial rotary） | float32 / float16 / bfloat16（cos/sin 可为独立浮点 dtype） | CPU / CUDA | ✅ | [docs/apply_rope](docs/apply_rope/README.md) |
 | `embedding` | `embedding(weight, indices) -> y` | `y[..., :] = weight[indices[..., :], :]`（indices 为 int32 / int64） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/embedding](docs/embedding/README.md) |
 | `linear` | `linear(x, weight, bias=None) -> y` | `y = x @ weight^T + bias`（CUTLASS GEMM：f16/bf16 Tensor Core + fp32 累加，f32 SIMT） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/linear](docs/linear/README.md) |
+| `quantize_per_token` | `quantize_per_token(x) -> (q, scale)` | 对称 per-token int8 量化：`scale = max(|x|)/127`，`q = clamp(round_half_to_even(x/scale), -127, 127)`（全零行 `scale=0, q=0`） | 输入 float32 / float16 / bfloat16，输出 int8 + float32 | CPU / CUDA | ✅ | [docs/quantize](docs/quantize/README.md) |
+| `quantize_per_channel` | `quantize_per_channel(w) -> (q, scale)` | 对称 per-channel（每输出行）int8 权重量化：`w (N, K) -> q int8 (N, K) + scale fp32 (N,)` | 输入 float32 / float16 / bfloat16，输出 int8 + float32 | CPU / CUDA | ✅ | [docs/quantize](docs/quantize/README.md) |
+| `dequantize` | `dequantize(q, scale, out_dtype=None) -> y` | `y = q * scale`（fp32 计算后单次舍入）；scale 支持 per-row `q.shape[:-1]` 或标量 per-tensor | 输入 int8 + float32，输出 float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/quantize](docs/quantize/README.md) |
+| `silu_and_mul_quant` | `silu_and_mul_quant(gate, up) -> (q, scale)` | 融合 SwiGLU + per-token int8 量化：`q, scale = quantize_per_token(silu_and_mul(gate, up))`（单次 kernel，不物化浮点中间张量） | 输入 float32 / float16 / bfloat16，输出 int8 + float32 | CPU / CUDA | ✅ | [docs/quantize](docs/quantize/README.md) |
+| `linear_w8a8` | `linear_w8a8(x_q, x_scale, w_q, w_scale, bias=None, out_dtype=None) -> y` | W8A8 int8 GEMM：`y = fp32(x_q @ w_q^T) * (x_scale[m] * w_scale[n]) + bias`（int32 精确累加，CUTLASS int8 Tensor Core + 融合反量化/bias） | 输入 int8 + float32 scale，输出 float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/linear_w8a8](docs/linear_w8a8/README.md) |
 | `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal / non-causal attention prefill（padded / ragged，`head_dim ∈ {32,64,72,128,256}`，online softmax，fp32 累加） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/attention_prefill](docs/attention_prefill/README.md) |
 | `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None) -> out` | paged KV cache GQA decode attention（`(num_blocks, Hk, block_size, D)` + `block_table` / `seq_lens`，FlashDecoding split-K，fp32 累加） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/attention_decode](docs/attention_decode/README.md) |
 | `patch_embed` | `patch_embed(x, weight, bias=None) -> y` | 视觉 patch embedding：无重叠 Conv3d/Conv2d（kernel = stride）→ patch 展平 + GEMM + bias；支持 2-D 图像 im2col | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/patch_embed](docs/patch_embed/README.md) |
@@ -72,6 +77,8 @@
 - `vision_rope_cos_sin`：Qwen3-VL 视觉塔轴向 2-D RoPE；`position_ids (N, 2)`（int32/int64，第 0 列 row、第 1 列 col）、`inv_freq (head_dim/4,)`（两轴共享），`freqs = cat([row_pos * inv_freq, col_pos * inv_freq])` 后 rotate-half 半重复到 `head_dim = 4 * len(inv_freq)`（`head_dim=72` 时 `inv_freq` 长 18），输出 `(cos, sin)` 各 `(N, head_dim)` fp32，可直接配 `apply_rope`；`attention_scaling` 同时乘入 cos/sin。
 - `pack_rows` / `unpad`：变长打包与还原（对齐 phyai `pack_rows`）；`x (B, S, ...)` 任意 dtype 按行原始字节拷贝（CUDA 行 16 字节对齐时 `uint4` 128-bit 向量拷贝），`mask (B, S)` bool；输出 `packed (N_kept, ...)`、`index (N_kept,)` int64 扁平行号 `b*S+s`、`cu_seqlens (B+1,)` int32（可直接喂 `attention_prefill` ragged）；`unpad(packed, index, padded_shape)` 输出全零 padded 张量并 scatter 有效行；`N_kept` 依赖 mask 数据，`pack_rows` CUDA 需一次 host 同步（同 `nonzero`，不兼容 CUDA Graph），`unpad` 形状固定、兼容 CUDA Graph；CUDA `unpad` 不检查 index 越界，CPU 检查。
 - `cu_seqlens_from_grid`：`grid_thw (num_images, 3)`（int32/int64，每行 `(t, h, w)`）→ int32 `(sum(t)+1,)` 每帧边界（`[0, h0*w0, ...]`，同 phyai `get_vision_cu_seqlens`）；输出长度依赖数据，CUDA 输入一次 host 同步（控制路径 helper）。
+- `quantize_per_token` / `quantize_per_channel` / `dequantize` / `silu_and_mul_quant`（W8A8 int8）：对称 per-row 量化（`scale = max_abs / 127`，`q = clamp(round_half_to_even(x / scale), -127, 127)`，全零行 `scale = 0, q = 0`）；CUDA 每 block 256 线程处理一行、两趟算法（`BlockReduceMax` → 量化），对齐时 128-bit 向量化读取并打包 `uint32` / `uint2` 写回 int8；`silu_and_mul_quant` 保持 `silu_and_mul` 的舍入边界并避免物化浮点中间张量；`dequantize` 支持 per-row（`q.shape[:-1]`）与标量 per-tensor scale，`out_dtype` 默认 float32、可选 float16/bfloat16。`quantize_per_channel` 要求 2-D `(N, K)` 权重。
+- `linear_w8a8`：W8A8 int8 线性层，`x_q (..., K)` int8 + `x_scale (...,)` fp32（per-token）+ `w_q (N, K)` int8 + `w_scale (N,)` fp32（per-channel）+ 可选 `bias (N,)`（fp32/fp16/bf16），int32 精确累加后 fp32 下乘 `x_scale[m] * w_scale[n]` 并加 bias，单次舍入到 `out_dtype`（默认 float32，可选 float16/bfloat16）；CUDA 在 `K % 16 == 0`、`N % 16 == 0` 且 16B 对齐时用 CUTLASS int8 Tensor Core（`mma.sync.m16n8k32`，`128x128x64` Large / `64x128x64` Small tile，`LinearCombinationClamp<int32_t>` 输出 int32 中间结果），随后 `DequantBiasKernel` 向量化融合反量化 + bias；奇数/非对齐 shape 回退到朴素 int32 累加 kernel（单 kernel 融合）；`K == 0` 输出 bias 广播或 0。
 
 更多算子规划（pi0.5 实现优先级、`hpc-ops` / `phyai` 参考算子清单）见 [docs/roadmap.md](docs/roadmap.md)。
 
@@ -169,6 +176,15 @@ x = torch.randn(128, 4096, device="cuda", dtype=torch.bfloat16)
 weight = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
 bias = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
 y = tinyops.linear(x, weight, bias)  # -> (128, 4096)
+
+# W8A8 int8 量化 + 融合 SwiGLU 量化 + int8 GEMM
+x_q, x_scale = tinyops.quantize_per_token(x)          # x_q: int8 (128, 4096), x_scale: fp32 (128,)
+w_q, w_scale = tinyops.quantize_per_channel(weight)   # w_q: int8 (4096, 4096), w_scale: fp32 (4096,)
+y_q = tinyops.linear_w8a8(x_q, x_scale, w_q, w_scale, bias, out_dtype=torch.bfloat16)
+x_deq = tinyops.dequantize(x_q, x_scale, out_dtype=torch.bfloat16)  # 反量化
+gate = torch.randn(128, 4096, device="cuda", dtype=torch.bfloat16)
+up = torch.randn(128, 4096, device="cuda", dtype=torch.bfloat16)
+act_q, act_scale = tinyops.silu_and_mul_quant(gate, up)  # SwiGLU + per-token int8 量化
 
 # GQA attention prefill（padded / ragged，causal）
 q = torch.randn(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16)
@@ -268,7 +284,7 @@ y = torch.ops.tinyops.silu(x)
 - `ninja`（`pip install ninja`）
 - 支持 C++17 及以上的编译器（Windows 用 MSVC，Ubuntu 用 `g++`）
 - 可选：`pytest`（跑测试）、`matplotlib`（跑 docs 里的 benchmark 脚本）
-- 可选：CUTLASS（`linear` 的 CUDA GEMM 后端需要 `3rdparty/cutlass/include`，缺失时自动回退到 naive kernel）
+- 可选：CUTLASS（`linear` / `linear_w8a8` 的 CUDA GEMM 后端需要 `3rdparty/cutlass/include`，缺失时自动回退到 naive kernel）
 
 ### Windows
 
@@ -339,7 +355,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 3567 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + stream 参数 39），覆盖：
+当前共 3831 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + quantize 146 + silu_and_mul_quant 62 + linear_w8a8 56 + stream 参数 39），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -375,6 +391,8 @@ tinyops/
 │   ├── causal_conv_decode/
 │   ├── attention_gdn/
 │   ├── linear/
+│   ├── linear_w8a8/
+│   ├── quantize/
 │   ├── attention_prefill/
 │   ├── attention_decode/
 │   ├── patch_embed/
@@ -412,6 +430,8 @@ tinyops/
     ├── causal_conv_decode/
     ├── attention_gdn/
     ├── linear/
+    ├── linear_w8a8/
+    ├── quantize/
     ├── attention_prefill/
     ├── attention_decode/
     ├── patch_embed/

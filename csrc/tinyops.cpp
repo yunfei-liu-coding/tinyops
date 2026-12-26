@@ -84,6 +84,17 @@ TORCH_LIBRARY(tinyops, m) {
         "float max_period) -> Tensor");
   // Flow-matching Euler update: y = x + dt * v
   m.def("flow_update(Tensor x, Tensor v, float dt) -> Tensor");
+  // Symmetric per-token int8 quantization: returns (q int8, scale fp32)
+  m.def("quantize_per_token(Tensor x) -> (Tensor, Tensor)");
+  // Symmetric per-channel (per-output-row) int8 weight quantization
+  m.def("quantize_per_channel(Tensor w) -> (Tensor, Tensor)");
+  // Dequantize int8: y = q * scale (per-row or scalar scale)
+  m.def("dequantize(Tensor q, Tensor scale, ScalarType? out_dtype=None) -> Tensor");
+  // Fused SwiGLU + per-token int8 quantization: returns (q int8, scale fp32)
+  m.def("silu_and_mul_quant(Tensor gate, Tensor up) -> (Tensor, Tensor)");
+  // W8A8 int8 linear: y = (x_q @ w_q^T) dequantized per token / per channel
+  m.def("linear_w8a8(Tensor x_q, Tensor x_scale, Tensor w_q, Tensor w_scale, "
+        "Tensor? bias, ScalarType? out_dtype=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
@@ -120,6 +131,11 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
   m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);
   m.impl("flow_update", &tinyops::FlowUpdate);
+  m.impl("quantize_per_token", &tinyops::QuantizePerToken);
+  m.impl("quantize_per_channel", &tinyops::QuantizePerChannel);
+  m.impl("dequantize", &tinyops::Dequantize);
+  m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
+  m.impl("linear_w8a8", &tinyops::LinearW8A8);
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
@@ -156,4 +172,9 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
   m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);
   m.impl("flow_update", &tinyops::FlowUpdate);
+  m.impl("quantize_per_token", &tinyops::QuantizePerToken);
+  m.impl("quantize_per_channel", &tinyops::QuantizePerChannel);
+  m.impl("dequantize", &tinyops::Dequantize);
+  m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
+  m.impl("linear_w8a8", &tinyops::LinearW8A8);
 }

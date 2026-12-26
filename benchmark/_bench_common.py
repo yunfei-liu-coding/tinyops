@@ -43,6 +43,20 @@ def peak_tensor_tflops(props) -> float:
     return 4.0 * peak_fp32_tflops(props)
 
 
+def peak_int8_tops(props) -> float:
+    """Theoretical dense INT8 Tensor Core throughput.
+
+    On GeForce Ampere / Ada (sm_80/86/89) each SM sustains 2048 INT8 ops/clk,
+    i.e. 8x the 256 FLOPs/clk FP32 FMA rate returned by :func:`peak_fp32_tflops`
+    (and 4x the FP32-accumulate FP16/BF16 Tensor Core rate reported by
+    :func:`peak_tensor_tflops`). Other architectures fall back to 2x the
+    FP16/BF16 Tensor Core roof.
+    """
+    if (props.major, props.minor) in ((8, 0), (8, 6), (8, 9)):
+        return 4.0 * peak_tensor_tflops(props)
+    return 2.0 * peak_tensor_tflops(props)
+
+
 def dtype_peak_tflops(props, dtype: torch.dtype) -> float:
     """Compute roof for ``dtype``: Tensor Core roof for f16/bf16, FP32 FMA for f32."""
     if dtype in (torch.float16, torch.bfloat16):

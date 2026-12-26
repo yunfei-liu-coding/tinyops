@@ -20,16 +20,19 @@ from .gemma_rmsnorm import gemma_rmsnorm
 from .l2_norm import l2_norm
 from .layernorm import layernorm
 from .linear import linear
+from .linear_w8a8 import linear_w8a8
 from .masked_embedding_lookup import masked_embedding_lookup
 from .masked_scatter import masked_scatter
 from .mrope_cos_sin import mrope_cos_sin
 from .pack_rows import pack_rows, unpad
 from .patch_embed import patch_embed
+from .quantize import dequantize, quantize_per_channel, quantize_per_token
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
 from .sigmoid_gate_mul import sigmoid_gate_mul
 from .silu import silu
 from .silu_and_mul import silu_and_mul
+from .silu_and_mul_quant import silu_and_mul_quant
 from .sinusoidal_time_embed import sinusoidal_time_embed
 from .vision_rope_cos_sin import vision_rope_cos_sin
 
@@ -54,16 +57,21 @@ __all__ = [
     "l2_norm",
     "layernorm",
     "linear",
+    "linear_w8a8",
     "masked_embedding_lookup",
     "masked_scatter",
     "mrope_cos_sin",
     "pack_rows",
     "patch_embed",
+    "dequantize",
+    "quantize_per_channel",
+    "quantize_per_token",
     "rmsnorm",
     "rmsnorm_silu_mul",
     "sigmoid_gate_mul",
     "silu",
     "silu_and_mul",
+    "silu_and_mul_quant",
     "sinusoidal_time_embed",
     "unpad",
     "vision_rope_cos_sin",

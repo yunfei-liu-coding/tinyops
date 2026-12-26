@@ -475,6 +475,67 @@ std::vector<torch::Tensor> AttentionGdn(
     const std::optional<torch::Tensor>& state_indices,
     const std::optional<torch::Tensor>& output_state_indices);
 
+/*!
+ * \brief Symmetric per-token int8 quantization:
+ *   scale[r] = max_c |x[r, c]| / 127
+ *   q[r, c]  = clamp(round_half_to_even(x[r, c] / scale[r]), -127, 127)
+ * with q = 0 and scale = 0 for all-zero rows. Leading dims of x are flattened
+ * to rows (r = prod(x.shape[:-1])), so scale has shape x.shape[:-1].
+ * \param x Contiguous (..., K) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \return A tuple (q, scale): q int8 with x's shape, scale float32 x.shape[:-1].
+ */
+std::tuple<torch::Tensor, torch::Tensor> QuantizePerToken(const torch::Tensor& x);
+
+/*!
+ * \brief Symmetric per-channel (per-output-row) int8 quantization of a weight:
+ * same formula as quantize_per_token with rows = N of a 2-D (N, K) tensor.
+ * \param w Contiguous 2-D (N, K) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \return A tuple (q, scale): q int8 (N, K), scale float32 (N,).
+ */
+std::tuple<torch::Tensor, torch::Tensor> QuantizePerChannel(const torch::Tensor& w);
+
+/*!
+ * \brief Dequantize int8: out = q * scale, computed in fp32 and rounded once.
+ * \param q Contiguous int8 tensor (..., K) on CPU or CUDA.
+ * \param scale Contiguous float32 tensor with shape q.shape[:-1] (per-row) or a
+ *        scalar (numel == 1, per-tensor), same device as q.
+ * \param out_dtype Optional output dtype (float32 default; float16/bfloat16 allowed).
+ * \return A newly allocated tensor with q's shape and the requested dtype.
+ */
+torch::Tensor Dequantize(const torch::Tensor& q, const torch::Tensor& scale,
+                         const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Fused SwiGLU + per-token int8 quantization:
+ *   y = silu(gate) * up (with silu_and_mul's rounding boundary)
+ *   then symmetric per-token quantization of y as in quantize_per_token.
+ * \param gate Contiguous floating tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param up Contiguous tensor with the same shape, dtype and device as gate.
+ * \return A tuple (q, scale): q int8 with gate's shape, scale float32 gate.shape[:-1].
+ */
+std::tuple<torch::Tensor, torch::Tensor> SiluAndMulQuant(const torch::Tensor& gate,
+                                                         const torch::Tensor& up);
+
+/*!
+ * \brief W8A8 int8 linear: y = (x_q @ w_q^T) dequantized per token / per channel.
+ *
+ * The dot products accumulate exactly in int32 (Tensor Core mma.sync.m16n8k32
+ * via CUTLASS for 16-byte aligned shapes, otherwise a naive int32 kernel), then
+ *   y[m, n] = fp32(acc[m, n]) * (x_scale[m] * w_scale[n]) + bias[n]
+ * with a single rounding to out_dtype.
+ * \param x_q Contiguous int8 (..., K) tensor on CPU or CUDA; leading dims flattened to M.
+ * \param x_scale Contiguous float32 x_q.shape[:-1] (per-token) on the same device.
+ * \param w_q Contiguous int8 (N, K) tensor on the same device.
+ * \param w_scale Contiguous float32 (N,) (per-output-channel) on the same device.
+ * \param bias Optional contiguous (N,) float32/float16/bfloat16 tensor.
+ * \param out_dtype Optional output dtype (float32 default; float16/bfloat16 allowed).
+ * \return A newly allocated tensor of shape x_q.shape[:-1] + (N,) with out_dtype.
+ */
+torch::Tensor LinearW8A8(const torch::Tensor& x_q, const torch::Tensor& x_scale,
+                         const torch::Tensor& w_q, const torch::Tensor& w_scale,
+                         const std::optional<torch::Tensor>& bias,
+                         const std::optional<at::ScalarType>& out_dtype);
+
 }  // namespace tinyops
 
 #endif  // TINYOPS_OPS_H_
