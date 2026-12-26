@@ -10,6 +10,7 @@ from .gemma_rmsnorm import gemma_rmsnorm
 from .layernorm import layernorm
 from .rmsnorm import rmsnorm
 from .silu import silu
+from .silu_and_mul import silu_and_mul
 
 __all__ = [
     "adarmsnorm",
@@ -21,4 +22,5 @@ __all__ = [
     "layernorm",
     "rmsnorm",
     "silu",
+    "silu_and_mul",
 ]

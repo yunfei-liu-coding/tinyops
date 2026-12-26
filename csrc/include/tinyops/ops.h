@@ -44,6 +44,14 @@ torch::Tensor GeluTanh(const torch::Tensor& x);
 torch::Tensor GatedActivation(const torch::Tensor& x, const std::string& activation);
 
 /*!
+ * \brief Separate-input SwiGLU: y = silu(gate) * up.
+ * \param gate Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param up Contiguous tensor with the same shape, dtype and device as gate.
+ * \return A newly allocated tensor with the same shape, dtype and device as gate.
+ */
+torch::Tensor SiluAndMul(const torch::Tensor& gate, const torch::Tensor& up);
+
+/*!
  * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
  * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
  * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.

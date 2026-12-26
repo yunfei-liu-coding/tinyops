@@ -11,6 +11,7 @@ from .ops import (
     layernorm,
     rmsnorm,
     silu,
+    silu_and_mul,
 )
 
 __all__ = [
@@ -23,4 +24,5 @@ __all__ = [
     "layernorm",
     "rmsnorm",
     "silu",
+    "silu_and_mul",
 ]
