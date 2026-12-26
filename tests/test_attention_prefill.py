@@ -56,7 +56,7 @@ def _devices():
 
 @pytest.mark.parametrize("device", _devices())
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("head_dim", [32, 64, 72, 128, 256])
 @pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize(
     "B,Hq,Hk,S",
@@ -95,7 +95,7 @@ def test_sm_scale_override(device, dtype, is_causal):
 
 @pytest.mark.parametrize("device", _devices())
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("head_dim", [32, 64, 72, 128, 256])
 @pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
 def test_ragged_matches_reference(device, dtype, head_dim, is_causal, idx_dtype):
@@ -139,6 +139,23 @@ def test_padded_kv_length_differs(device):
         out = tinyops.attention_prefill(q, k, v, is_causal=is_causal)
         ref = _ref_padded(q.cpu(), k.cpu(), v.cpu(), is_causal)
         torch.testing.assert_close(out.cpu(), ref, **TOL[torch.float32])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_vision_head_dim_72_block_diagonal(device, dtype):
+    """Qwen3-VL vision tower: per-frame block-diagonal non-causal attention, D=72."""
+    torch.manual_seed(8)
+    lengths = [8, 16, 4]
+    cu = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0).tolist()), dtype=torch.int32)
+    T = int(cu[-1])
+    q = torch.randn(T, 16, 72, device=device, dtype=torch.float32).to(dtype)
+    k = torch.randn(T, 16, 72, device=device, dtype=torch.float32).to(dtype)
+    v = torch.randn(T, 16, 72, device=device, dtype=torch.float32).to(dtype)
+    out = tinyops.attention_prefill(q, k, v, is_causal=False, cu_seqlens_q=cu.to(device))
+    ref = _ref_ragged(q.cpu(), k.cpu(), v.cpu(), False, cu)
+    assert out.shape == q.shape and out.dtype == dtype and out.device == q.device
+    torch.testing.assert_close(out.cpu(), ref, **TOL[dtype])
 
 
 @pytest.mark.parametrize("device", _devices())

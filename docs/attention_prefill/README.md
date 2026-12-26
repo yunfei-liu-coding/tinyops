@@ -18,7 +18,7 @@ out = tinyops.attention_prefill(
 - **ragged**：`q (Tq, Hq, D)`，`k/v (Tk, Hk, D)`，配 `cu_seqlens_q`（及可选 `cu_seqlens_k`）。
 - **GQA**：`Hq % Hk == 0`，`kv_head = q_head // (Hq // Hk)`。
 - **dtype / 设备**：float32 / float16 / bfloat16，CPU / CUDA，需 contiguous。
-- **head_dim**：32 / 64 / 128 / 256。
+- **head_dim**：32 / 64 / 72 / 128 / 256（`D = 72` 对应 Qwen3-VL 视觉塔 `hidden 1152 / 16 heads`；Tensor Core 路径将 `D` 零填充到 `kDPad = ceil(D/16)*16 = 80`，fp32 SIMT 路径按 `kDPerLane = ceil(D/32) = 3` 做边界保护）。
 - **causal**：key 位置 `j` 对 query 位置 `i` 可见当且仅当 `j <= i + (k_len - q_len)`（长度不等时按右下角对齐，与 FlashAttention varlen 一致）。
 
 ## CUDA 实现（[attention_prefill.cu](file:///d:/work2027/tinyops/csrc/ops/attention_prefill.cu)）
@@ -27,7 +27,7 @@ out = tinyops.attention_prefill(
 
 - `mma.sync.aligned.m16n8k16.row.col.f32.f16/bf16.f16/bf16.f32`（sm_80+），每个 warp 负责 16 个 query 行；`D ≤ 128` 时使用 8 warps（256 线程，CTA 共 128 个 query 行），`D = 256` 时使用 4 warps（共享内存约 71 KB），`kBK = 64`（`D = 256` 时为 32）。
 - **GQA KV 共享**：同一 KV head 对应的多个 query head 被打包进同一个 CTA（`heads_per_cta = 2^min(v2(group), log2(kWarps))`，如 `Hq=8, Hk=2` 时 4 个 query head × 32 行），K/V tile 只加载一次并被所有 head 复用，同时减少 KV 全局/L2 读取、共享内存写入与 `__syncthreads` 次数。当总行数不足（CTA 数 < 0.75 × SM 数）时自动退回 4-warp 版本以保持并行度。
-- 共享内存：`sQ [kWarps*16][D+8]`、`sK [BK][D+8]`（行主序，padding 消除 bank 冲突）、`sVt [D][BK+8]`（V 转置存储，使 PV 的 B fragment 可用 32-bit 向量读取）。
+- 共享内存：`sQ [kWarps*16][Dpad+8]`、`sK [BK][Dpad+8]`（行主序，padding 消除 bank 冲突；`Dpad = ceil(D/16)*16`，`D = 72` 时补 8 列零使 k-chunk 为 16 的倍数）、`sVt [D][BK+8]`（V 转置存储，使 PV 的 B fragment 可用 32-bit 向量读取）。
 - FA2 寄存器流：QK 的 A fragment 按 k-chunk 加载并复用于所有 n-tile；S 的 m16n8k16 accumulator 布局天然匹配 PV 的 A fragment（行 `group_id` / `group_id+8`，列 `2*tid_in_group`），**P 不落共享内存**，寄存器内 fp32→16-bit 打包后直接送入 PV mma；O accumulator 的按行 rescale（乘 `alpha`）与归一化写回同样直接操作寄存器。
 - online softmax：每个 lane 持有 2 行 × `BK/4` 列的 score，行 max/sum 仅在 4 个同组 lane 内用 2 次 `shfl_xor` 归约，`exp` 每个 score 只算一次。
 - `D = 256` 时 O accumulator 为 32 个 m16n8k16 tile（每线程 128 个 fp32 寄存器）。
@@ -35,6 +35,7 @@ out = tinyops.attention_prefill(
 ### fp32：SIMT 路径（`AttentionPrefillKernel`）
 
 - `kBQ = 32`（`D = 256` 时为 16），`kBK = 64`（`D = 256` 时为 32）；每个 warp 负责 8 行，每个 lane 负责 2 个 key 列，score 为完整点积（无跨 lane 规约）；行内 max/sum 用 `shfl_xor` 归约；`P @ V` 按 `(rows × d-chunk)` 寄存器累加。
+- 每 lane 持有 `kDPerLane = ceil(D / 32)` 个输出维度：`D ∈ {32,64,128,256}` 分别走 `1/2/4/8` 的向量化分支；`D = 72`（`kDPerLane = 3`，`72 = 24 × 3`）走带 `d < D` 边界保护的标量读写分支。
 
 ### 公共部分
 
@@ -46,10 +47,10 @@ CPU 路径为逐 query 的 fp32 参考实现（padded / ragged 均支持）。
 ## 测试
 
 ```bash
-python -m pytest tests/test_attention_prefill.py -q   # 363 passed
+python -m pytest tests/test_attention_prefill.py -q   # 453 passed
 ```
 
-覆盖：padded / ragged × f32/f16/bf16 × `D ∈ {32,64,128,256}` × causal/non-causal、GQA、非对齐长度（1/17/33/96）、`cu_seqlens` int32/int64、q/k 长度不等（右下角 causal）、零长度序列、`sm_scale` 覆盖、`torch.ops.tinyops.attention_prefill`、输入校验、CUDA Graph、非默认 stream。
+覆盖：padded / ragged × f32/f16/bf16 × `D ∈ {32,64,72,128,256}` × causal/non-causal、GQA、非对齐长度（1/17/33/96）、`cu_seqlens` int32/int64、q/k 长度不等（右下角 causal）、零长度序列、`sm_scale` 覆盖、Qwen3-VL 视觉塔 `D=72` 每帧 block-diagonal non-causal attention（16 heads、多帧 `cu_seqlens`）、`torch.ops.tinyops.attention_prefill`、输入校验、CUDA Graph、非默认 stream。
 
 ## 性能
 

@@ -36,7 +36,7 @@ def attention_prefill(
     ----------
     q, k, v : torch.Tensor
         Contiguous tensors on CPU or CUDA with the same dtype
-        (float32 / float16 / bfloat16) and head_dim in {32, 64, 128, 256}.
+        (float32 / float16 / bfloat16) and head_dim in {32, 64, 72, 128, 256}.
     is_causal : bool
         Apply a causal mask (default True).
     sm_scale : float, optional

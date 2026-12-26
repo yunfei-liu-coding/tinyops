@@ -118,7 +118,7 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
   constexpr int kWarps = 4;
   constexpr int kRowsPerWarp = kBQ / kWarps;
   constexpr int kKeysPerLane = kBK / 32;
-  constexpr int kDPerLane = kD / 32;
+  constexpr int kDPerLane = (kD + 31) / 32;
   constexpr bool kIsFloat = std::is_same_v<T, float>;
   constexpr int kQPad = kBQ + (kIsFloat ? 4 : 8);
   constexpr int kKPad = kBK + 2;
@@ -472,7 +472,7 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
           const float2 t = *reinterpret_cast<const float2*>(&sV[kk * kD + lane * 2]);
           vv[0] = t.x;
           vv[1] = t.y;
-        } else {
+        } else if constexpr (kDPerLane % 4 == 0) {
 #pragma unroll
           for (int d4 = 0; d4 < kDPerLane / 4; ++d4) {
             const float4 t =
@@ -481,6 +481,12 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
             vv[d4 * 4 + 1] = t.y;
             vv[d4 * 4 + 2] = t.z;
             vv[d4 * 4 + 3] = t.w;
+          }
+        } else {
+#pragma unroll
+          for (int dd = 0; dd < kDPerLane; ++dd) {
+            const int d = lane * kDPerLane + dd;
+            vv[dd] = (d < kD) ? sV[kk * kD + d] : 0.f;
           }
         }
       } else {
@@ -502,9 +508,15 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         } else if constexpr (kDPerLane == 4) {
           const uint2 raw = *reinterpret_cast<const uint2*>(&sV[kk * kD + lane * 4]);
           Conv<T>::Unpack4(raw, vv);
-        } else {
+        } else if constexpr (kDPerLane == 8) {
           const uint4 raw = *reinterpret_cast<const uint4*>(&sV[kk * kD + lane * 8]);
           Conv<T>::Unpack8(raw, vv);
+        } else {
+#pragma unroll
+          for (int dd = 0; dd < kDPerLane; ++dd) {
+            const int d = lane * kDPerLane + dd;
+            vv[dd] = (d < kD) ? Conv<T>::ToFloat(sV[kk * kD + d]) : 0.f;
+          }
         }
       }
 #pragma unroll
@@ -534,7 +546,7 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         t.x = o[r][0] * inv_l;
         t.y = o[r][1] * inv_l;
         *reinterpret_cast<float2*>(dst) = t;
-      } else {
+      } else if constexpr (kDPerLane % 4 == 0) {
 #pragma unroll
         for (int d4 = 0; d4 < kDPerLane / 4; ++d4) {
           float4 t;
@@ -544,14 +556,30 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
           t.w = o[r][d4 * 4 + 3] * inv_l;
           *reinterpret_cast<float4*>(dst + d4 * 4) = t;
         }
+      } else {
+#pragma unroll
+        for (int dd = 0; dd < kDPerLane; ++dd) {
+          const int d = lane * kDPerLane + dd;
+          if (d < kD) {
+            dst[dd] = o[r][dd] * inv_l;
+          }
+        }
       }
     } else {
       if constexpr (kDPerLane == 1) {
         dst[0] = Conv<T>::FromFloat(o[r][0] * inv_l);
-      } else {
+      } else if constexpr (kDPerLane % 2 == 0) {
 #pragma unroll
         for (int d2 = 0; d2 < kDPerLane / 2; ++d2) {
           Conv<T>::PackStore2(dst + d2 * 2, o[r][d2 * 2] * inv_l, o[r][d2 * 2 + 1] * inv_l);
+        }
+      } else {
+#pragma unroll
+        for (int dd = 0; dd < kDPerLane; ++dd) {
+          const int d = lane * kDPerLane + dd;
+          if (d < kD) {
+            dst[dd] = Conv<T>::FromFloat(o[r][dd] * inv_l);
+          }
         }
       }
     }
@@ -605,11 +633,12 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
     const void* __restrict__ cu_k) {
   constexpr int kThreads = 32 * kWarps;
   constexpr int kRowsPerCta = kWarps * 16;
-  constexpr int kQPad = kD + 8;
-  constexpr int kKPad = kD + 8;
+  constexpr int kDPad = (kD + 15) / 16 * 16;
+  constexpr int kQPad = kDPad + 8;
+  constexpr int kKPad = kDPad + 8;
   constexpr int kVPad = kBK + 8;
   constexpr int kNTiles = kBK / 8;
-  constexpr int kKChunks = kD / 16;
+  constexpr int kKChunks = kDPad / 16;
   constexpr int kPVChunks = kBK / 16;
   constexpr int kDTiles = kD / 8;
 
@@ -725,7 +754,7 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
 
   // ---- load Q tile: sQ[row][d] (row = head_local * rows_per_head + seq_row) ----
   {
-    constexpr int kChunks = kD / 8;
+    constexpr int kChunks = kDPad / 8;
     constexpr int kTasks = kRowsPerCta * kChunks;
     for (int t = tid; t < kTasks; t += kThreads) {
       const int row = t / kChunks;
@@ -735,7 +764,7 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
       const int qh = head_block * heads_per_cta + head_local_r;
       const int64_t q_pos = q_local_start + seq_row;
       uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-      if (q_pos < q_len) {
+      if (d0 < kD && q_pos < q_len) {
         const T* src = p.is_ragged
                            ? q + ((q_seq_start + q_pos) * p.Hq + qh) * kD
                            : q + ((b * p.Hq + qh) * p.seq_q_len + q_pos) * kD;
@@ -772,14 +801,14 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
 
     // ---- load K tile: sK[kk][d] ----
     {
-      constexpr int kChunks = kD / 8;
+      constexpr int kChunks = kDPad / 8;
       constexpr int kTasks = kBK * kChunks;
       for (int t = tid; t < kTasks; t += kThreads) {
         const int kk = t / kChunks;
         const int d0 = (t % kChunks) * 8;
         const int64_t k_row = k_tile_start + kk;
         uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-        if (k_row < k_limit) {
+        if (d0 < kD && k_row < k_limit) {
           raw = *reinterpret_cast<const uint4*>(k_base + k_row * kv_row_stride + d0);
         }
         *reinterpret_cast<uint4*>(&sK[kk * kKPad + d0]) = raw;
@@ -960,7 +989,8 @@ void LaunchTcKernel(const T* q, const T* k, const T* v, T* out, AttentionPrefill
                     const void* cu_q, const void* cu_k, int64_t q_tokens, cudaStream_t stream) {
   constexpr int kThreads = 32 * kWarps;
   constexpr int kRowsPerCta = kWarps * 16;
-  constexpr int kSmem = (kRowsPerCta * (kD + 8) + kBK * (kD + 8) + kD * (kBK + 8)) *
+  constexpr int kDPad = (kD + 15) / 16 * 16;
+  constexpr int kSmem = (kRowsPerCta * (kDPad + 8) + kBK * (kDPad + 8) + kD * (kBK + 8)) *
                         static_cast<int>(sizeof(T));
   auto kernel = AttentionPrefillTcKernel<T, kD, kBK, kWarps>;
   static bool configured = false;
@@ -1049,6 +1079,9 @@ void LaunchAttentionPrefillCuda(const T* q, const T* k, const T* v, T* out,
     case 64:
       LaunchForD<T, 64>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
       break;
+    case 72:
+      LaunchForD<T, 72>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+      break;
     case 128:
       LaunchForD<T, 128>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
       break;
@@ -1057,7 +1090,7 @@ void LaunchAttentionPrefillCuda(const T* q, const T* k, const T* v, T* out,
       break;
     default:
       TORCH_CHECK(false, "attention_prefill: unsupported head_dim ", head_dim,
-                  " (supported: 32, 64, 128, 256)");
+                  " (supported: 32, 64, 72, 128, 256)");
   }
 }
 
@@ -1225,9 +1258,10 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
               "attention_prefill: q, k, v must be contiguous");
 
   const int64_t head_dim = q.size(-1);
-  TORCH_CHECK(head_dim == 32 || head_dim == 64 || head_dim == 128 || head_dim == 256,
+  TORCH_CHECK(head_dim == 32 || head_dim == 64 || head_dim == 72 || head_dim == 128 ||
+                  head_dim == 256,
               "attention_prefill: unsupported head_dim ", head_dim,
-              " (supported: 32, 64, 128, 256)");
+              " (supported: 32, 64, 72, 128, 256)");
   const bool is_ragged = (q.dim() == 3);
   const int64_t Hq = q.size(1);
   const int64_t Hk = k.size(1);
