@@ -1,0 +1,66 @@
+# attention_decode 算子
+
+## 算子定义
+
+Paged KV cache 的 GQA decode attention（FlashDecoding 风格 split-K）：
+
+```
+out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
+```
+
+- 序列 `b` 的有效 KV 长度由 `seq_lens[b]` 给出（包含当前 decode token）；token `j` 位于物理块 `block_table[b, j // block_size]` 的槽位 `j % block_size`。
+- GQA：`Hq % Hk == 0`，`kv_head = hq // (Hq / Hk)`。
+- 支持 dtype：`float32` / `float16` / `bfloat16`（fp32 累加）
+- 支持设备：CPU、CUDA；`head_dim ∈ {32, 64, 128, 256}`
+- 输入：`q (B, Hq, D)`、`k_cache/v_cache (num_blocks, Hk, block_size, D)`、`block_table (B, max_blocks)` int32/int64、`seq_lens (B,)` int32/int64，全部 contiguous 且同设备
+- 输出：新分配 `(B, Hq, D)`，dtype / device 同 `q`
+- `seq_len == 0` 的序列输出全 0
+
+## 接口
+
+- C++/CUDA 实现：[csrc/ops/attention_decode.cu](../../csrc/ops/attention_decode.cu)
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float sm_scale) -> Tensor`
+- Python 封装：[tinyops/ops/attention_decode.py](../../tinyops/ops/attention_decode.py)，对外暴露 `tinyops.attention_decode(q, k_cache, v_cache, block_table, seq_lens, *, sm_scale=None)`（默认 `1 / sqrt(D)`）
+
+## 设计思路
+
+### CUDA kernel（`AttentionDecodeKernel<T, kD, kWarps>`）
+
+- **grid**：`(num_splits, Hq, B)`，每个 CTA 4 warps（128 线程）处理一个 `(split, q head, batch)`。
+- **warp-per-stream**：每个 warp 独立流式处理 split 内的一部分 token（`j = start + warp; j += 4`），在线 softmax（`m` / `l` / `o` 均在寄存器）；每个 lane 负责 `D/32` 个维度（`d = i*32 + lane`，warp 内 32 lane 连续访问，天然合并）。
+- **QK 点积**：`q` 预乘 `sm_scale` 放入 fp32 寄存器；每 token 读取 `k_row`（lane 连续访问），warp 内 5 次 `__shfl_xor` 归约得到 score。
+- **block 查表**：按 logical block 缓存 `block_table` 查询结果，连续 token 不重复读取表项。
+- **warp 合并**：各 warp 的 `(m, l, o)` 写入共享内存（`sM` / `sL` / `sO[kWarps*kD]`，≤ 4 KB），warp 0 用数值稳定的 `exp(m_w - M)` 合并并归一化；`num_splits == 1` 时直接写回输出，否则写 fp32 partial。
+- **split-K**：host 按静态容量 `max_blocks * block_size` 与 `B*Hq` 选择 `num_splits`（目标 ~`4 × SM` 个 CTA，上限 32，每 split 至少 ~128 token）；每个 CTA 的 token 范围由**设备端** `seq_lens` 计算（`chunk = ceil(seq_len / num_splits)`），因此 `seq_lens` / `block_table` 变化时同一 CUDA Graph 可直接 replay。
+- **reduce kernel**：`num_splits > 1` 时，`AttentionDecodeReduceKernel<T, kD>` 每 `(b, hq)` 一个 block 合并 partial（fp32，`M = max(m_s)`，`L = sum(l_s * exp(m_s - M))`），输出时一次性舍入回输入 dtype。
+- **内存**：split-K partial 张量（`partial_o (S,B,Hq,D)`、`partial_m/l (S,B,Hq)` fp32）在 op 内部分配，PyTorch caching allocator 在 CUDA Graph capture 下可复用。
+- **CUDA 调度**：`CUDAGuard` + 当前 stream，无 host 同步；`block_table` / `seq_lens` 的取值合法性由调用方保证（不逐元素检查以保持 CUDA Graph 兼容），CPU 路径会检查 `seq_len` 范围。
+
+### CPU 实现
+
+逐 `(b, hq)` 按 `seq_lens[b]` 经 `block_table` 取 K/V，fp32 计算完整 softmax 与加权和。
+
+## 测试
+
+[tests/test_attention_decode.py](../../tests/test_attention_decode.py) 覆盖（共 111 个用例）：
+
+- `2 device × 3 dtype × 4 head_dim (32/64/128/256) × 3 配置`：
+  - GQA（`Hq=8, Hk=2`，含 `seq_len=0`）、MHA + 非 2 的幂 `block_size=7`、split-K（`seq_len=500`，容量 512 触发 4 splits）
+- `block_table` / `seq_lens` 的 int32/int64 组合、`sm_scale` 覆盖、全空序列、乱序物理块映射
+- CPU `seq_len` 越界报错、输入校验（维度、head_dim、GQA、dtype、设备、形状、contiguous、sm_scale）
+- `torch.ops.tinyops.attention_decode`、CUDA Graph（capture 后修改 `seq_lens` / `block_table` / cache / `q` 多次 replay）、非默认 stream
+
+## Benchmark
+
+脚本：[benchmark/benchmark.py](../../benchmark/attention_decode/benchmark.py)，结果：[benchmark_results.md](../../benchmark/attention_decode/benchmark_results.md)、[benchmark.png](../../benchmark/attention_decode/benchmark.png)。
+
+配置：`B=1, Hq=8, Hk=2, D=128, block_size=16`，RTX 3080 Ti，对比 torch（paged gather 到连续 KV + `scaled_dot_product_attention`，含 gather 开销）：
+
+| seq_len | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
+|---:|---|---|---|
+| 512 | 0.0305 ms (16.6x) / 0.505 ms | 0.0267 ms (14.6x) / 0.388 ms | 0.0267 ms (13.4x) / 0.357 ms |
+| 2048 | 0.0290 ms (33.3x) / 0.963 ms | 0.0282 ms (13.7x) / 0.388 ms | 0.0287 ms (14.0x) / 0.400 ms |
+| 8192 | 0.0679 ms (40.9x) / 2.778 ms | 0.0659 ms (9.0x) / 0.591 ms | 0.0661 ms (8.9x) / 0.585 ms |
+
+- 小 `seq_len`（≤ 2048）主要受 kernel launch + split-K reduce 的固定开销支配（~0.027–0.030 ms）；`seq_len=8192` 时 f32 达到 ~247 GB/s（按 `2*Hk*S*D` 计，GQA 4 个 query head 共享 KV，实际 HBM 读取更少，L2 复用后带宽表现更好）。
+- **后续优化方向**：CTA 内按 KV head 共享 KV 加载（GQA 组内一次加载多 query head）、`float4`/`uint4` 向量化 K/V 读取、warp 数量与 split 数按 `seq_len` 动态调优、`__expf` → `exp2f` 预缩放。

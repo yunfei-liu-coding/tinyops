@@ -3,8 +3,12 @@ from __future__ import annotations
 
 from .adarmsnorm import adarmsnorm
 from .apply_rope import apply_rope
+from .attention_decode import attention_decode
 from .attention_gdn import attention_gdn
+from .attention_prefill import attention_prefill
+from .bilinear_pos_embed import bilinear_pos_embed
 from .causal_conv import causal_conv
+from .deepstack_add import deepstack_add
 from .embedding import embedding
 from .gated_activation import gated_activation
 from .gated_residual import gated_residual
@@ -14,6 +18,9 @@ from .gemma_rmsnorm import gemma_rmsnorm
 from .l2_norm import l2_norm
 from .layernorm import layernorm
 from .linear import linear
+from .masked_scatter import masked_scatter
+from .mrope_cos_sin import mrope_cos_sin
+from .patch_embed import patch_embed
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
 from .sigmoid_gate_mul import sigmoid_gate_mul
@@ -23,8 +30,12 @@ from .silu_and_mul import silu_and_mul
 __all__ = [
     "adarmsnorm",
     "apply_rope",
+    "attention_decode",
     "attention_gdn",
+    "attention_prefill",
+    "bilinear_pos_embed",
     "causal_conv",
+    "deepstack_add",
     "embedding",
     "gated_activation",
     "gated_residual",
@@ -34,6 +45,9 @@ __all__ = [
     "l2_norm",
     "layernorm",
     "linear",
+    "masked_scatter",
+    "mrope_cos_sin",
+    "patch_embed",
     "rmsnorm",
     "rmsnorm_silu_mul",
     "sigmoid_gate_mul",

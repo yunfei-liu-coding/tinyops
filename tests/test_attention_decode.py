@@ -1,0 +1,234 @@
+"""Tests for tinyops.attention_decode (paged KV cache, GQA, split-K)."""
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+import tinyops
+
+CUDA_AVAILABLE = torch.cuda.is_available()
+DEVICES = ["cpu"] + (["cuda:0"] if CUDA_AVAILABLE else [])
+DTYPES = [torch.float32, torch.float16, torch.bfloat16]
+TOL = {
+    torch.float32: dict(rtol=2e-4, atol=2e-4),
+    torch.float16: dict(rtol=4e-3, atol=4e-3),
+    torch.bfloat16: dict(rtol=4e-2, atol=2e-2),
+}
+
+
+def _gather(cache, bt_row, seq_len, block_size):
+    if seq_len == 0:
+        return cache.new_zeros((0, cache.shape[1], cache.shape[3]))
+    j = torch.arange(seq_len, device=cache.device)
+    phys = bt_row[j // block_size].long()
+    offs = j % block_size
+    sel = cache[phys]  # (L, Hk, bs, D)
+    idx = offs.view(-1, 1, 1, 1).expand(-1, sel.shape[1], 1, sel.shape[3])
+    return sel.gather(2, idx).squeeze(2)  # (L, Hk, D)
+
+
+def _ref(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None):
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(q.shape[-1])
+    B, Hq, _ = q.shape
+    Hk = k_cache.shape[1]
+    block_size = k_cache.shape[2]
+    group = Hq // Hk
+    out = torch.empty_like(q)
+    for b in range(B):
+        seq_len = int(seq_lens[b].item())
+        if seq_len == 0:
+            out[b].zero_()
+            continue
+        k = _gather(k_cache, block_table[b], seq_len, block_size).float()
+        v = _gather(v_cache, block_table[b], seq_len, block_size).float()
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+        scores = torch.einsum("hd,lhd->hl", q[b].float(), k) * sm_scale
+        p = torch.softmax(scores, dim=-1)
+        out[b] = torch.einsum("hl,lhd->hd", p, v).to(q.dtype)
+    return out
+
+
+def _make_inputs(device, dtype, b, hq, hk, head_dim, block_size, max_blocks, num_blocks, seq_lens):
+    torch.manual_seed(0)
+    q = torch.randn(b, hq, head_dim, dtype=torch.float32, device=device).to(dtype)
+    k_cache = torch.randn(num_blocks, hk, block_size, head_dim, dtype=torch.float32, device=device).to(dtype)
+    v_cache = torch.randn(num_blocks, hk, block_size, head_dim, dtype=torch.float32, device=device).to(dtype)
+    block_table = torch.randperm(num_blocks, device=device)[: b * max_blocks].reshape(b, max_blocks)
+    block_table = block_table.to(torch.int32).contiguous()
+    seq = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    return q, k_cache, v_cache, block_table, seq
+
+
+CONFIGS = [
+    # (B, Hq, Hk, block_size, max_blocks, num_blocks, seq_lens)
+    (3, 8, 2, 16, 4, 24, [0, 17, 63]),
+    (2, 4, 4, 7, 10, 24, [3, 70]),
+    (1, 2, 1, 16, 32, 64, [500]),
+]
+CONFIG_IDS = ["gqa_seqlen0", "mha_odd_block", "splitk"]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("config", CONFIGS, ids=CONFIG_IDS)
+def test_attention_decode(device, dtype, head_dim, config):
+    b, hq, hk, block_size, max_blocks, num_blocks, seq_lens = config
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, head_dim, block_size, max_blocks, num_blocks, seq_lens
+    )
+    y = tinyops.attention_decode(q, kc, vc, bt, seq)
+    assert y.shape == q.shape
+    assert y.dtype == dtype and y.device == q.device and y.is_contiguous()
+    torch.testing.assert_close(y, _ref(q, kc, vc, bt, seq), **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize(
+    "bt_dtype,seq_dtype",
+    [(torch.int64, torch.int32), (torch.int32, torch.int64), (torch.int64, torch.int64)],
+    ids=str,
+)
+def test_attention_decode_index_dtypes(device, dtype, bt_dtype, seq_dtype):
+    b, hq, hk, block_size, max_blocks, num_blocks, seq_lens = CONFIGS[0]
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, 64, block_size, max_blocks, num_blocks, seq_lens
+    )
+    bt = bt.to(bt_dtype)
+    seq = seq.to(seq_dtype)
+    y = tinyops.attention_decode(q, kc, vc, bt, seq)
+    torch.testing.assert_close(y, _ref(q, kc, vc, bt, seq), **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_attention_decode_sm_scale(device, dtype):
+    b, hq, hk, block_size, max_blocks, num_blocks, seq_lens = CONFIGS[0]
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, 64, block_size, max_blocks, num_blocks, seq_lens
+    )
+    scale = 0.37
+    y = tinyops.attention_decode(q, kc, vc, bt, seq, sm_scale=scale)
+    torch.testing.assert_close(y, _ref(q, kc, vc, bt, seq, sm_scale=scale), **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_attention_decode_all_empty(device, dtype):
+    b, hq, hk = 2, 4, 2
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, 64, 16, 4, 16, [0, 0]
+    )
+    y = tinyops.attention_decode(q, kc, vc, bt, seq)
+    torch.testing.assert_close(y, torch.zeros_like(q), rtol=0, atol=0)
+
+
+def test_attention_decode_cpu_seq_len_out_of_range():
+    q, kc, vc, bt, seq = _make_inputs("cpu", torch.float32, 1, 2, 1, 32, 8, 2, 8, [0])
+    seq[0] = 17
+    with pytest.raises(RuntimeError, match="out of range"):
+        tinyops.attention_decode(q, kc, vc, bt, seq)
+
+
+def test_attention_decode_rejects_bad_inputs():
+    q, kc, vc, bt, seq = _make_inputs("cpu", torch.float32, 2, 4, 2, 32, 8, 2, 8, [5, 9])
+    with pytest.raises(RuntimeError, match="q must be 3-D"):
+        tinyops.attention_decode(q.unsqueeze(0), kc, vc, bt, seq)
+    with pytest.raises(RuntimeError, match="unsupported head_dim"):
+        tinyops.attention_decode(
+            torch.randn(2, 4, 48), torch.randn(8, 2, 8, 48), torch.randn(8, 2, 8, 48), bt, seq
+        )
+    with pytest.raises(RuntimeError, match="same shape"):
+        tinyops.attention_decode(q, kc, vc[:, :, :4], bt, seq)
+    with pytest.raises(RuntimeError, match="same dtype"):
+        tinyops.attention_decode(q, kc.half(), vc.half(), bt, seq)
+    with pytest.raises(RuntimeError, match="seq_lens must be int32 or int64"):
+        tinyops.attention_decode(q, kc, vc, bt, seq.float())
+    with pytest.raises(RuntimeError, match="cache head_dim"):
+        tinyops.attention_decode(
+            q, torch.randn(8, 2, 8, 64), torch.randn(8, 2, 8, 64), bt, seq
+        )
+    with pytest.raises(RuntimeError, match="positive multiple of Hk"):
+        tinyops.attention_decode(
+            q, torch.randn(8, 3, 8, 32), torch.randn(8, 3, 8, 32), bt, seq
+        )
+    with pytest.raises(RuntimeError, match="block_table must be 2-D"):
+        tinyops.attention_decode(q, kc, vc, bt.reshape(-1), seq)
+    with pytest.raises(RuntimeError, match="block_table must be 2-D"):
+        tinyops.attention_decode(q, kc, vc, bt[:1], seq)
+    with pytest.raises(RuntimeError, match="seq_lens must be 1-D"):
+        tinyops.attention_decode(q, kc, vc, bt, seq[:1])
+    with pytest.raises(RuntimeError, match="block_table must be int32 or int64"):
+        tinyops.attention_decode(q, kc, vc, bt.float(), seq)
+    with pytest.raises(RuntimeError, match="seq_lens must be int32 or int64"):
+        tinyops.attention_decode(q, kc, vc, bt, seq.float())
+    with pytest.raises(RuntimeError, match="must be contiguous"):
+        tinyops.attention_decode(q, kc, vc, bt.t().contiguous().t(), seq)
+    with pytest.raises(RuntimeError, match="sm_scale must be positive"):
+        tinyops.attention_decode(q, kc, vc, bt, seq, sm_scale=0.0)
+    with pytest.raises(RuntimeError, match="dtype must be float32"):
+        tinyops.attention_decode(q.double(), kc.double(), vc.double(), bt, seq)
+
+
+def test_attention_decode_torch_ops_namespace():
+    q, kc, vc, bt, seq = _make_inputs("cpu", torch.float32, 2, 4, 2, 32, 8, 2, 8, [5, 9])
+    torch.testing.assert_close(
+        torch.ops.tinyops.attention_decode(q, kc, vc, bt, seq, 1.0 / math.sqrt(32)),
+        tinyops.attention_decode(q, kc, vc, bt, seq),
+        **TOL[torch.float32],
+    )
+
+
+requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA device not available")
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_attention_decode_cuda_graph(dtype):
+    device = torch.device("cuda:0")
+    b, hq, hk, head_dim, block_size, max_blocks, num_blocks = 1, 2, 1, 128, 16, 32, 64
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, head_dim, block_size, max_blocks, num_blocks, [300]
+    )
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            _ = tinyops.attention_decode(q, kc, vc, bt, seq)
+    torch.cuda.current_stream(device).wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = tinyops.attention_decode(q, kc, vc, bt, seq)
+
+    for new_len, seed in [(500, 11), (17, 12), (0, 13), (256, 14)]:
+        torch.manual_seed(seed)
+        kc.copy_(torch.randn_like(kc))
+        vc.copy_(torch.randn_like(vc))
+        q.copy_(torch.randn_like(q))
+        bt.copy_(torch.randperm(num_blocks, device=device)[:max_blocks].reshape(1, max_blocks).to(bt.dtype))
+        seq.fill_(new_len)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, _ref(q, kc, vc, bt, seq), **TOL[dtype])
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_attention_decode_non_default_stream(dtype):
+    device = torch.device("cuda:0")
+    b, hq, hk, block_size, max_blocks, num_blocks, seq_lens = CONFIGS[2]
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, 128, block_size, max_blocks, num_blocks, seq_lens
+    )
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        y = tinyops.attention_decode(q, kc, vc, bt, seq)
+    stream.synchronize()
+    torch.testing.assert_close(y, _ref(q, kc, vc, bt, seq), **TOL[dtype])

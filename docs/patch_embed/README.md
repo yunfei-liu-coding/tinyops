@@ -1,0 +1,54 @@
+# patch_embed 算子
+
+## 算子定义
+
+视觉 patch embedding：无重叠卷积（`kernel_size == stride`）等价为 patch 展平 + GEMM + bias。
+
+- **展平 patches**：`x (N, K)` 或 `(N, C, kT, kH, kW)`，`weight (out, K)` 或 `(out, C, kT, kH, kW)` → `(N, out)`（Qwen3-VL `Conv3d 2×16×16`）。
+- **2-D 图像**：`x (B, C, H, W)`，`weight (out, C, kh, kw)`，要求 `H % kh == 0`、`W % kw == 0` → `(B, (H/kh)*(W/kw), out)`（SigLIP `14×14` stride `14`）。
+
+- 支持 dtype：`float32` / `float16` / `bfloat16`
+- 支持设备：CPU、CUDA
+- 输入 `x` / `weight` / 可选 `bias` 需 contiguous 且同 dtype、同设备；`bias` 为 `(out,)`
+
+## 接口
+
+- C++/CUDA 实现：[csrc/ops/patch_embed.cu](../../csrc/ops/patch_embed.cu)
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.patch_embed(Tensor x, Tensor weight, Tensor? bias) -> Tensor`
+- Python 封装：[tinyops/ops/patch_embed.py](../../tinyops/ops/patch_embed.py)，对外暴露 `tinyops.patch_embed(x, weight, bias=None)`
+
+## 设计思路
+
+- **校验**：dtype / 设备 / contiguous / 维度 / 通道数 / 可整除性 / bias 形状与 dtype；`K == 0` 时直接返回 `bias` 广播或 0。
+- **展平路径**：`x` 与 `weight` 直接 `view` 成 2-D，复用 `tinyops.linear`（CUTLASS Tensor Core / SIMT 后端）。
+- **2-D 图像路径**：CUDA 上先由 `Im2Col2DKernel`（一个 block 处理一个 patch，按 `(c, kh, kw)` 顺序写出）生成 `(B*H'*W', C*kh*kw)` 的 im2col 缓冲，再调用 `linear` 并 `view` 为 `(B, H'*W', out)`；CPU 上按标量循环构造 im2col 缓冲后调用 `linear`。
+- **CUDA 调度**：`CUDAGuard` + 当前 stream，无 host 同步，兼容 CUDA Graph。
+
+## 测试
+
+[tests/test_patch_embed.py](../../tests/test_patch_embed.py) 覆盖（共 76 个用例）：
+
+- 展平 2-D（`N ∈ {0,1,5,7}`，对齐/非对齐 `K`）、5-D `(N, C, kT, kH, kW)`、2-D 图像（含 `B=0`、非方 kernel）
+- 3 dtype × CPU / CUDA、可选 bias、`K == 0`
+- 输入校验（维度、通道、整除、dtype、设备、bias 长度、contiguous）
+- `torch.ops.tinyops.patch_embed`、CUDA Graph、非默认 stream
+
+## Benchmark
+
+脚本：[benchmark/benchmark.py](../../benchmark/patch_embed/benchmark.py)，结果：[benchmark_results.md](../../benchmark/patch_embed/benchmark_results.md)、[benchmark.png](../../benchmark/patch_embed/benchmark.png)。
+
+配置：展平 patch 路径 `K = 3*2*16*16 = 1536, out = 1152`，RTX 3080 Ti，对比 `torch.nn.functional.linear`（GEMM 本身即 `tinyops.linear`）：
+
+| patches | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
+|---:|---|---|---|
+| 256 | 0.160 ms (0.43x) / 0.069 ms | 0.063 ms (0.31x) / 0.020 ms | 0.063 ms (0.31x) / 0.020 ms |
+| 1024 | 0.186 ms (1.14x) / 0.212 ms | 0.067 ms (1.29x) / 0.086 ms | 0.067 ms (1.64x) / 0.109 ms |
+| 4096 | 0.740 ms (1.04x) / 0.772 ms | 0.227 ms (0.98x) / 0.222 ms | 0.227 ms (0.97x) / 0.219 ms |
+
+大 batch 与 torch 持平，小 batch（256 patches）受 GEMM tile 选择影响偏慢；2-D 图像路径另有 im2col 开销（未单独 benchmark）。
+
+### 复现
+
+```bash
+python benchmark/patch_embed/benchmark.py
+```

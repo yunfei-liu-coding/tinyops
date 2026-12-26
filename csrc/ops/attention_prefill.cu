@@ -1,0 +1,1318 @@
+/*!
+ * \file tinyops/attention_prefill.cu
+ * \brief Causal / non-causal GQA attention prefill (padded & ragged) in a
+ *        FlashAttention-style tiled online-softmax kernel.
+ */
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <type_traits>
+#include <vector>
+
+#include <ATen/Dispatch.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "tinyops/common.h"
+#include "tinyops/ops.h"
+
+namespace tinyops {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Type conversion helpers (float / __half / __nv_bfloat16)
+// ---------------------------------------------------------------------------
+template <typename T>
+struct Conv;
+
+template <>
+struct Conv<float> {
+  static __device__ __forceinline__ float ToFloat(float x) { return x; }
+  static __device__ __forceinline__ float FromFloat(float x) { return x; }
+};
+
+template <>
+struct Conv<__half> {
+  static __device__ __forceinline__ float ToFloat(__half x) { return __half2float(x); }
+  static __device__ __forceinline__ __half FromFloat(float x) { return __float2half_rn(x); }
+  static __device__ __forceinline__ void Unpack2(uint32_t raw, float& a, float& b) {
+    __half2 h = *reinterpret_cast<const __half2*>(&raw);
+    float2 f = __half22float2(h);
+    a = f.x;
+    b = f.y;
+  }
+  static __device__ __forceinline__ void Unpack4(uint2 raw, float out[4]) {
+    Unpack2(raw.x, out[0], out[1]);
+    Unpack2(raw.y, out[2], out[3]);
+  }
+  static __device__ __forceinline__ void Unpack8(uint4 raw, float out[8]) {
+    Unpack2(raw.x, out[0], out[1]);
+    Unpack2(raw.y, out[2], out[3]);
+    Unpack2(raw.z, out[4], out[5]);
+    Unpack2(raw.w, out[6], out[7]);
+  }
+  static __device__ __forceinline__ void PackStore2(__half* dst, float a, float b) {
+    *reinterpret_cast<__half2*>(dst) = __floats2half2_rn(a, b);
+  }
+};
+
+template <>
+struct Conv<__nv_bfloat16> {
+  static __device__ __forceinline__ float ToFloat(__nv_bfloat16 x) { return __bfloat162float(x); }
+  static __device__ __forceinline__ __nv_bfloat16 FromFloat(float x) {
+    return __float2bfloat16_rn(x);
+  }
+  static __device__ __forceinline__ void Unpack2(uint32_t raw, float& a, float& b) {
+    __nv_bfloat162 h = *reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float2 f = __bfloat1622float2(h);
+    a = f.x;
+    b = f.y;
+  }
+  static __device__ __forceinline__ void Unpack4(uint2 raw, float out[4]) {
+    Unpack2(raw.x, out[0], out[1]);
+    Unpack2(raw.y, out[2], out[3]);
+  }
+  static __device__ __forceinline__ void Unpack8(uint4 raw, float out[8]) {
+    Unpack2(raw.x, out[0], out[1]);
+    Unpack2(raw.y, out[2], out[3]);
+    Unpack2(raw.z, out[4], out[5]);
+    Unpack2(raw.w, out[6], out[7]);
+  }
+  static __device__ __forceinline__ void PackStore2(__nv_bfloat16* dst, float a, float b) {
+    *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(a, b);
+  }
+};
+
+__device__ __forceinline__ int64_t LoadIndex(const void* p, bool is64, int64_t i) {
+  if (is64) {
+    return static_cast<const int64_t*>(p)[i];
+  }
+  return static_cast<const int32_t*>(p)[i];
+}
+
+struct AttentionPrefillParams {
+  int64_t seq_q_len;
+  int64_t seq_k_len;
+  int Hq;
+  int Hk;
+  int group;
+  int num_batches;
+  int heads_per_cta;
+  bool is_ragged;
+  bool is_causal;
+  bool idx_is64;
+  float sm_scale;
+};
+
+// ---------------------------------------------------------------------------
+// CUDA kernel
+// ---------------------------------------------------------------------------
+template <typename T, int kD, int kBQ, int kBK>
+__global__ void __launch_bounds__(128) AttentionPrefillKernel(
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    T* __restrict__ out, const AttentionPrefillParams p, const void* __restrict__ cu_q,
+    const void* __restrict__ cu_k) {
+  constexpr int kThreads = 128;
+  constexpr int kWarps = 4;
+  constexpr int kRowsPerWarp = kBQ / kWarps;
+  constexpr int kKeysPerLane = kBK / 32;
+  constexpr int kDPerLane = kD / 32;
+  constexpr bool kIsFloat = std::is_same_v<T, float>;
+  constexpr int kQPad = kBQ + (kIsFloat ? 4 : 8);
+  constexpr int kKPad = kBK + 2;
+  constexpr int kPPad = kBQ + 4;
+
+  // ---- locate (batch, q tile) ----
+  int64_t b = 0;
+  int64_t q_seq_start = 0;
+  int64_t q_local_start = 0;
+  int64_t q_len = 0;
+  int64_t k_seq_start = 0;
+  int64_t k_len = 0;
+  if (p.is_ragged) {
+    int64_t tile = blockIdx.x;
+    int found = -1;
+    for (int bi = 0; bi < p.num_batches; ++bi) {
+      const int64_t s = LoadIndex(cu_q, p.idx_is64, bi);
+      const int64_t e = LoadIndex(cu_q, p.idx_is64, bi + 1);
+      const int64_t len = e - s;
+      const int64_t nt = (len + kBQ - 1) / kBQ;
+      if (tile < nt) {
+        found = bi;
+        q_seq_start = s;
+        q_local_start = tile * kBQ;
+        q_len = len;
+        break;
+      }
+      tile -= nt;
+    }
+    if (found < 0) {
+      return;
+    }
+    b = found;
+    const void* cu_k_use = (cu_k != nullptr) ? cu_k : cu_q;
+    const int64_t ks = LoadIndex(cu_k_use, p.idx_is64, b);
+    const int64_t ke = LoadIndex(cu_k_use, p.idx_is64, b + 1);
+    k_seq_start = ks;
+    k_len = ke - ks;
+  } else {
+    b = blockIdx.z;
+    q_local_start = static_cast<int64_t>(blockIdx.x) * kBQ;
+    q_len = p.seq_q_len;
+    k_seq_start = 0;
+    k_len = p.seq_k_len;
+  }
+  const int hq = static_cast<int>(blockIdx.y);
+  const int hkv = hq / p.group;
+
+  const T* q_base;
+  const T* k_base;
+  const T* v_base;
+  T* o_base;
+  int64_t q_row_stride;
+  int64_t kv_row_stride;
+  int64_t o_row_stride;
+  if (p.is_ragged) {
+    q_base = q + ((q_seq_start + q_local_start) * p.Hq + hq) * kD;
+    k_base = k + (k_seq_start * p.Hk + hkv) * kD;
+    v_base = v + (k_seq_start * p.Hk + hkv) * kD;
+    o_base = out + ((q_seq_start + q_local_start) * p.Hq + hq) * kD;
+    q_row_stride = static_cast<int64_t>(p.Hq) * kD;
+    kv_row_stride = static_cast<int64_t>(p.Hk) * kD;
+    o_row_stride = static_cast<int64_t>(p.Hq) * kD;
+  } else {
+    q_base = q + ((b * p.Hq + hq) * p.seq_q_len + q_local_start) * kD;
+    k_base = k + (b * p.Hk + hkv) * p.seq_k_len * kD;
+    v_base = v + (b * p.Hk + hkv) * p.seq_k_len * kD;
+    o_base = out + ((b * p.Hq + hq) * p.seq_q_len + q_local_start) * kD;
+    q_row_stride = kD;
+    kv_row_stride = kD;
+    o_row_stride = kD;
+  }
+
+  // ---- causal key limit (bottom-right aligned when q_len != k_len) ----
+  int64_t k_limit;
+  if (p.is_causal) {
+    const int64_t q_last = std::min(q_local_start + kBQ, q_len) - 1;
+    if (q_last < 0) {
+      k_limit = 0;
+    } else {
+      const int64_t lim = q_last + (k_len - q_len) + 1;
+      k_limit = std::min(k_len, lim);
+      if (k_limit < 0) {
+        k_limit = 0;
+      }
+    }
+  } else {
+    k_limit = k_len;
+  }
+  const int num_kv_tiles = static_cast<int>((k_limit + kBK - 1) / kBK);
+
+  // ---- shared memory ----
+  extern __shared__ char smem_raw[];
+  T* sQ = reinterpret_cast<T*>(smem_raw);
+  T* sK = sQ + kD * kQPad;
+  T* sV = sK + kD * kKPad;
+  float* sP = reinterpret_cast<float*>(sV + kBK * kD);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row_base_warp = warp * kRowsPerWarp;
+
+  // ---- load Q tile (transposed: sQ[d][row]) ----
+  if constexpr (kIsFloat) {
+    constexpr int kQChunks = kD / 4;
+    constexpr int kQTasks = kBQ * kQChunks;
+    for (int t = tid; t < kQTasks; t += kThreads) {
+      const int row = t % kBQ;
+      const int d0 = (t / kBQ) * 4;
+      float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (q_local_start + row < q_len) {
+        val = *reinterpret_cast<const float4*>(q_base + static_cast<int64_t>(row) * q_row_stride + d0);
+      }
+      sQ[(d0 + 0) * kQPad + row] = val.x;
+      sQ[(d0 + 1) * kQPad + row] = val.y;
+      sQ[(d0 + 2) * kQPad + row] = val.z;
+      sQ[(d0 + 3) * kQPad + row] = val.w;
+    }
+  } else {
+    constexpr int kPairs = kBQ / 2;
+    constexpr int kChunks = kD / 8;
+    constexpr int kTasks = kPairs * kChunks;
+    for (int t = tid; t < kTasks; t += kThreads) {
+      const int pr = t % kPairs;
+      const int d0 = (t / kPairs) * 8;
+      uint4 ra = make_uint4(0u, 0u, 0u, 0u);
+      uint4 rb = make_uint4(0u, 0u, 0u, 0u);
+      if (q_local_start + 2 * pr < q_len) {
+        ra = *reinterpret_cast<const uint4*>(
+            q_base + static_cast<int64_t>(2 * pr) * q_row_stride + d0);
+      }
+      if (q_local_start + 2 * pr + 1 < q_len) {
+        rb = *reinterpret_cast<const uint4*>(
+            q_base + static_cast<int64_t>(2 * pr + 1) * q_row_stride + d0);
+      }
+      float fa[8];
+      float fb[8];
+      Conv<T>::Unpack8(ra, fa);
+      Conv<T>::Unpack8(rb, fb);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        Conv<T>::PackStore2(&sQ[(d0 + i) * kQPad + 2 * pr], fa[i], fb[i]);
+      }
+    }
+  }
+
+  // ---- online softmax state ----
+  float m[kRowsPerWarp];
+  float l[kRowsPerWarp];
+  float o[kRowsPerWarp][kDPerLane];
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    m[r] = -INFINITY;
+    l[r] = 0.f;
+#pragma unroll
+    for (int dd = 0; dd < kDPerLane; ++dd) {
+      o[r][dd] = 0.f;
+    }
+  }
+
+  for (int tile = 0; tile < num_kv_tiles; ++tile) {
+    const int64_t k_tile_start = static_cast<int64_t>(tile) * kBK;
+    __syncthreads();
+
+    // ---- load K tile (transposed: sK[d][kk]) and V tile (sV[kk][d]) ----
+    if constexpr (kIsFloat) {
+      constexpr int kChunks = kD / 4;
+      constexpr int kTasks = kBK * kChunks;
+      for (int t = tid; t < kTasks; t += kThreads) {
+        const int kk = t % kBK;
+        const int d0 = (t / kBK) * 4;
+        const int64_t k_row = k_tile_start + kk;
+        float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (k_row < k_limit) {
+          val = *reinterpret_cast<const float4*>(k_base + k_row * kv_row_stride + d0);
+        }
+        sK[(d0 + 0) * kKPad + kk] = val.x;
+        sK[(d0 + 1) * kKPad + kk] = val.y;
+        sK[(d0 + 2) * kKPad + kk] = val.z;
+        sK[(d0 + 3) * kKPad + kk] = val.w;
+      }
+    } else {
+      constexpr int kPairs = kBK / 2;
+      constexpr int kChunks = kD / 8;
+      constexpr int kTasks = kPairs * kChunks;
+      for (int t = tid; t < kTasks; t += kThreads) {
+        const int pr = t % kPairs;
+        const int d0 = (t / kPairs) * 8;
+        const int64_t k_row0 = k_tile_start + 2 * pr;
+        const int64_t k_row1 = k_row0 + 1;
+        uint4 ra = make_uint4(0u, 0u, 0u, 0u);
+        uint4 rb = make_uint4(0u, 0u, 0u, 0u);
+        if (k_row0 < k_limit) {
+          ra = *reinterpret_cast<const uint4*>(k_base + k_row0 * kv_row_stride + d0);
+        }
+        if (k_row1 < k_limit) {
+          rb = *reinterpret_cast<const uint4*>(k_base + k_row1 * kv_row_stride + d0);
+        }
+        float fa[8];
+        float fb[8];
+        Conv<T>::Unpack8(ra, fa);
+        Conv<T>::Unpack8(rb, fb);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          Conv<T>::PackStore2(&sK[(d0 + i) * kKPad + 2 * pr], fa[i], fb[i]);
+        }
+      }
+    }
+    {
+      constexpr int kVElems = 16 / sizeof(T);
+      constexpr int kChunks = kD / kVElems;
+      constexpr int kTasks = kBK * kChunks;
+      for (int t = tid; t < kTasks; t += kThreads) {
+        const int kk = t / kChunks;
+        const int d0 = (t % kChunks) * kVElems;
+        const int64_t k_row = k_tile_start + kk;
+        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+        if (k_row < k_limit) {
+          raw = *reinterpret_cast<const uint4*>(v_base + k_row * kv_row_stride + d0);
+        }
+        *reinterpret_cast<uint4*>(&sV[kk * kD + d0]) = raw;
+      }
+    }
+    __syncthreads();
+
+    // ---- QK^T scores (complete dot products held per lane) ----
+    float acc[kRowsPerWarp][kKeysPerLane];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+#pragma unroll
+      for (int j = 0; j < kKeysPerLane; ++j) {
+        acc[r][j] = 0.f;
+      }
+    }
+    for (int d = 0; d < kD; ++d) {
+      float qv[kRowsPerWarp];
+      float kv[kKeysPerLane];
+      if constexpr (kIsFloat) {
+#pragma unroll
+        for (int r4 = 0; r4 < kRowsPerWarp / 4; ++r4) {
+          const float4 t =
+              *reinterpret_cast<const float4*>(&sQ[d * kQPad + row_base_warp + r4 * 4]);
+          qv[r4 * 4 + 0] = t.x;
+          qv[r4 * 4 + 1] = t.y;
+          qv[r4 * 4 + 2] = t.z;
+          qv[r4 * 4 + 3] = t.w;
+        }
+        if constexpr (kKeysPerLane == 2) {
+          const float2 t = *reinterpret_cast<const float2*>(&sK[d * kKPad + lane * 2]);
+          kv[0] = t.x;
+          kv[1] = t.y;
+        } else {
+          kv[0] = sK[d * kKPad + lane];
+        }
+      } else {
+        const uint4 qraw = *reinterpret_cast<const uint4*>(&sQ[d * kQPad + row_base_warp]);
+        float qf[8];
+        Conv<T>::Unpack8(qraw, qf);
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+          qv[r] = qf[r];
+        }
+        if constexpr (kKeysPerLane == 2) {
+          const uint32_t kraw = *reinterpret_cast<const uint32_t*>(&sK[d * kKPad + lane * 2]);
+          Conv<T>::Unpack2(kraw, kv[0], kv[1]);
+        } else {
+          kv[0] = Conv<T>::ToFloat(sK[d * kKPad + lane]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < kRowsPerWarp; ++r) {
+#pragma unroll
+        for (int j = 0; j < kKeysPerLane; ++j) {
+          acc[r][j] += qv[r] * kv[j];
+        }
+      }
+    }
+
+    // ---- mask + online softmax + write P to shared ----
+    float alpha[kRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int q_pos = static_cast<int>(q_local_start) + row_base_warp + r;
+      float local_max = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < kKeysPerLane; ++j) {
+        const int k_pos = static_cast<int>(k_tile_start) + lane * kKeysPerLane + j;
+        float s = acc[r][j] * p.sm_scale;
+        bool valid = (q_pos < q_len) && (k_pos < k_limit);
+        if (p.is_causal && k_pos > q_pos + static_cast<int>(k_len - q_len)) {
+          valid = false;
+        }
+        if (!valid) {
+          s = -INFINITY;
+        }
+        acc[r][j] = s;
+        local_max = fmaxf(local_max, s);
+      }
+      float tile_max = local_max;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, off));
+      }
+      const float m_new = fmaxf(m[r], tile_max);
+      const float a = (m[r] > -INFINITY && m_new > -INFINITY) ? __expf(m[r] - m_new) : 0.f;
+      float local_sum = 0.f;
+#pragma unroll
+      for (int j = 0; j < kKeysPerLane; ++j) {
+        const float s = acc[r][j];
+        const float pv = (s > -INFINITY && m_new > -INFINITY) ? __expf(s - m_new) : 0.f;
+        local_sum += pv;
+        const int k_idx = lane * kKeysPerLane + j;
+        sP[k_idx * kPPad + row_base_warp + r] = pv;
+      }
+      float tile_sum = local_sum;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, off);
+      }
+      l[r] = l[r] * a + tile_sum;
+      m[r] = m_new;
+      alpha[r] = a;
+    }
+    __syncthreads();
+
+    // ---- P @ V ----
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+#pragma unroll
+      for (int dd = 0; dd < kDPerLane; ++dd) {
+        o[r][dd] *= alpha[r];
+      }
+    }
+    for (int kk = 0; kk < kBK; ++kk) {
+      float pv[kRowsPerWarp];
+      float vv[kDPerLane];
+      if constexpr (kIsFloat) {
+#pragma unroll
+        for (int r4 = 0; r4 < kRowsPerWarp / 4; ++r4) {
+          const float4 t =
+              *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + r4 * 4]);
+          pv[r4 * 4 + 0] = t.x;
+          pv[r4 * 4 + 1] = t.y;
+          pv[r4 * 4 + 2] = t.z;
+          pv[r4 * 4 + 3] = t.w;
+        }
+        if constexpr (kDPerLane == 1) {
+          vv[0] = sV[kk * kD + lane];
+        } else if constexpr (kDPerLane == 2) {
+          const float2 t = *reinterpret_cast<const float2*>(&sV[kk * kD + lane * 2]);
+          vv[0] = t.x;
+          vv[1] = t.y;
+        } else {
+#pragma unroll
+          for (int d4 = 0; d4 < kDPerLane / 4; ++d4) {
+            const float4 t =
+                *reinterpret_cast<const float4*>(&sV[kk * kD + lane * kDPerLane + d4 * 4]);
+            vv[d4 * 4 + 0] = t.x;
+            vv[d4 * 4 + 1] = t.y;
+            vv[d4 * 4 + 2] = t.z;
+            vv[d4 * 4 + 3] = t.w;
+          }
+        }
+      } else {
+        const float4 p0 = *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp]);
+        const float4 p1 = *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + 4]);
+        pv[0] = p0.x;
+        pv[1] = p0.y;
+        pv[2] = p0.z;
+        pv[3] = p0.w;
+        pv[4] = p1.x;
+        pv[5] = p1.y;
+        pv[6] = p1.z;
+        pv[7] = p1.w;
+        if constexpr (kDPerLane == 1) {
+          vv[0] = Conv<T>::ToFloat(sV[kk * kD + lane]);
+        } else if constexpr (kDPerLane == 2) {
+          const uint32_t raw = *reinterpret_cast<const uint32_t*>(&sV[kk * kD + lane * 2]);
+          Conv<T>::Unpack2(raw, vv[0], vv[1]);
+        } else if constexpr (kDPerLane == 4) {
+          const uint2 raw = *reinterpret_cast<const uint2*>(&sV[kk * kD + lane * 4]);
+          Conv<T>::Unpack4(raw, vv);
+        } else {
+          const uint4 raw = *reinterpret_cast<const uint4*>(&sV[kk * kD + lane * 8]);
+          Conv<T>::Unpack8(raw, vv);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < kRowsPerWarp; ++r) {
+#pragma unroll
+        for (int dd = 0; dd < kDPerLane; ++dd) {
+          o[r][dd] += pv[r] * vv[dd];
+        }
+      }
+    }
+  }
+
+  // ---- final normalization & write-out ----
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    const int row = row_base_warp + r;
+    if (q_local_start + row >= q_len) {
+      continue;
+    }
+    const float inv_l = (l[r] > 0.f) ? (1.f / l[r]) : 0.f;
+    T* dst = o_base + static_cast<int64_t>(row) * o_row_stride + lane * kDPerLane;
+    if constexpr (kIsFloat) {
+      if constexpr (kDPerLane == 1) {
+        dst[0] = o[r][0] * inv_l;
+      } else if constexpr (kDPerLane == 2) {
+        float2 t;
+        t.x = o[r][0] * inv_l;
+        t.y = o[r][1] * inv_l;
+        *reinterpret_cast<float2*>(dst) = t;
+      } else {
+#pragma unroll
+        for (int d4 = 0; d4 < kDPerLane / 4; ++d4) {
+          float4 t;
+          t.x = o[r][d4 * 4 + 0] * inv_l;
+          t.y = o[r][d4 * 4 + 1] * inv_l;
+          t.z = o[r][d4 * 4 + 2] * inv_l;
+          t.w = o[r][d4 * 4 + 3] * inv_l;
+          *reinterpret_cast<float4*>(dst + d4 * 4) = t;
+        }
+      }
+    } else {
+      if constexpr (kDPerLane == 1) {
+        dst[0] = Conv<T>::FromFloat(o[r][0] * inv_l);
+      } else {
+#pragma unroll
+        for (int d2 = 0; d2 < kDPerLane / 2; ++d2) {
+          Conv<T>::PackStore2(dst + d2 * 2, o[r][d2 * 2] * inv_l, o[r][d2 * 2 + 1] * inv_l);
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tensor Core (mma.sync.m16n8k16) kernel for fp16 / bf16
+// ---------------------------------------------------------------------------
+template <typename T>
+struct Mma;
+
+template <>
+struct Mma<__half> {
+  static __device__ __forceinline__ uint32_t Pack2(float a, float b) {
+    __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  }
+  static __device__ __forceinline__ void Run(float c[4], const uint32_t a[4], const uint32_t b[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  }
+};
+
+template <>
+struct Mma<__nv_bfloat16> {
+  static __device__ __forceinline__ uint32_t Pack2(float a, float b) {
+    __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  }
+  static __device__ __forceinline__ void Run(float c[4], const uint32_t a[4], const uint32_t b[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+  }
+};
+
+// FA2-style kernel: kWarps x 16 query rows per CTA (128 rows for 8 warps, 64
+// for 4). Query heads sharing the same KV head are packed into one CTA so the
+// K/V tile is loaded once and reused across all heads (GQA sharing).
+// Shared: sQ [kWarps*16][D+8], sK [BK][D+8], sVt [D][BK+8] (16-bit, padded).
+template <typename T, int kD, int kBK, int kWarps>
+__global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    T* __restrict__ out, const AttentionPrefillParams p, const void* __restrict__ cu_q,
+    const void* __restrict__ cu_k) {
+  constexpr int kThreads = 32 * kWarps;
+  constexpr int kRowsPerCta = kWarps * 16;
+  constexpr int kQPad = kD + 8;
+  constexpr int kKPad = kD + 8;
+  constexpr int kVPad = kBK + 8;
+  constexpr int kNTiles = kBK / 8;
+  constexpr int kKChunks = kD / 16;
+  constexpr int kPVChunks = kBK / 16;
+  constexpr int kDTiles = kD / 8;
+
+  // GQA grouping: pack as many query heads sharing one KV head as fits.
+  const int heads_per_cta = p.heads_per_cta;
+  const int warps_per_head = kWarps / heads_per_cta;
+  const int rows_per_head = kRowsPerCta / heads_per_cta;
+
+  // ---- locate (batch, q tile) ----
+  int64_t b = 0;
+  int64_t q_seq_start = 0;
+  int64_t q_local_start = 0;
+  int64_t q_len = 0;
+  int64_t k_seq_start = 0;
+  int64_t k_len = 0;
+  if (p.is_ragged) {
+    int64_t tile = blockIdx.x;
+    int found = -1;
+    for (int bi = 0; bi < p.num_batches; ++bi) {
+      const int64_t s = LoadIndex(cu_q, p.idx_is64, bi);
+      const int64_t e = LoadIndex(cu_q, p.idx_is64, bi + 1);
+      const int64_t len = e - s;
+      const int64_t nt = (len + rows_per_head - 1) / rows_per_head;
+      if (tile < nt) {
+        found = bi;
+        q_seq_start = s;
+        q_local_start = tile * rows_per_head;
+        q_len = len;
+        break;
+      }
+      tile -= nt;
+    }
+    if (found < 0) {
+      return;
+    }
+    b = found;
+    const void* cu_k_use = (cu_k != nullptr) ? cu_k : cu_q;
+    const int64_t ks = LoadIndex(cu_k_use, p.idx_is64, b);
+    const int64_t ke = LoadIndex(cu_k_use, p.idx_is64, b + 1);
+    k_seq_start = ks;
+    k_len = ke - ks;
+  } else {
+    b = blockIdx.z;
+    q_local_start = static_cast<int64_t>(blockIdx.x) * rows_per_head;
+    q_len = p.seq_q_len;
+    k_seq_start = 0;
+    k_len = p.seq_k_len;
+  }
+  const int head_block = static_cast<int>(blockIdx.y);
+  const int hkv = (head_block * heads_per_cta) / p.group;
+
+  const T* k_base;
+  const T* v_base;
+  int64_t kv_row_stride;
+  if (p.is_ragged) {
+    k_base = k + (k_seq_start * p.Hk + hkv) * kD;
+    v_base = v + (k_seq_start * p.Hk + hkv) * kD;
+    kv_row_stride = static_cast<int64_t>(p.Hk) * kD;
+  } else {
+    k_base = k + (b * p.Hk + hkv) * p.seq_k_len * kD;
+    v_base = v + (b * p.Hk + hkv) * p.seq_k_len * kD;
+    kv_row_stride = kD;
+  }
+
+  int64_t k_limit;
+  if (p.is_causal) {
+    const int64_t q_last = std::min(q_local_start + rows_per_head, q_len) - 1;
+    if (q_last < 0) {
+      k_limit = 0;
+    } else {
+      const int64_t lim = q_last + (k_len - q_len) + 1;
+      k_limit = std::min(k_len, lim);
+      if (k_limit < 0) {
+        k_limit = 0;
+      }
+    }
+  } else {
+    k_limit = k_len;
+  }
+  const int num_kv_tiles = static_cast<int>((k_limit + kBK - 1) / kBK);
+
+  extern __shared__ char smem_raw[];
+  T* sQ = reinterpret_cast<T*>(smem_raw);
+  T* sK = sQ + kRowsPerCta * kQPad;
+  T* sVt = sK + kBK * kKPad;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tid_in_group = lane & 3;
+
+  // Per-warp query head and Q/O base pointers.
+  const int head_local = warp / warps_per_head;
+  const int warp_in_head = warp % warps_per_head;
+  const int q_head = head_block * heads_per_cta + head_local;
+  const int row_base = warp_in_head * 16;
+  const T* q_base;
+  T* o_base;
+  int64_t q_row_stride;
+  int64_t o_row_stride;
+  if (p.is_ragged) {
+    q_base = q + ((q_seq_start + q_local_start) * p.Hq + q_head) * kD;
+    o_base = out + ((q_seq_start + q_local_start) * p.Hq + q_head) * kD;
+    q_row_stride = static_cast<int64_t>(p.Hq) * kD;
+    o_row_stride = static_cast<int64_t>(p.Hq) * kD;
+  } else {
+    q_base = q + ((b * p.Hq + q_head) * p.seq_q_len + q_local_start) * kD;
+    o_base = out + ((b * p.Hq + q_head) * p.seq_q_len + q_local_start) * kD;
+    q_row_stride = kD;
+    o_row_stride = kD;
+  }
+
+  // ---- load Q tile: sQ[row][d] (row = head_local * rows_per_head + seq_row) ----
+  {
+    constexpr int kChunks = kD / 8;
+    constexpr int kTasks = kRowsPerCta * kChunks;
+    for (int t = tid; t < kTasks; t += kThreads) {
+      const int row = t / kChunks;
+      const int d0 = (t % kChunks) * 8;
+      const int head_local_r = row / rows_per_head;
+      const int seq_row = row - head_local_r * rows_per_head;
+      const int qh = head_block * heads_per_cta + head_local_r;
+      const int64_t q_pos = q_local_start + seq_row;
+      uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+      if (q_pos < q_len) {
+        const T* src = p.is_ragged
+                           ? q + ((q_seq_start + q_pos) * p.Hq + qh) * kD
+                           : q + ((b * p.Hq + qh) * p.seq_q_len + q_pos) * kD;
+        raw = *reinterpret_cast<const uint4*>(src + d0);
+      }
+      *reinterpret_cast<uint4*>(&sQ[row * kQPad + d0]) = raw;
+    }
+  }
+
+  // ---- online softmax state (each lane owns rows r0=group_id, r1=group_id+8) ----
+  float accO[kDTiles][4];
+#pragma unroll
+  for (int dt = 0; dt < kDTiles; ++dt) {
+    accO[dt][0] = 0.f;
+    accO[dt][1] = 0.f;
+    accO[dt][2] = 0.f;
+    accO[dt][3] = 0.f;
+  }
+  float m0 = -INFINITY;
+  float m1 = -INFINITY;
+  float l0 = 0.f;
+  float l1 = 0.f;
+
+  const int q_row0 = row_base + group_id;
+  const int q_row1 = q_row0 + 8;
+  const int q_pos0 = static_cast<int>(q_local_start) + q_row0;
+  const int q_pos1 = static_cast<int>(q_local_start) + q_row1;
+  const int srow0 = warp * 16 + group_id;
+  const int srow1 = srow0 + 8;
+
+  for (int tile = 0; tile < num_kv_tiles; ++tile) {
+    const int64_t k_tile_start = static_cast<int64_t>(tile) * kBK;
+    __syncthreads();
+
+    // ---- load K tile: sK[kk][d] ----
+    {
+      constexpr int kChunks = kD / 8;
+      constexpr int kTasks = kBK * kChunks;
+      for (int t = tid; t < kTasks; t += kThreads) {
+        const int kk = t / kChunks;
+        const int d0 = (t % kChunks) * 8;
+        const int64_t k_row = k_tile_start + kk;
+        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+        if (k_row < k_limit) {
+          raw = *reinterpret_cast<const uint4*>(k_base + k_row * kv_row_stride + d0);
+        }
+        *reinterpret_cast<uint4*>(&sK[kk * kKPad + d0]) = raw;
+      }
+    }
+    // ---- load V tile transposed: sVt[d][kk] ----
+    {
+      constexpr int kPairs = kBK / 2;
+      constexpr int kChunks = kD / 8;
+      constexpr int kPrPerWarp = kPairs / kWarps;
+      constexpr int kChunkGroups = 32 / kPrPerWarp;
+      const int pr = warp * kPrPerWarp + (lane % kPrPerWarp);
+      const int chunk_local = lane / kPrPerWarp;
+      const int64_t k_row0 = k_tile_start + 2 * pr;
+      const int64_t k_row1 = k_row0 + 1;
+      for (int cb = chunk_local; cb < kChunks; cb += kChunkGroups) {
+        const int d0 = cb * 8;
+        uint4 ra = make_uint4(0u, 0u, 0u, 0u);
+        uint4 rb = make_uint4(0u, 0u, 0u, 0u);
+        if (k_row0 < k_limit) {
+          ra = *reinterpret_cast<const uint4*>(v_base + k_row0 * kv_row_stride + d0);
+        }
+        if (k_row1 < k_limit) {
+          rb = *reinterpret_cast<const uint4*>(v_base + k_row1 * kv_row_stride + d0);
+        }
+        float fa[8];
+        float fb[8];
+        Conv<T>::Unpack8(ra, fa);
+        Conv<T>::Unpack8(rb, fb);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          Conv<T>::PackStore2(&sVt[(d0 + i) * kVPad + 2 * pr], fa[i], fb[i]);
+        }
+      }
+    }
+    __syncthreads();
+
+    // ---- QK^T: mma m16n8k16, S tile (16 x kBK) per warp ----
+    float accS[kNTiles][4];
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      accS[nt][0] = 0.f;
+      accS[nt][1] = 0.f;
+      accS[nt][2] = 0.f;
+      accS[nt][3] = 0.f;
+    }
+#pragma unroll
+    for (int kc = 0; kc < kKChunks; ++kc) {
+      const int col = kc * 16 + tid_in_group * 2;
+      uint32_t a[4];
+      a[0] = *reinterpret_cast<const uint32_t*>(&sQ[srow0 * kQPad + col]);
+      a[1] = *reinterpret_cast<const uint32_t*>(&sQ[srow1 * kQPad + col]);
+      a[2] = *reinterpret_cast<const uint32_t*>(&sQ[srow0 * kQPad + col + 8]);
+      a[3] = *reinterpret_cast<const uint32_t*>(&sQ[srow1 * kQPad + col + 8]);
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        const int krow = nt * 8 + group_id;
+        uint32_t b[2];
+        b[0] = *reinterpret_cast<const uint32_t*>(&sK[krow * kKPad + col]);
+        b[1] = *reinterpret_cast<const uint32_t*>(&sK[krow * kKPad + col + 8]);
+        Mma<T>::Run(accS[nt], a, b);
+      }
+    }
+
+    // ---- mask + online softmax ----
+    float max0 = -INFINITY;
+    float max1 = -INFINITY;
+    const int causal_off = static_cast<int>(k_len - q_len);
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int k_pos = static_cast<int>(k_tile_start) + nt * 8 + tid_in_group * 2 + e;
+        bool v0 = (k_pos < k_limit) && (q_pos0 < q_len);
+        if (p.is_causal && k_pos > q_pos0 + causal_off) {
+          v0 = false;
+        }
+        bool v1 = (k_pos < k_limit) && (q_pos1 < q_len);
+        if (p.is_causal && k_pos > q_pos1 + causal_off) {
+          v1 = false;
+        }
+        const float s0 = v0 ? accS[nt][e] * p.sm_scale : -INFINITY;
+        const float s1 = v1 ? accS[nt][2 + e] * p.sm_scale : -INFINITY;
+        accS[nt][e] = s0;
+        accS[nt][2 + e] = s1;
+        max0 = fmaxf(max0, s0);
+        max1 = fmaxf(max1, s1);
+      }
+    }
+    max0 = fmaxf(max0, __shfl_xor_sync(0xffffffffu, max0, 1));
+    max0 = fmaxf(max0, __shfl_xor_sync(0xffffffffu, max0, 2));
+    max1 = fmaxf(max1, __shfl_xor_sync(0xffffffffu, max1, 1));
+    max1 = fmaxf(max1, __shfl_xor_sync(0xffffffffu, max1, 2));
+    const float m_new0 = fmaxf(m0, max0);
+    const float m_new1 = fmaxf(m1, max1);
+    const float alpha0 = (m0 > -INFINITY && m_new0 > -INFINITY) ? __expf(m0 - m_new0) : 0.f;
+    const float alpha1 = (m1 > -INFINITY && m_new1 > -INFINITY) ? __expf(m1 - m_new1) : 0.f;
+    float sum0 = 0.f;
+    float sum1 = 0.f;
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const float s0 = accS[nt][e];
+        const float p0 = (s0 > -INFINITY && m_new0 > -INFINITY) ? __expf(s0 - m_new0) : 0.f;
+        accS[nt][e] = p0;
+        sum0 += p0;
+        const float s1 = accS[nt][2 + e];
+        const float p1 = (s1 > -INFINITY && m_new1 > -INFINITY) ? __expf(s1 - m_new1) : 0.f;
+        accS[nt][2 + e] = p1;
+        sum1 += p1;
+      }
+    }
+    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+    l0 = l0 * alpha0 + sum0;
+    m0 = m_new0;
+    l1 = l1 * alpha1 + sum1;
+    m1 = m_new1;
+
+    // ---- rescale O, then PV: mma m16n8k16 with P fragments in registers ----
+#pragma unroll
+    for (int dt = 0; dt < kDTiles; ++dt) {
+      accO[dt][0] *= alpha0;
+      accO[dt][1] *= alpha0;
+      accO[dt][2] *= alpha1;
+      accO[dt][3] *= alpha1;
+    }
+#pragma unroll
+    for (int pc = 0; pc < kPVChunks; ++pc) {
+      uint32_t a[4];
+      a[0] = Mma<T>::Pack2(accS[2 * pc][0], accS[2 * pc][1]);
+      a[1] = Mma<T>::Pack2(accS[2 * pc][2], accS[2 * pc][3]);
+      a[2] = Mma<T>::Pack2(accS[2 * pc + 1][0], accS[2 * pc + 1][1]);
+      a[3] = Mma<T>::Pack2(accS[2 * pc + 1][2], accS[2 * pc + 1][3]);
+      const int kk = pc * 16 + tid_in_group * 2;
+#pragma unroll
+      for (int dt = 0; dt < kDTiles; ++dt) {
+        const int d_row = dt * 8 + group_id;
+        uint32_t b[2];
+        b[0] = *reinterpret_cast<const uint32_t*>(&sVt[d_row * kVPad + kk]);
+        b[1] = *reinterpret_cast<const uint32_t*>(&sVt[d_row * kVPad + kk + 8]);
+        Mma<T>::Run(accO[dt], a, b);
+      }
+    }
+  }
+
+  // ---- epilogue: normalize and write out ----
+  const float inv0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
+  const float inv1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
+  if (q_pos0 < q_len) {
+    T* dst = o_base + static_cast<int64_t>(q_row0) * o_row_stride;
+#pragma unroll
+    for (int dt = 0; dt < kDTiles; ++dt) {
+      const int d = dt * 8 + tid_in_group * 2;
+      *reinterpret_cast<uint32_t*>(dst + d) =
+          Mma<T>::Pack2(accO[dt][0] * inv0, accO[dt][1] * inv0);
+    }
+  }
+  if (q_pos1 < q_len) {
+    T* dst = o_base + static_cast<int64_t>(q_row1) * o_row_stride;
+#pragma unroll
+    for (int dt = 0; dt < kDTiles; ++dt) {
+      const int d = dt * 8 + tid_in_group * 2;
+      *reinterpret_cast<uint32_t*>(dst + d) =
+          Mma<T>::Pack2(accO[dt][2] * inv1, accO[dt][3] * inv1);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CUDA launcher
+// ---------------------------------------------------------------------------
+template <typename T, int kD, int kBK, int kWarps>
+void LaunchTcKernel(const T* q, const T* k, const T* v, T* out, AttentionPrefillParams p,
+                    const void* cu_q, const void* cu_k, int64_t q_tokens, cudaStream_t stream) {
+  constexpr int kThreads = 32 * kWarps;
+  constexpr int kRowsPerCta = kWarps * 16;
+  constexpr int kSmem = (kRowsPerCta * (kD + 8) + kBK * (kD + 8) + kD * (kBK + 8)) *
+                        static_cast<int>(sizeof(T));
+  auto kernel = AttentionPrefillTcKernel<T, kD, kBK, kWarps>;
+  static bool configured = false;
+  if (!configured) {
+    TINYOPS_CHECK_CUDA_ERROR(
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    configured = true;
+  }
+  int heads_per_cta = 1;
+  while (heads_per_cta * 2 <= kWarps && p.group % (heads_per_cta * 2) == 0) {
+    heads_per_cta *= 2;
+  }
+  p.heads_per_cta = heads_per_cta;
+  const int rows_per_head = kRowsPerCta / heads_per_cta;
+  const int64_t grid_x = p.is_ragged ? (CeilDiv(q_tokens, rows_per_head) + p.num_batches)
+                                     : CeilDiv(p.seq_q_len, rows_per_head);
+  const int64_t grid_y = p.Hq / heads_per_cta;
+  const int64_t grid_z = p.is_ragged ? 1 : p.num_batches;
+  dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
+            static_cast<unsigned int>(grid_z));
+  dim3 block(kThreads);
+  kernel<<<grid, block, kSmem, stream>>>(q, k, v, out, p, cu_q, cu_k);
+  TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+}
+
+template <typename T, int kD>
+void LaunchForD(const T* q, const T* k, const T* v, T* out, const AttentionPrefillParams& p,
+                const void* cu_q, const void* cu_k, int64_t q_tokens, cudaStream_t stream) {
+  if constexpr (!std::is_same_v<T, float>) {
+    constexpr int kBK = (kD == 256) ? 32 : 64;
+    if constexpr (kD != 256) {
+      // 8-warp CTAs (128 query rows) reuse each KV tile across 2x more rows;
+      // fall back to 4-warp CTAs when there are too few CTAs to fill the GPU.
+      static int sms = 0;
+      if (sms == 0) {
+        int dev = 0;
+        TINYOPS_CHECK_CUDA_ERROR(cudaGetDevice(&dev));
+        TINYOPS_CHECK_CUDA_ERROR(
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      }
+      const int64_t total_rows = (p.is_ragged ? q_tokens : p.seq_q_len) * p.Hq;
+      if (total_rows >= static_cast<int64_t>(sms) * 96) {
+        LaunchTcKernel<T, kD, kBK, 8>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+        return;
+      }
+    }
+    LaunchTcKernel<T, kD, kBK, 4>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+    return;
+  }
+
+  constexpr int kBQ = (kD == 256) ? 16 : 32;
+  constexpr int kBK = (kD == 256) ? 32 : 64;
+  constexpr int kQPad = kBQ + 4;
+  constexpr int kKPad = kBK + 2;
+  constexpr int kPPad = kBQ + 4;
+  constexpr int kSmem =
+      (kD * kQPad + kD * kKPad + kBK * kD) * static_cast<int>(sizeof(T)) +
+      kBK * kPPad * static_cast<int>(sizeof(float));
+
+  auto kernel = AttentionPrefillKernel<T, kD, kBQ, kBK>;
+  static bool configured = false;
+  if (!configured) {
+    TINYOPS_CHECK_CUDA_ERROR(
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    configured = true;
+  }
+  const int64_t grid_x = p.is_ragged ? (CeilDiv(q_tokens, kBQ) + p.num_batches)
+                                     : CeilDiv(p.seq_q_len, kBQ);
+  const int64_t grid_z = p.is_ragged ? 1 : p.num_batches;
+  dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(p.Hq),
+            static_cast<unsigned int>(grid_z));
+  dim3 block(128);
+  kernel<<<grid, block, kSmem, stream>>>(q, k, v, out, p, cu_q, cu_k);
+  TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+}
+
+template <typename T>
+void LaunchAttentionPrefillCuda(const T* q, const T* k, const T* v, T* out,
+                                const AttentionPrefillParams& p, const void* cu_q,
+                                const void* cu_k, int64_t q_tokens, int64_t head_dim,
+                                cudaStream_t stream) {
+  switch (head_dim) {
+    case 32:
+      LaunchForD<T, 32>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+      break;
+    case 64:
+      LaunchForD<T, 64>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+      break;
+    case 128:
+      LaunchForD<T, 128>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+      break;
+    case 256:
+      LaunchForD<T, 256>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+      break;
+    default:
+      TORCH_CHECK(false, "attention_prefill: unsupported head_dim ", head_dim,
+                  " (supported: 32, 64, 128, 256)");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CPU implementation
+// ---------------------------------------------------------------------------
+std::vector<int64_t> ReadOffsetsCpu(const torch::Tensor& t) {
+  std::vector<int64_t> r(static_cast<size_t>(t.numel()));
+  if (t.scalar_type() == at::kInt) {
+    const int32_t* ptr = t.data_ptr<int32_t>();
+    for (int64_t i = 0; i < t.numel(); ++i) {
+      r[static_cast<size_t>(i)] = ptr[i];
+    }
+  } else {
+    const int64_t* ptr = t.data_ptr<int64_t>();
+    for (int64_t i = 0; i < t.numel(); ++i) {
+      r[static_cast<size_t>(i)] = ptr[i];
+    }
+  }
+  return r;
+}
+
+template <typename scalar_t>
+void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+                         torch::Tensor& out, bool is_causal, float sm_scale,
+                         const std::optional<torch::Tensor>& cu_q,
+                         const std::optional<torch::Tensor>& cu_k) {
+  const scalar_t* qp = q.data_ptr<scalar_t>();
+  const scalar_t* kp = k.data_ptr<scalar_t>();
+  const scalar_t* vp = v.data_ptr<scalar_t>();
+  scalar_t* op = out.data_ptr<scalar_t>();
+  const int64_t D = q.size(-1);
+  const bool ragged = (q.dim() == 3);
+  const int64_t Hq = q.size(1);
+  const int64_t Hk = k.size(1);
+  const int64_t group = Hq / Hk;
+  std::vector<float> acc(static_cast<size_t>(D));
+  std::vector<float> scores;
+
+  auto process = [&](const scalar_t* qb, const scalar_t* kb, const scalar_t* vb, scalar_t* ob,
+                     int64_t q_len, int64_t k_len, int64_t q_head_stride, int64_t q_row_stride,
+                     int64_t kv_head_stride, int64_t kv_row_stride) {
+    for (int64_t hq = 0; hq < Hq; ++hq) {
+      const int64_t hkv = hq / group;
+      for (int64_t i = 0; i < q_len; ++i) {
+        const scalar_t* qrow = qb + hq * q_head_stride + i * q_row_stride;
+        const scalar_t* kbase = kb + hkv * kv_head_stride;
+        const scalar_t* vbase = vb + hkv * kv_head_stride;
+        int64_t k_max = k_len;
+        if (is_causal) {
+          const int64_t lim = i + (k_len - q_len) + 1;
+          k_max = std::min(k_len, std::max<int64_t>(lim, 0));
+        }
+        scores.assign(static_cast<size_t>(k_max), 0.f);
+        float mx = -INFINITY;
+        for (int64_t j = 0; j < k_max; ++j) {
+          const scalar_t* krow = kbase + j * kv_row_stride;
+          float dot = 0.f;
+          for (int64_t d = 0; d < D; ++d) {
+            dot += static_cast<float>(qrow[d]) * static_cast<float>(krow[d]);
+          }
+          dot *= sm_scale;
+          scores[static_cast<size_t>(j)] = dot;
+          mx = std::max(mx, dot);
+        }
+        float sum = 0.f;
+        for (int64_t j = 0; j < k_max; ++j) {
+          const float e = std::exp(scores[static_cast<size_t>(j)] - mx);
+          scores[static_cast<size_t>(j)] = e;
+          sum += e;
+        }
+        std::fill(acc.begin(), acc.end(), 0.f);
+        if (sum > 0.f) {
+          for (int64_t j = 0; j < k_max; ++j) {
+            const float w = scores[static_cast<size_t>(j)] / sum;
+            const scalar_t* vrow = vbase + j * kv_row_stride;
+            for (int64_t d = 0; d < D; ++d) {
+              acc[static_cast<size_t>(d)] += w * static_cast<float>(vrow[d]);
+            }
+          }
+        }
+        scalar_t* orow = ob + hq * q_head_stride + i * q_row_stride;
+        for (int64_t d = 0; d < D; ++d) {
+          orow[d] = static_cast<scalar_t>(acc[static_cast<size_t>(d)]);
+        }
+      }
+    }
+  };
+
+  if (!ragged) {
+    const int64_t B = q.size(0);
+    const int64_t Sq = q.size(2);
+    const int64_t Sk = k.size(2);
+    const int64_t q_batch = Hq * Sq * D;
+    const int64_t kv_batch = Hk * Sk * D;
+    for (int64_t b = 0; b < B; ++b) {
+      process(qp + b * q_batch, kp + b * kv_batch, vp + b * kv_batch, op + b * q_batch, Sq, Sk,
+              Sq * D, D, Sk * D, D);
+    }
+  } else {
+    const auto offs_q = ReadOffsetsCpu(*cu_q);
+    const auto offs_k = cu_k.has_value() ? ReadOffsetsCpu(*cu_k) : offs_q;
+    const int64_t B = static_cast<int64_t>(offs_q.size()) - 1;
+    for (int64_t b = 0; b < B; ++b) {
+      const int64_t qs = offs_q[static_cast<size_t>(b)];
+      const int64_t ql = offs_q[static_cast<size_t>(b + 1)] - qs;
+      const int64_t ks = offs_k[static_cast<size_t>(b)];
+      const int64_t kl = offs_k[static_cast<size_t>(b + 1)] - ks;
+      if (ql > 0) {
+        process(qp + qs * Hq * D, kp + ks * Hk * D, vp + ks * Hk * D, op + qs * Hq * D, ql, kl, D,
+                Hq * D, D, Hk * D);
+      }
+    }
+  }
+}
+
+template <typename T>
+struct RawTraits;
+template <>
+struct RawTraits<float> {
+  using Type = float;
+};
+template <>
+struct RawTraits<double> {
+  using Type = float;
+};
+template <>
+struct RawTraits<at::Half> {
+  using Type = __half;
+};
+template <>
+struct RawTraits<at::BFloat16> {
+  using Type = __nv_bfloat16;
+};
+
+void CheckCuSeqlens(const std::optional<torch::Tensor>& t, const char* name,
+                    const torch::Device& device) {
+  TORCH_CHECK(t.has_value(), "attention_prefill: ", name, " is required for ragged 3-D inputs");
+  TORCH_CHECK(t->dim() == 1, "attention_prefill: ", name, " must be 1-D");
+  TORCH_CHECK(t->numel() >= 2, "attention_prefill: ", name, " must have at least 2 entries");
+  TORCH_CHECK(t->is_contiguous(), "attention_prefill: ", name, " must be contiguous");
+  TORCH_CHECK(t->scalar_type() == at::kInt || t->scalar_type() == at::kLong,
+              "attention_prefill: ", name, " must be int32 or int64");
+  TORCH_CHECK(t->device() == device, "attention_prefill: ", name, " must be on the same device");
+}
+
+}  // namespace
+
+torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
+                               const torch::Tensor& v, bool is_causal, double sm_scale,
+                               const std::optional<torch::Tensor>& cu_seqlens_q,
+                               const std::optional<torch::Tensor>& cu_seqlens_k) {
+  TORCH_CHECK(q.dim() == 3 || q.dim() == 4,
+              "attention_prefill: q must be 4-D (B, Hq, Sq, D) or 3-D (Tq, Hq, D)");
+  TORCH_CHECK(k.dim() == q.dim() && v.dim() == q.dim(),
+              "attention_prefill: q, k, v must have the same number of dimensions");
+  const auto dtype = q.scalar_type();
+  TORCH_CHECK(dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16,
+              "attention_prefill: dtype must be float32, float16 or bfloat16");
+  TORCH_CHECK(k.scalar_type() == dtype && v.scalar_type() == dtype,
+              "attention_prefill: q, k, v must have the same dtype");
+  TORCH_CHECK(k.device() == q.device() && v.device() == q.device(),
+              "attention_prefill: q, k, v must be on the same device");
+  TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && v.is_contiguous(),
+              "attention_prefill: q, k, v must be contiguous");
+
+  const int64_t head_dim = q.size(-1);
+  TORCH_CHECK(head_dim == 32 || head_dim == 64 || head_dim == 128 || head_dim == 256,
+              "attention_prefill: unsupported head_dim ", head_dim,
+              " (supported: 32, 64, 128, 256)");
+  const bool is_ragged = (q.dim() == 3);
+  const int64_t Hq = q.size(1);
+  const int64_t Hk = k.size(1);
+  TORCH_CHECK(v.size(1) == Hk, "attention_prefill: v head count must match k");
+  TORCH_CHECK(k.size(-1) == head_dim && v.size(-1) == head_dim,
+              "attention_prefill: q, k, v must have the same head_dim");
+  TORCH_CHECK(Hq > 0 && Hk > 0 && Hq % Hk == 0,
+              "attention_prefill: Hq must be a positive multiple of Hk (GQA)");
+  TORCH_CHECK(sm_scale > 0.0 && std::isfinite(sm_scale),
+              "attention_prefill: sm_scale must be positive and finite");
+
+  if (is_ragged) {
+    CheckCuSeqlens(cu_seqlens_q, "cu_seqlens_q", q.device());
+    if (cu_seqlens_k.has_value()) {
+      CheckCuSeqlens(cu_seqlens_k, "cu_seqlens_k", q.device());
+      TORCH_CHECK(cu_seqlens_k->numel() == cu_seqlens_q->numel(),
+                  "attention_prefill: cu_seqlens_k must have the same length as cu_seqlens_q");
+    }
+    TORCH_CHECK(k.size(0) == v.size(0),
+                "attention_prefill: k and v must have the same total token count");
+  } else {
+    TORCH_CHECK(!cu_seqlens_q.has_value() && !cu_seqlens_k.has_value(),
+                "attention_prefill: cu_seqlens must be None for padded 4-D inputs");
+    TORCH_CHECK(k.size(0) == q.size(0) && v.size(0) == q.size(0),
+                "attention_prefill: q, k, v must have the same batch size");
+    TORCH_CHECK(k.size(2) == v.size(2), "attention_prefill: k and v must have the same seq length");
+  }
+
+  torch::Tensor out = torch::empty_like(q);
+  if (out.numel() == 0) {
+    return out;
+  }
+
+  const int64_t group = Hq / Hk;
+  if (q.is_cpu()) {
+    if (is_ragged) {
+      AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_prefill_cpu",
+                                      [&] {
+                                        AttentionPrefillCpu<scalar_t>(q, k, v, out, is_causal,
+                                                                      static_cast<float>(sm_scale),
+                                                                      cu_seqlens_q, cu_seqlens_k);
+                                      });
+    } else {
+      AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_prefill_cpu",
+                                      [&] {
+                                        AttentionPrefillCpu<scalar_t>(q, k, v, out, is_causal,
+                                                                      static_cast<float>(sm_scale),
+                                                                      std::nullopt, std::nullopt);
+                                      });
+    }
+    return out;
+  }
+
+  TORCH_CHECK(q.is_cuda(), "attention_prefill: inputs must be on CPU or CUDA");
+  c10::cuda::CUDAGuard guard(q.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+  AttentionPrefillParams params{};
+  params.seq_q_len = is_ragged ? 0 : q.size(2);
+  params.seq_k_len = is_ragged ? 0 : k.size(2);
+  params.Hq = static_cast<int>(Hq);
+  params.Hk = static_cast<int>(Hk);
+  params.group = static_cast<int>(group);
+  params.num_batches = is_ragged ? static_cast<int>(cu_seqlens_q->numel() - 1)
+                                 : static_cast<int>(q.size(0));
+  params.is_ragged = is_ragged;
+  params.is_causal = is_causal;
+  params.idx_is64 = is_ragged && (cu_seqlens_q->scalar_type() == at::kLong);
+  params.sm_scale = static_cast<float>(sm_scale);
+
+  const void* cu_q_ptr = is_ragged ? cu_seqlens_q->data_ptr() : nullptr;
+  const void* cu_k_ptr = (is_ragged && cu_seqlens_k.has_value()) ? cu_seqlens_k->data_ptr() : nullptr;
+  const int64_t q_tokens = is_ragged ? q.size(0) : 0;
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, dtype, "attention_prefill_cuda", [&] {
+        using raw_t = typename RawTraits<scalar_t>::Type;
+        const raw_t* qp = reinterpret_cast<const raw_t*>(q.data_ptr<scalar_t>());
+        const raw_t* kp = reinterpret_cast<const raw_t*>(k.data_ptr<scalar_t>());
+        const raw_t* vp = reinterpret_cast<const raw_t*>(v.data_ptr<scalar_t>());
+        raw_t* op = reinterpret_cast<raw_t*>(out.data_ptr<scalar_t>());
+        LaunchAttentionPrefillCuda<raw_t>(qp, kp, vp, op, params, cu_q_ptr, cu_k_ptr, q_tokens,
+                                          head_dim, stream);
+      });
+  return out;
+}
+
+}  // namespace tinyops

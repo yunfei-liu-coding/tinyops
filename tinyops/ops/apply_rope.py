@@ -1,9 +1,12 @@
 """NeoX rotate-half RoPE applied to Q/K with precomputed ``cos`` / ``sin``."""
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from .. import _ext
+from ._stream import call_with_stream
 
 
 def apply_rope(
@@ -11,6 +14,8 @@ def apply_rope(
     k: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate ``q`` and ``k`` with precomputed cos/sin tables.
 
@@ -38,10 +43,13 @@ def apply_rope(
         and even ``0 < R <= D``.
     sin : torch.Tensor
         Contiguous tensor of shape ``(..., R)``, same shape and dtype as ``cos``.
+    stream : torch.cuda.Stream, optional
+        CUDA stream to enqueue the kernel on; ``None`` (default) uses the
+        current stream. Must belong to the same device as ``q``.
 
     Returns
     -------
     tuple[torch.Tensor, torch.Tensor]
         ``(q_out, k_out)`` newly allocated, same shapes/dtypes/devices as ``q`` / ``k``.
     """
-    return _ext.get_namespace().apply_rope(q, k, cos, sin)
+    return call_with_stream(stream, _ext.get_namespace().apply_rope, q, k, cos, sin)

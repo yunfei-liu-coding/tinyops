@@ -26,11 +26,18 @@
 | `apply_rope` | `apply_rope(q, k, cos, sin) -> (q_out, k_out)` | `out = x * cos + rotate_half(x) * sin`（NeoX rotate-half，支持 `rotary_dim <= head_dim` partial rotary） | float32 / float16 / bfloat16（cos/sin 可为独立浮点 dtype） | CPU / CUDA | ✅ | [docs/apply_rope](docs/apply_rope/README.md) |
 | `embedding` | `embedding(weight, indices) -> y` | `y[..., :] = weight[indices[..., :], :]`（indices 为 int32 / int64） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/embedding](docs/embedding/README.md) |
 | `linear` | `linear(x, weight, bias=None) -> y` | `y = x @ weight^T + bias`（CUTLASS GEMM：f16/bf16 Tensor Core + fp32 累加，f32 SIMT） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/linear](docs/linear/README.md) |
+| `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal / non-causal attention prefill（padded / ragged，`head_dim ∈ {32,64,128,256}`，online softmax，fp32 累加） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/attention_prefill](docs/attention_prefill/README.md) |
+| `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None) -> out` | paged KV cache GQA decode attention（`(num_blocks, Hk, block_size, D)` + `block_table` / `seq_lens`，FlashDecoding split-K，fp32 累加） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/attention_decode](docs/attention_decode/README.md) |
+| `patch_embed` | `patch_embed(x, weight, bias=None) -> y` | 视觉 patch embedding：无重叠 Conv3d/Conv2d（kernel = stride）→ patch 展平 + GEMM + bias；支持 2-D 图像 im2col | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/patch_embed](docs/patch_embed/README.md) |
+| `bilinear_pos_embed` | `bilinear_pos_embed(pos_weight, indices, weights) -> y` | `y[n] = sum_{c=0..3} weights[c,n] * pos_weight[indices[c,n]]`（双线性位置编码 gather） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/bilinear_pos_embed](docs/bilinear_pos_embed/README.md) |
+| `masked_scatter` | `masked_scatter(input, mask, source) -> y` | 按行掩码把 `source` 连续行注入 `input`（等价逐行 `masked_scatter`，视觉 token 注入） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/masked_scatter](docs/masked_scatter/README.md) |
+| `deepstack_add` | `deepstack_add(hidden_states, mask, visual_embeds, inplace=False) -> y` | `hidden_states[mask] += visual_embeds`（DeepStack 特征注入视觉 token 位置） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/deepstack_add](docs/deepstack_add/README.md) |
+| `mrope_cos_sin` | `mrope_cos_sin(position_ids, inv_freq, mrope_section, attention_scaling=1.0) -> (cos, sin)` | 3-D interleaved M-RoPE cos/sin（stride-3 交织 t/h/w，半重复布局，fp32 输出） | 输入位置 int32/int64，输出 float32 | CPU / CUDA | ✅ | [docs/mrope_cos_sin](docs/mrope_cos_sin/README.md) |
 
 说明：
 
-- 所有算子均支持非默认 CUDA stream 与 CUDA Graph capture/replay。
-- 共享 kernel 辅助头文件：`csrc/include/tinyops/activation.h`（`SiluFloat` / `GeluFloat` / `GeluTanhFloat` 与门控激活枚举）、`csrc/include/tinyops/row_norm.h`（128-bit `RowVecTraits` 与 block 归约 `BlockReduceSum`）。
+- 所有算子均支持非默认 CUDA stream 与 CUDA Graph capture/replay；所有 Python 封装均接受关键字参数 `stream=`（`torch.cuda.Stream | None`，默认 `None` 使用当前流），内部通过切换当前 stream 让 C++ kernel 在指定流上入队，不改变调用方的当前 stream。
+- 共享 kernel 辅助头文件：`csrc/include/tinyops/activation.h`（`SiluFloat` / `GeluFloat` / `GeluTanhFloat` 与门控激活枚举）、`csrc/include/tinyops/row_norm.h`（128-bit `RowVecTraits` 与 block 归约 `BlockReduceSum`）、`csrc/include/tinyops/convert.h`（float / fp16 / bf16 转换与 ATen scalar → CUDA 类型映射）。
 - `silu` / `gelu` / `gelu_tanh`：elementwise 算子，fp32 用 `float4`、fp16/bf16 用 `uint4`（8 元素）128-bit 向量化，尾部元素在 kernel 内标量处理；`gelu_tanh` 对应 `F.gelu(..., approximate="tanh")`。
 - `gated_activation`：输入最后一维为 `2N`，按 `[gate, up]` 拆分；`act(gate)` 先舍入回输入 dtype 再与 `up` 相乘；一个 block 处理一行，block 大小随 `N` 自适应（32/64/128/256）。
 - `silu_and_mul`：分离输入版 SwiGLU（Qwen3 / Qwen3.5 的 `gate_proj` / `up_proj` 输出），`gate` / `up` 需同 shape、同 dtype、同设备；elementwise 128-bit 向量化，舍入边界与 `gated_activation` 一致。
@@ -45,6 +52,11 @@
 - `apply_rope`：`q` / `k` 为 contiguous `(..., Hq/Hk, D)`（`D` 为偶数，允许 GQA 不同 head 数），`cos` / `sin` 为 contiguous `q.shape[:-2] + (R,)` 且两半重复；`R == D` 为全量旋转，`R < D` 为 partial rotary（仅旋转前 `R` 通道、尾部原样透传，如 Qwen3.5 `rotary_dim=64 / head_dim=256`）；旋转在 fp32 下计算，支持 fp32 cos/sin 配 bf16 q/k 及 3-D M-RoPE 预计算 cos/sin。
 - `embedding`：`weight` 为 contiguous `(vocab, hidden)`，`indices` 为 contiguous int32/int64 任意 shape，输出 `indices.shape + (hidden,)`；按行原始字节拷贝（CUDA 用 `uint4` 128-bit 向量拷贝），要求索引在 `[0, vocab)` 内（不做逐元素越界检查以保证 CUDA Graph 兼容）。
 - `linear`：`x` 为 contiguous `(..., K)`，`weight` 为 contiguous `(N, K)`，`bias` 可选 `(N,)`，输出 `x.shape[:-1] + (N,)`；CUDA 路径按 `M = prod(x.shape[:-1])` 与 dtype 分派：极小 M（f16/bf16 `M <= 4`、f32 `M <= 8`）用专用向量化 GEMV kernel；小 M（f16/bf16 `M <= 64`、f32 `M <= 128`）用 CUTLASS `GemmSplitKParallel` 沿 K 切分提升占用率；f16/bf16 中/大 M 用 CUTLASS Tensor Core（`M <= 128` 用 `32x128x32`，更大用 `128x128x32`，fp32 累加，128-bit 对齐要求 `K % 8 == 0`、`N % 8 == 0` 且指针 16B 对齐），fp32 大 M 用 SIMT `128x128x8`；bias 通过输出预填充 + epilogue/reduction `beta=1` 在 fp32 下相加（仅一次输出舍入）；奇数/非对齐 shape 或缺少 CUTLASS 时回退到 fp32 累加的 naive kernel。
+- `attention_decode`：paged KV cache decode attention（FlashDecoding 风格），`q (B, Hq, D)`，`k_cache / v_cache (num_blocks, Hk, block_size, D)`，`block_table (B, max_blocks)` 与 `seq_lens (B,)` 支持 int32/int64，GQA `kv_head = hq // (Hq / Hk)`，`head_dim ∈ {32, 64, 128, 256}`；CUDA 每个 CTA 4 warps 各自流式处理 split 内 token 做在线 softmax（fp32 寄存器），warp 0 合并后归一化；split 数由静态缓存容量与 `B*Hq` 启发式选取（目标 ~4×SM 个 CTA，上限 32），token 范围由设备端 `seq_lens` 计算，`num_splits > 1` 时写 fp32 partial 并由 reduce kernel 合并，全程无 host 同步、兼容 CUDA Graph；`seq_len == 0` 输出 0。
+- `patch_embed`：无重叠卷积（kernel = stride）等价为 patch 展平 + `linear`；支持展平 patches（`(N, K)` / `(N, C, kT, kH, kW)`，权重 2-D 或 5-D → `(N, out)`）与 2-D 图像（`(B, C, H, W)` + 权重 `(out, C, kh, kw)`，`H % kh == 0`、`W % kw == 0` → `(B, (H/kh)*(W/kw), out)`，CUDA 上先 `Im2Col2DKernel` 再 GEMM）；`K == 0` 时输出 bias 广播或 0。
+- `bilinear_pos_embed`：`pos_weight (num_pos, hidden)` + `indices (4, N)`（int32/int64）+ `weights (4, N)` 浮点 → `(N, hidden)`；fp32 加权累加、单次舍入；每 block 处理一行（block 大小随 hidden 自适应），`weights` 非 fp32 时内部转 fp32；索引不做逐元素越界检查。
+- `masked_scatter` / `deepstack_add`：按行掩码注入视觉 token / DeepStack 特征；`mask` 为 bool，支持逐行形状 `(...,)` 或行内常量全量形状 `(..., H)`（取每行首元素）；`source` / `visual_embeds` 为 `(num_selected, H)`；CUDA 两阶段（单 block 前缀和算源行号 + 每行一个 block 拷贝/加法，`masked_scatter` 对齐时用 `uint4` 128-bit 拷贝）；`deepstack_add` 默认 out-of-place（一次写出），`inplace=True` 原地更新并返回输入；CUDA 上不检查 source 行数是否足够（避免 host 同步），CPU 路径检查报错。
+- `mrope_cos_sin`：`position_ids (3, B, S)` 或 `(B, S)`（int32/int64）、`inv_freq (rotary_dim/2,)`、`mrope_section (t, h, w)`（和为 `rotary_dim/2`）；temporal 填满槽位，height/width 按 stride 3 覆盖对应槽位，输出 `(cos, sin)` 各 `(B, S, rotary_dim)` fp32（半重复布局），可直接配 `apply_rope`（支持 partial rotary）；`attention_scaling` 同时乘入 cos/sin。
 
 更多算子规划（pi0.5 实现优先级、`hpc-ops` / `phyai` 参考算子清单）见 [docs/roadmap.md](docs/roadmap.md)。
 
@@ -143,6 +155,50 @@ weight = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
 bias = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
 y = tinyops.linear(x, weight, bias)  # -> (128, 4096)
 
+# GQA attention prefill（padded / ragged，causal）
+q = torch.randn(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16)
+k = torch.randn(1, 2, 1024, 128, device="cuda", dtype=torch.bfloat16)
+v = torch.randn(1, 2, 1024, 128, device="cuda", dtype=torch.bfloat16)
+out = tinyops.attention_prefill(q, k, v, is_causal=True)  # -> (1, 8, 1024, 128)
+
+# Paged KV cache decode attention（GQA + split-K，兼容 CUDA Graph）
+q1 = torch.randn(1, 8, 128, device="cuda", dtype=torch.bfloat16)
+k_cache = torch.randn(64, 2, 16, 128, device="cuda", dtype=torch.bfloat16)  # (num_blocks, Hk, block_size, D)
+v_cache = torch.randn(64, 2, 16, 128, device="cuda", dtype=torch.bfloat16)
+block_table = torch.arange(32, device="cuda", dtype=torch.int32).reshape(1, 32)
+seq_lens = torch.tensor([500], device="cuda", dtype=torch.int32)
+out1 = tinyops.attention_decode(q1, k_cache, v_cache, block_table, seq_lens)  # -> (1, 8, 128)
+
+# 视觉 patch embedding（展平 patches 或 2-D 图像）
+patches = torch.randn(1024, 3 * 2 * 16 * 16, device="cuda", dtype=torch.bfloat16)
+patch_w = torch.randn(1152, 3, 2, 16, 16, device="cuda", dtype=torch.bfloat16)
+patch_b = torch.randn(1152, device="cuda", dtype=torch.bfloat16)
+h = tinyops.patch_embed(patches, patch_w, patch_b)  # -> (1024, 1152)
+
+# 双线性位置编码 gather
+pos_weight = torch.randn(256, 1152, device="cuda", dtype=torch.bfloat16)
+indices = torch.randint(0, 256, (4, 1024), device="cuda")
+weights = torch.rand(4, 1024, device="cuda")
+pos = tinyops.bilinear_pos_embed(pos_weight, indices, weights)  # -> (1024, 1152)
+
+# 视觉 token 注入 / DeepStack 特征注入
+text = torch.randn(1, 512, 2048, device="cuda", dtype=torch.bfloat16)
+mask = torch.zeros(1, 512, dtype=torch.bool, device="cuda")
+mask[0, 10:266] = True
+visual = torch.randn(256, 2048, device="cuda", dtype=torch.bfloat16)
+text = tinyops.masked_scatter(text, mask, visual)
+text = tinyops.deepstack_add(text, mask, visual, inplace=True)
+
+# 3-D interleaved M-RoPE cos/sin（Qwen3-VL / Qwen3.5）
+pos_ids = torch.randint(0, 4096, (3, 1, 512), device="cuda")  # (t, h, w) position ids
+inv_freq = 1.0 / (10000 ** (torch.arange(0, 128, 2, device="cuda", dtype=torch.float32) / 128))
+cos, sin = tinyops.mrope_cos_sin(pos_ids, inv_freq, [24, 20, 20])  # -> (1, 512, 128) fp32
+
+# 显式指定 CUDA stream（所有 Python 封装均支持关键字参数 stream=，默认 None 使用当前流）
+side_stream = torch.cuda.Stream(device="cuda")
+h = tinyops.linear(x, weight, bias, stream=side_stream)
+out1 = tinyops.attention_decode(q1, k_cache, v_cache, block_table, seq_lens, stream=side_stream)
+
 # 也可以直接走 PyTorch 算子命名空间
 y = torch.ops.tinyops.silu(x)
 ```
@@ -231,11 +287,11 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 1754 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + attention_gdn 104 + linear 169 + adarmsnorm 67 + apply_rope 126 + embedding 132），覆盖：
+当前共 2666 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + attention_gdn 104 + linear 169 + attention_prefill 363 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + stream 参数 30），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
-- CUDA Graph capture/replay、非默认 stream
+- CUDA Graph capture/replay、非默认 stream、所有算子显式 `stream=` 参数（结果一致、当前流不被污染、非法类型报错、通过事件计时验证 kernel 确实入队到指定流）
 
 ## 目录结构
 
@@ -266,6 +322,13 @@ tinyops/
 │   ├── causal_conv/
 │   ├── attention_gdn/
 │   ├── linear/
+│   ├── attention_prefill/
+│   ├── attention_decode/
+│   ├── patch_embed/
+│   ├── bilinear_pos_embed/
+│   ├── masked_scatter/
+│   ├── deepstack_add/
+│   ├── mrope_cos_sin/
 │   ├── adarmsnorm/
 │   ├── apply_rope/
 │   └── embedding/
@@ -288,6 +351,13 @@ tinyops/
     ├── causal_conv/
     ├── attention_gdn/
     ├── linear/
+    ├── attention_prefill/
+    ├── attention_decode/
+    ├── patch_embed/
+    ├── bilinear_pos_embed/
+    ├── masked_scatter/
+    ├── deepstack_add/
+    ├── mrope_cos_sin/
     ├── adarmsnorm/
     ├── apply_rope/
     └── embedding/

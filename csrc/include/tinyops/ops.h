@@ -220,6 +220,118 @@ std::tuple<torch::Tensor, torch::Tensor> ApplyRope(const torch::Tensor& q, const
 torch::Tensor Linear(const torch::Tensor& x, const torch::Tensor& weight,
                      const std::optional<torch::Tensor>& bias);
 
+/*!
+ * \brief GQA attention prefill with online softmax (padded & ragged).
+ *
+ * Computes out = softmax(sm_scale * q @ k^T (+ causal mask)) @ v with fp32
+ * accumulation; kv_head = q_head / (Hq / Hk). Supports head_dim in
+ * {32, 64, 128, 256} and float32 / float16 / bfloat16.
+ *
+ * \param q Contiguous (B, Hq, Sq, D) or ragged (Tq, Hq, D) tensor.
+ * \param k,v Contiguous (B, Hk, Sk, D) or ragged (Tk, Hk, D) tensors.
+ * \param is_causal Apply a causal mask (bottom-right aligned when Sq != Sk).
+ * \param sm_scale Scale applied to q @ k^T before softmax.
+ * \param cu_seqlens_q Optional int32/int64 (B + 1,) ragged query offsets.
+ * \param cu_seqlens_k Optional int32/int64 (B + 1,) ragged key/value offsets.
+ * \return A newly allocated tensor with q's shape, dtype and device.
+ */
+torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
+                               const torch::Tensor& v, bool is_causal, double sm_scale,
+                               const std::optional<torch::Tensor>& cu_seqlens_q,
+                               const std::optional<torch::Tensor>& cu_seqlens_k);
+
+/*!
+ * \brief Vision patch embedding with non-overlapping kernels (kernel == stride).
+ *
+ * Supports flattened patches: x (N, K) or (N, C, kT, kH, kW) with weight
+ * (out, K) or (out, C, kT, kH, kW) -> output (N, out); and 2-D images:
+ * x (B, C, H, W) with weight (out, C, kh, kw), H % kh == 0, W % kw == 0 ->
+ * output (B, (H/kh)*(W/kw), out) (im2col + GEMM). The projection itself is
+ * delegated to Linear.
+ * \param x Contiguous floating tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param weight Contiguous tensor with the same dtype/device as x.
+ * \param bias Optional contiguous (out,) bias with the same dtype/device as x.
+ * \return A newly allocated tensor with the flattened patch features.
+ */
+torch::Tensor PatchEmbed(const torch::Tensor& x, const torch::Tensor& weight,
+                         const std::optional<torch::Tensor>& bias);
+
+/*!
+ * \brief Bilinear position-embedding gather:
+ *   out[n, :] = sum_{c=0..3} weights[c, n] * pos_weight[indices[c, n], :]
+ * \param pos_weight Contiguous 2-D tensor (num_pos, hidden) on CPU or CUDA
+ *        (float32/float16/bfloat16).
+ * \param indices Contiguous int32/int64 tensor (4, N) on the same device.
+ * \param weights Contiguous floating tensor (4, N) on the same device
+ *        (cast to float32 internally).
+ * \return A newly allocated tensor (N, hidden) with pos_weight's dtype/device.
+ */
+torch::Tensor BilinearPosEmbed(const torch::Tensor& pos_weight, const torch::Tensor& indices,
+                               const torch::Tensor& weights);
+
+/*!
+ * \brief Row-masked scatter (vision token injection, like Tensor.masked_scatter):
+ * positions where mask is true receive consecutive rows of source in row-major
+ * order; other rows are copied from input.
+ * \param input Contiguous (..., H) tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param mask Contiguous bool tensor with shape input.shape[:-1] (row mask) or
+ *        input.shape (row-constant mask, first element of each row is used).
+ * \param source Contiguous 2-D (num_selected, H) tensor, same dtype/device as input.
+ * \return A newly allocated tensor with input's shape/dtype/device.
+ */
+torch::Tensor MaskedScatter(const torch::Tensor& input, const torch::Tensor& mask,
+                            const torch::Tensor& source);
+
+/*!
+ * \brief DeepStack masked add: rows where mask is true get
+ * hidden_states[row] += visual_embeds[k] in row-major order.
+ * \param hidden_states Contiguous (..., H) tensor (float32/float16/bfloat16).
+ * \param mask Contiguous bool tensor (row mask or full mask, as in MaskedScatter).
+ * \param visual_embeds Contiguous 2-D (num_selected, H) tensor.
+ * \param inplace When true update hidden_states in place, otherwise return a clone.
+ * \return The updated tensor (hidden_states itself when inplace is true).
+ */
+torch::Tensor DeepstackAdd(const torch::Tensor& hidden_states, const torch::Tensor& mask,
+                           const torch::Tensor& visual_embeds, bool inplace);
+
+/*!
+ * \brief Interleaved 3-D M-RoPE cos/sin generation (Qwen3-VL / Qwen3.5).
+ *
+ * freqs[axis] = position_ids[axis] * inv_freq, woven into rotary_dim/2 slots
+ * at stride 3 (temporal fills all slots, height/width overwrite their slots up
+ * to mrope_section[1] / mrope_section[2]); cos/sin are half-duplicated to
+ * (B, S, rotary_dim) in float32.
+ * \param position_ids Contiguous int32/int64 tensor (3, B, S) or (B, S).
+ * \param inv_freq Contiguous 1-D floating tensor (rotary_dim/2,), same device.
+ * \param mrope_section Three non-negative per-axis slot counts summing to
+ *        inv_freq.numel().
+ * \param attention_scaling Scalar multiplied into cos and sin.
+ * \return A tuple (cos, sin), each (B, S, rotary_dim) float32 on position_ids' device.
+ */
+std::tuple<torch::Tensor, torch::Tensor> MropeCosSin(
+    const torch::Tensor& position_ids, const torch::Tensor& inv_freq,
+    const std::vector<int64_t>& mrope_section, double attention_scaling);
+
+/*!
+ * \brief Paged-KV GQA decode attention with split-K (FlashDecoding style).
+ *
+ * out[b, hq, :] = softmax(sm_scale * q[b, hq] @ K^T) @ V over the first
+ * seq_lens[b] tokens of sequence b; kv_head = hq / (Hq / Hk). Token j of
+ * sequence b lives in physical block block_table[b, j / block_size] at slot
+ * j % block_size. The split ranges are derived from the device seq_lens, so
+ * the kernel replays under CUDA Graph with varying lengths.
+ * \param q Contiguous (B, Hq, D) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param k_cache,v_cache Contiguous (num_blocks, Hk, block_size, D) tensors,
+ *        same dtype/device as q; head_dim in {32, 64, 128, 256}.
+ * \param block_table Contiguous int32/int64 (B, max_blocks) physical block ids.
+ * \param seq_lens Contiguous int32/int64 (B,) valid KV length per sequence.
+ * \param sm_scale Scale applied to q @ k^T before softmax.
+ * \return A newly allocated tensor with q's shape/dtype/device.
+ */
+torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cache,
+                              const torch::Tensor& v_cache, const torch::Tensor& block_table,
+                              const torch::Tensor& seq_lens, double sm_scale);
+
 std::vector<torch::Tensor> AttentionGdn(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& a_log,

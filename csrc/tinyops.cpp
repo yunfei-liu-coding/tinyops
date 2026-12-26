@@ -41,11 +41,29 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("apply_rope(Tensor q, Tensor k, Tensor cos, Tensor sin) -> (Tensor, Tensor)");
   // Linear layer: y = x @ weight^T + bias
   m.def("linear(Tensor x, Tensor weight, Tensor? bias) -> Tensor");
+  // GQA attention prefill (padded & ragged)
+  m.def("attention_prefill(Tensor q, Tensor k, Tensor v, bool is_causal, float sm_scale, "
+        "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k) -> Tensor");
   // Gated DeltaNet core: returns [out] or [out, final_state]
   m.def("attention_gdn(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b, Tensor a_log, "
         "Tensor dt_bias, float scale, bool use_qk_l2norm, float l2norm_eps, "
         "Tensor? initial_state, Tensor? output_state, Tensor? cu_seqlens, "
         "Tensor? state_indices, Tensor? output_state_indices) -> Tensor[]");
+  // Vision patch embedding (non-overlapping Conv3d/Conv2d -> flatten + GEMM + bias)
+  m.def("patch_embed(Tensor x, Tensor weight, Tensor? bias) -> Tensor");
+  // Bilinear position-embedding gather: weighted sum of 4 corner rows
+  m.def("bilinear_pos_embed(Tensor pos_weight, Tensor indices, Tensor weights) -> Tensor");
+  // Row-masked scatter (vision token injection)
+  m.def("masked_scatter(Tensor input, Tensor mask, Tensor source) -> Tensor");
+  // DeepStack masked add onto visual-token positions
+  m.def("deepstack_add(Tensor hidden_states, Tensor mask, Tensor visual_embeds, "
+        "bool inplace=False) -> Tensor");
+  // Interleaved 3-D M-RoPE cos/sin generation
+  m.def("mrope_cos_sin(Tensor position_ids, Tensor inv_freq, int[] mrope_section, "
+        "float attention_scaling) -> (Tensor, Tensor)");
+  // Paged-KV GQA decode attention (split-K, CUDA Graph compatible)
+  m.def("attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, "
+        "Tensor seq_lens, float sm_scale) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
@@ -67,6 +85,13 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("apply_rope", &tinyops::ApplyRope);
   m.impl("attention_gdn", &tinyops::AttentionGdn);
   m.impl("linear", &tinyops::Linear);
+  m.impl("attention_prefill", &tinyops::AttentionPrefill);
+  m.impl("patch_embed", &tinyops::PatchEmbed);
+  m.impl("bilinear_pos_embed", &tinyops::BilinearPosEmbed);
+  m.impl("masked_scatter", &tinyops::MaskedScatter);
+  m.impl("deepstack_add", &tinyops::DeepstackAdd);
+  m.impl("mrope_cos_sin", &tinyops::MropeCosSin);
+  m.impl("attention_decode", &tinyops::AttentionDecode);
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
@@ -88,4 +113,11 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("apply_rope", &tinyops::ApplyRope);
   m.impl("attention_gdn", &tinyops::AttentionGdn);
   m.impl("linear", &tinyops::Linear);
+  m.impl("attention_prefill", &tinyops::AttentionPrefill);
+  m.impl("patch_embed", &tinyops::PatchEmbed);
+  m.impl("bilinear_pos_embed", &tinyops::BilinearPosEmbed);
+  m.impl("masked_scatter", &tinyops::MaskedScatter);
+  m.impl("deepstack_add", &tinyops::DeepstackAdd);
+  m.impl("mrope_cos_sin", &tinyops::MropeCosSin);
+  m.impl("attention_decode", &tinyops::AttentionDecode);
 }

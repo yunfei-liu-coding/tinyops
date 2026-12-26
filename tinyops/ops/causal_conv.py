@@ -1,11 +1,12 @@
 """Depthwise causal Conv1d + activation + 3-way split (Qwen3.5 GDN pre-conv)."""
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Optional, Sequence
 
 import torch
 
 from .. import _ext
+from ._stream import call_with_stream
 
 _ACTIVATIONS = ("silu", "gelu", "gelu_tanh")
 
@@ -15,6 +16,8 @@ def causal_conv(
     weight: torch.Tensor,
     split_sizes: Sequence[int],
     activation: str = "silu",
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply a causal depthwise Conv1d to token-major ``x`` and split the result.
 
@@ -40,6 +43,9 @@ def causal_conv(
     activation : str
         Activation applied after the convolution: ``"silu"``, ``"gelu"`` or
         ``"gelu_tanh"``.
+    stream : torch.cuda.Stream, optional
+        CUDA stream to enqueue the kernel on; ``None`` (default) uses the
+        current stream. Must belong to the same device as ``x``.
 
     Returns
     -------
@@ -57,5 +63,7 @@ def causal_conv(
             "(expected 'silu', 'gelu' or 'gelu_tanh')"
         )
     return tuple(
-        _ext.get_namespace().causal_conv(x, weight, list(split_sizes), activation)
+        call_with_stream(
+            stream, _ext.get_namespace().causal_conv, x, weight, list(split_sizes), activation
+        )
     )

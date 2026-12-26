@@ -1,0 +1,85 @@
+# attention_prefill
+
+GQA scaled dot-product attention prefill（causal / non-causal），支持 padded 与 ragged 输入，FlashAttention 风格的 online-softmax tiled kernel，fp32 累加。
+
+## 接口
+
+```python
+out = tinyops.attention_prefill(
+    q, k, v,
+    is_causal=True,
+    sm_scale=None,          # 默认 1 / sqrt(D)
+    cu_seqlens_q=None,      # ragged 3-D 输入必填，int32 / int64 (B + 1,)
+    cu_seqlens_k=None,      # 可选，默认与 cu_seqlens_q 相同
+)
+```
+
+- **padded**：`q (B, Hq, Sq, D)`，`k/v (B, Hk, Sk, D)`，输出同 `q`。
+- **ragged**：`q (Tq, Hq, D)`，`k/v (Tk, Hk, D)`，配 `cu_seqlens_q`（及可选 `cu_seqlens_k`）。
+- **GQA**：`Hq % Hk == 0`，`kv_head = q_head // (Hq // Hk)`。
+- **dtype / 设备**：float32 / float16 / bfloat16，CPU / CUDA，需 contiguous。
+- **head_dim**：32 / 64 / 128 / 256。
+- **causal**：key 位置 `j` 对 query 位置 `i` 可见当且仅当 `j <= i + (k_len - q_len)`（长度不等时按右下角对齐，与 FlashAttention varlen 一致）。
+
+## CUDA 实现（[attention_prefill.cu](file:///d:/work2027/tinyops/csrc/ops/attention_prefill.cu)）
+
+### fp16 / bf16：Tensor Core 路径（`AttentionPrefillTcKernel`）
+
+- `mma.sync.aligned.m16n8k16.row.col.f32.f16/bf16.f16/bf16.f32`（sm_80+），每个 warp 负责 16 个 query 行；`D ≤ 128` 时使用 8 warps（256 线程，CTA 共 128 个 query 行），`D = 256` 时使用 4 warps（共享内存约 71 KB），`kBK = 64`（`D = 256` 时为 32）。
+- **GQA KV 共享**：同一 KV head 对应的多个 query head 被打包进同一个 CTA（`heads_per_cta = 2^min(v2(group), log2(kWarps))`，如 `Hq=8, Hk=2` 时 4 个 query head × 32 行），K/V tile 只加载一次并被所有 head 复用，同时减少 KV 全局/L2 读取、共享内存写入与 `__syncthreads` 次数。当总行数不足（CTA 数 < 0.75 × SM 数）时自动退回 4-warp 版本以保持并行度。
+- 共享内存：`sQ [kWarps*16][D+8]`、`sK [BK][D+8]`（行主序，padding 消除 bank 冲突）、`sVt [D][BK+8]`（V 转置存储，使 PV 的 B fragment 可用 32-bit 向量读取）。
+- FA2 寄存器流：QK 的 A fragment 按 k-chunk 加载并复用于所有 n-tile；S 的 m16n8k16 accumulator 布局天然匹配 PV 的 A fragment（行 `group_id` / `group_id+8`，列 `2*tid_in_group`），**P 不落共享内存**，寄存器内 fp32→16-bit 打包后直接送入 PV mma；O accumulator 的按行 rescale（乘 `alpha`）与归一化写回同样直接操作寄存器。
+- online softmax：每个 lane 持有 2 行 × `BK/4` 列的 score，行 max/sum 仅在 4 个同组 lane 内用 2 次 `shfl_xor` 归约，`exp` 每个 score 只算一次。
+- `D = 256` 时 O accumulator 为 32 个 m16n8k16 tile（每线程 128 个 fp32 寄存器）。
+
+### fp32：SIMT 路径（`AttentionPrefillKernel`）
+
+- `kBQ = 32`（`D = 256` 时为 16），`kBK = 64`（`D = 256` 时为 32）；每个 warp 负责 8 行，每个 lane 负责 2 个 key 列，score 为完整点积（无跨 lane 规约）；行内 max/sum 用 `shfl_xor` 归约；`P @ V` 按 `(rows × d-chunk)` 寄存器累加。
+
+### 公共部分
+
+- ragged 输入通过 `cu_seqlens` 在设备端定位 `(batch, tile)`，无需 host 同步；grid 上界为 `ceil(Tq / BQ) + B`，多余 CTA 直接退出。
+- 大共享内存通过 `cudaFuncSetAttribute(..., MaxDynamicSharedMemorySize)` 开启。
+
+CPU 路径为逐 query 的 fp32 参考实现（padded / ragged 均支持）。
+
+## 测试
+
+```bash
+python -m pytest tests/test_attention_prefill.py -q   # 363 passed
+```
+
+覆盖：padded / ragged × f32/f16/bf16 × `D ∈ {32,64,128,256}` × causal/non-causal、GQA、非对齐长度（1/17/33/96）、`cu_seqlens` int32/int64、q/k 长度不等（右下角 causal）、零长度序列、`sm_scale` 覆盖、`torch.ops.tinyops.attention_prefill`、输入校验、CUDA Graph、非默认 stream。
+
+## 性能
+
+脚本：[benchmark_prefill.py](file:///d:/work2027/tinyops/benchmark/attention_prefill/benchmark_prefill.py)，结果：[prefill_results.md](file:///d:/work2027/tinyops/benchmark/attention_prefill/prefill_results.md)、[prefill.png](file:///d:/work2027/tinyops/benchmark/attention_prefill/prefill.png)。
+
+配置：`B = 1, Hq = 8, Hk = 2, D = 128, is_causal = True`，RTX 3080 Ti，对比 `torch.nn.functional.scaled_dot_product_attention(enable_gqa=True)`：
+
+| S | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
+|---:|---|---|---|
+| 512 | 0.129 ms (1.16x) / 0.151 ms | 0.044 ms (0.82x) / 0.036 ms | 0.044 ms (0.83x) / 0.037 ms |
+| 1024 | 0.387 ms (1.10x) / 0.426 ms | 0.112 ms (0.72x) / 0.080 ms | 0.112 ms (0.72x) / 0.081 ms |
+| 2048 | 1.077 ms (1.02x) / 1.103 ms | 0.312 ms (0.60x) / 0.187 ms | 0.312 ms (0.60x) / 0.187 ms |
+| 4096 | 3.838 ms (0.96x) / 3.702 ms | 0.929 ms (0.65x) / 0.608 ms | 0.931 ms (0.65x) / 0.608 ms |
+
+- **fp32**：与 torch 的 memory-efficient SDPA 持平或略优（4.2–9.0 TFLOPS）。
+- **fp16 / bf16**：Tensor Core 路径达到 12–37 TFLOPS，为 torch FlashAttention 的 0.60–0.83x（GQA KV 共享 + 8-warp CTA 前为 0.50–0.83x，再之前 SIMT 路径仅 0.14–0.41x）。
+- **后续优化方向**：`ldmatrix` 替代标量共享读取、`D = 128` 下降低共享内存占用以提升 occupancy、`D = 256` 启用 8-warp / KV 共享、fp32 路径进一步优化。
+
+## TODO（后续优化，暂缓）
+
+- [ ] **fp16/bf16 Tensor Core 路径**
+  - [ ] `ldmatrix.x4` 替代标量 `uint32_t` 共享读取（Q/K/V fragment 加载）
+  - [ ] `D = 128` 降低共享内存占用（如 K/V 复用、`kBK = 32` 与 occupancy 折中）以提升 occupancy
+  - [ ] `D = 256` 启用 8-warp + GQA KV 共享（当前仅 4-warp，71 KB shared）
+  - [ ] QK 的 `sm_scale` 预乘到 Q（减少每 score 一次乘法）
+  - [ ] 尾块 causal mask 的跳过（非对角块免 mask 分支）与 `exp2f` 替代 `__expf`
+- [ ] **fp32 SIMT 路径**
+  - [ ] 降低共享内存占用、提升 occupancy；向量化 P 写回与 V 读取
+  - [ ] 小 S（低并行度）场景的 split-K / 更小 tile 调优
+- [ ] **通用**
+  - [ ] 视觉 varlen attention 的 block-diagonal 快速路径（跳过跨序列 tile）
+  - [ ] `D = 256` 与 `S = 512` 等边界的 benchmark 回归检查
+  - [x] 与 decode（paged KV cache）对应的 `attention_decode` 接口与 kernel（见 [docs/attention_decode](../attention_decode/README.md)）

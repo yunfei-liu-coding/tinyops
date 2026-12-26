@@ -7,6 +7,7 @@ from typing import Optional
 import torch
 
 from .. import _ext
+from ._stream import call_with_stream
 
 
 def attention_gdn(
@@ -26,6 +27,7 @@ def attention_gdn(
     cu_seqlens: Optional[torch.Tensor] = None,
     state_indices: Optional[torch.Tensor] = None,
     output_state_indices: Optional[torch.Tensor] = None,
+    stream: Optional[torch.cuda.Stream] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Run the gated delta rule (Qwen3.5 GatedDeltaNet core).
 
@@ -83,6 +85,9 @@ def attention_gdn(
     output_state_indices : torch.Tensor, optional
         Decode-only int32/int64 ``(batch,)`` output pool slots (defaults to
         ``state_indices``); the pool is updated in place.
+    stream : torch.cuda.Stream, optional
+        CUDA stream to enqueue the kernel on; ``None`` (default) uses the
+        current stream. Must belong to the same device as ``q``.
 
     Returns
     -------
@@ -93,7 +98,9 @@ def attention_gdn(
     """
     if scale is None:
         scale = 1.0 / math.sqrt(q.shape[-1])
-    results = _ext.get_namespace().attention_gdn(
+    results = call_with_stream(
+        stream,
+        _ext.get_namespace().attention_gdn,
         q,
         k,
         v,

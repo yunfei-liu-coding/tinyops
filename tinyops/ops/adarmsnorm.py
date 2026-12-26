@@ -1,15 +1,20 @@
 """Adaptive RMSNorm with ``(scale, shift, gate)`` modulation."""
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from .. import _ext
+from ._stream import call_with_stream
 
 
 def adarmsnorm(
     x: torch.Tensor,
     modulation: torch.Tensor,
     eps: float = 1e-6,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply AdaRMSNorm to ``x`` with a precomputed modulation tensor.
 
@@ -32,6 +37,9 @@ def adarmsnorm(
         ``modulation=(1, 3D)`` or ``(B, 3D)``.
     eps : float
         Small constant added to the mean of squares before ``rsqrt``.
+    stream : torch.cuda.Stream, optional
+        CUDA stream to enqueue the kernel on; ``None`` (default) uses the
+        current stream. Must belong to the same device as ``x``.
 
     Returns
     -------
@@ -40,4 +48,4 @@ def adarmsnorm(
         has shape ``modulation.shape[:-1] + (hidden,)`` with the same dtype/device
         as ``x``.
     """
-    return _ext.get_namespace().adarmsnorm(x, modulation, eps)
+    return call_with_stream(stream, _ext.get_namespace().adarmsnorm, x, modulation, eps)
