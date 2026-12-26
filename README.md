@@ -275,7 +275,7 @@ y = torch.ops.tinyops.silu(x)
 
 ## 编译与运行
 
-无需 `pip install -e .`：在仓库根目录运行 Python 即可导入 `tinyops`，首次调用算子（或运行测试）时会自动用 `torch.utils.cpp_extension.load` + ninja 编译扩展，产物放在 `build/`，后续为增量构建。修改 C++/CUDA 源码后会自动重编；切换编译器或 CUDA 版本后若报错，删除 `build/` 重新编译即可。
+无需 `pip install -e .`：在仓库根目录运行 Python 即可导入 `tinyops`，首次调用算子（或运行测试）时会自动用 `torch.utils.cpp_extension.load` + ninja 编译扩展，产物放在 `build/`，后续为增量构建。修改 C++/CUDA 源码后会自动重编；切换编译器或 CUDA 版本后若报错，删除 `build/` 重新编译即可。如需在任意工作目录导入，可执行 `pip install -e . --no-build-isolation --no-deps`（可编辑安装，扩展仍构建在仓库 `build/`）。
 
 通用要求：
 
