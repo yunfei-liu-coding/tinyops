@@ -47,7 +47,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | 需求 | tinyops 对应 | 状态 |
 |---|---|---|
 | RMSNorm / GemmaRMSNorm / LayerNorm | `rmsnorm` / `gemma_rmsnorm` / `layernorm` | ✅ 已实现（Qwen3.5 QK-Norm 为 per-head，reshape 后按行调用即可） |
-| GELU（精确）/ tanh GELU | `gelu`；`activation.h` 已有 `GeluTanhFloat` | ⚠️ 缺独立 `gelu_tanh` 算子（或给 `gelu` 增加 `approximate="tanh"` 参数） |
+| GELU（精确）/ tanh GELU | `gelu` / `gelu_tanh` | ✅ 已实现（`gelu_tanh` 对齐 `F.gelu(approximate="tanh")`） |
 | SwiGLU | `gated_activation(x, "silu")`（要求 fused `[gate, up]` 布局） | ⚠️ Qwen3 / Qwen3.5 权重为分离的 `gate_proj` / `up_proj`，需支持分离输入（`silu_and_mul(gate, up)` 或 `gated_activation(gate, up)`） |
 | RoPE（全 `head_dim`、预计算 cos/sin） | `apply_rope` | ✅ Qwen3 文本 / Qwen3-VL 文本 / 视觉 2D RoPE 可直接复用 |
 | RoPE（partial rotary） | `apply_rope` | ⚠️ Qwen3.5 仅旋转前 `rotary_dim=64` 通道，需扩展 `rotary_dim` 参数（尾部通道透传） |
@@ -70,7 +70,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 
 **P0：语言模型主干可跑通（优先实现）**
 
-1. `gelu_tanh`（或 `gelu(..., approximate="tanh")`）——Qwen3 / Qwen3.5 视觉 MLP 与 merger。
+1. ✅ `gelu_tanh`（已实现）——Qwen3 / Qwen3.5 视觉 MLP 与 merger。
 2. `gated_activation` 支持分离输入 `gate` / `up`（或新增 `silu_and_mul(gate, up)`）——Qwen3 / Qwen3.5 SwiGLU。
 3. `embedding`（vocab lookup；可选融合 mask 的 `masked_embedding_lookup`）。
 4. `apply_rope` 扩展：支持 `rotary_dim < head_dim` 的 partial rotary（Qwen3.5），并兼容 3-D M-RoPE 预计算 cos/sin。

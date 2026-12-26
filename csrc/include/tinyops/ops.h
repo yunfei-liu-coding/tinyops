@@ -27,6 +27,14 @@ torch::Tensor Silu(const torch::Tensor& x);
 torch::Tensor Gelu(const torch::Tensor& x);
 
 /*!
+ * \brief Tanh-approximate GELU activation:
+ * y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor GeluTanh(const torch::Tensor& x);
+
+/*!
  * \brief Gated activation: split the last dim of x into (gate, up) halves and compute
  * y = act(gate) * up, where act is one of "silu", "gelu", "gelu_tanh".
  * \param x Contiguous floating point tensor (..., 2 * N) on CPU or CUDA.

@@ -11,6 +11,8 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("silu(Tensor x) -> Tensor");
   // Exact GELU activation: y = 0.5 * x * (1 + erf(x / sqrt(2)))
   m.def("gelu(Tensor x) -> Tensor");
+  // Tanh-approximate GELU activation: y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))
+  m.def("gelu_tanh(Tensor x) -> Tensor");
   // Gated activation: y = act(x[..., :N]) * x[..., N:], act in {silu, gelu, gelu_tanh}
   m.def("gated_activation(Tensor x, str activation) -> Tensor");
   // RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight
@@ -28,6 +30,7 @@ TORCH_LIBRARY(tinyops, m) {
 TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("silu", &tinyops::Silu);
   m.impl("gelu", &tinyops::Gelu);
+  m.impl("gelu_tanh", &tinyops::GeluTanh);
   m.impl("gated_activation", &tinyops::GatedActivation);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
@@ -39,6 +42,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("silu", &tinyops::Silu);
   m.impl("gelu", &tinyops::Gelu);
+  m.impl("gelu_tanh", &tinyops::GeluTanh);
   m.impl("gated_activation", &tinyops::GatedActivation);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);

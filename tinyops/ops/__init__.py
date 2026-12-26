@@ -5,6 +5,7 @@ from .adarmsnorm import adarmsnorm
 from .apply_rope import apply_rope
 from .gated_activation import gated_activation
 from .gelu import gelu
+from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
 from .layernorm import layernorm
 from .rmsnorm import rmsnorm
@@ -15,6 +16,7 @@ __all__ = [
     "apply_rope",
     "gated_activation",
     "gelu",
+    "gelu_tanh",
     "gemma_rmsnorm",
     "layernorm",
     "rmsnorm",

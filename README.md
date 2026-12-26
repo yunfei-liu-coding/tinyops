@@ -10,6 +10,7 @@
 |---|---|---|---|---|---|---|
 | `silu` | `silu(x) -> y` | `y = x / (1 + exp(-x))` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/silu](docs/silu/README.md) |
 | `gelu` | `gelu(x) -> y` | `y = 0.5 * x * (1 + erf(x / sqrt(2)))` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gelu](docs/gelu/README.md) |
+| `gelu_tanh` | `gelu_tanh(x) -> y` | `y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gelu_tanh](docs/gelu_tanh/README.md) |
 | `gated_activation` | `gated_activation(x, activation="silu") -> y` | `gate, up = chunk(x, 2, -1); y = act(gate) * up`，`act ∈ {silu, gelu, gelu_tanh}` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gated_activation](docs/gated_activation/README.md) |
 | `rmsnorm` | `rmsnorm(x, weight, eps=1e-5) -> y` | `y = x * rsqrt(mean(x^2, dim=-1) + eps) * weight` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/rmsnorm](docs/rmsnorm/README.md) |
 | `gemma_rmsnorm` | `gemma_rmsnorm(x, weight, eps=1e-6) -> y` | `y = x * rsqrt(mean(x^2, dim=-1) + eps) * (1 + weight)` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gemma_rmsnorm](docs/gemma_rmsnorm/README.md) |
@@ -21,7 +22,7 @@
 
 - 所有算子均支持非默认 CUDA stream 与 CUDA Graph capture/replay。
 - 共享 kernel 辅助头文件：`csrc/include/tinyops/activation.h`（`SiluFloat` / `GeluFloat` / `GeluTanhFloat` 与门控激活枚举）、`csrc/include/tinyops/row_norm.h`（128-bit `RowVecTraits` 与 block 归约 `BlockReduceSum`）。
-- `silu` / `gelu`：elementwise 算子，fp32 用 `float4`、fp16/bf16 用 `uint4`（8 元素）128-bit 向量化，尾部元素在 kernel 内标量处理。
+- `silu` / `gelu` / `gelu_tanh`：elementwise 算子，fp32 用 `float4`、fp16/bf16 用 `uint4`（8 元素）128-bit 向量化，尾部元素在 kernel 内标量处理；`gelu_tanh` 对应 `F.gelu(..., approximate="tanh")`。
 - `gated_activation`：输入最后一维为 `2N`，按 `[gate, up]` 拆分；`act(gate)` 先舍入回输入 dtype 再与 `up` 相乘；一个 block 处理一行，block 大小随 `N` 自适应（32/64/128/256）。
 - `rmsnorm` / `gemma_rmsnorm` / `layernorm`：对最后一维归一化，`x` 为 contiguous 张量 `(..., hidden)`，`weight`（`layernorm` 还有 `bias`）为 contiguous 1-D 张量 `(hidden,)`，与 `x` 同 dtype、同设备；归约与仿射在 fp32 下进行；一个 block 处理一行，block 大小随 `hidden` 自适应；`gemma_rmsnorm` 的缩放为 `(1 + weight)`；`layernorm` 采用 mean → var → affine 三趟算法。
 - `adarmsnorm`：`modulation` 为 contiguous `(..., 3 * hidden)`，最后一维依次为 `[scale | shift | gate]`；调制行按连续分组广播到 `x` 的行（`rows / mod_rows`），`gate` 输出 shape 为 `modulation.shape[:-1] + (hidden,)`。
@@ -39,6 +40,7 @@ import tinyops
 x = torch.randn(1024, 1024, device="cuda", dtype=torch.bfloat16)
 y = tinyops.silu(x)
 y = tinyops.gelu(x)
+y = tinyops.gelu_tanh(x)
 
 # 门控激活（GeGLU，pi0.5 的 gate_up_proj 输出布局 [gate, up]）
 fused = torch.randn(1024, 16384, device="cuda", dtype=torch.bfloat16)
@@ -149,7 +151,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 647 个用例（silu 78 + rmsnorm 73 + gelu 78 + gated_activation 133 + layernorm 71 + gemma_rmsnorm 75 + adarmsnorm 67 + apply_rope 72），覆盖：
+当前共 725 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + layernorm 71 + gemma_rmsnorm 75 + adarmsnorm 67 + apply_rope 72），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -173,6 +175,7 @@ tinyops/
     ├── silu/
     ├── rmsnorm/
     ├── gelu/
+    ├── gelu_tanh/
     ├── gated_activation/
     ├── layernorm/
     ├── gemma_rmsnorm/
