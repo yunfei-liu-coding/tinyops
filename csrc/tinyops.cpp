@@ -39,6 +39,8 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("adarmsnorm(Tensor x, Tensor modulation, float eps) -> (Tensor, Tensor)");
   // NeoX rotate-half RoPE on Q/K with precomputed cos/sin
   m.def("apply_rope(Tensor q, Tensor k, Tensor cos, Tensor sin) -> (Tensor, Tensor)");
+  // Linear layer: y = x @ weight^T + bias
+  m.def("linear(Tensor x, Tensor weight, Tensor? bias) -> Tensor");
   // Gated DeltaNet core: returns [out] or [out, final_state]
   m.def("attention_gdn(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b, Tensor a_log, "
         "Tensor dt_bias, float scale, bool use_qk_l2norm, float l2norm_eps, "
@@ -64,6 +66,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("adarmsnorm", &tinyops::AdaRmsNorm);
   m.impl("apply_rope", &tinyops::ApplyRope);
   m.impl("attention_gdn", &tinyops::AttentionGdn);
+  m.impl("linear", &tinyops::Linear);
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
@@ -84,4 +87,5 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("adarmsnorm", &tinyops::AdaRmsNorm);
   m.impl("apply_rope", &tinyops::ApplyRope);
   m.impl("attention_gdn", &tinyops::AttentionGdn);
+  m.impl("linear", &tinyops::Linear);
 }

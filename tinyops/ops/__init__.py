@@ -13,6 +13,7 @@ from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
 from .l2_norm import l2_norm
 from .layernorm import layernorm
+from .linear import linear
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
 from .sigmoid_gate_mul import sigmoid_gate_mul
@@ -32,6 +33,7 @@ __all__ = [
     "gemma_rmsnorm",
     "l2_norm",
     "layernorm",
+    "linear",
     "rmsnorm",
     "rmsnorm_silu_mul",
     "sigmoid_gate_mul",

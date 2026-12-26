@@ -16,6 +16,8 @@ _PACKAGE_DIR = Path(__file__).resolve().parent
 _REPO_DIR = _PACKAGE_DIR.parent
 _CSRC_DIR = _REPO_DIR / "csrc"
 _BUILD_DIR = _REPO_DIR / "build"
+# Optional CUTLASS checkout used by the GEMM-based operators (e.g. ``linear``).
+_CUTLASS_INCLUDE_DIR = _REPO_DIR / "3rdparty" / "cutlass" / "include"
 
 # Architectures the extension targets by default: A100 (sm_80), RTX 30xx /
 # A10 (sm_86) and RTX 50xx / Blackwell (sm_120). Archs not supported by the
@@ -174,10 +176,13 @@ def load_extension() -> None:
             os.environ["TORCH_CUDA_ARCH_LIST"] = arch_list
 
         _BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        include_paths = [str(_CSRC_DIR / "include")]
+        if _CUTLASS_INCLUDE_DIR.is_dir():
+            include_paths.append(str(_CUTLASS_INCLUDE_DIR))
         load(
             name="tinyops_C",
             sources=_source_files(),
-            extra_include_paths=[str(_CSRC_DIR / "include")],
+            extra_include_paths=include_paths,
             extra_cflags=["/O2"] if os.name == "nt" else ["-O2"],
             extra_cuda_cflags=["-O3"],
             build_directory=str(_BUILD_DIR),

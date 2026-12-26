@@ -209,6 +209,17 @@ std::tuple<torch::Tensor, torch::Tensor> ApplyRope(const torch::Tensor& q, const
  * \param output_state_indices Optional int32/int64 (B,) output pool indices.
  * \return A vector {out} or {out, final_state}.
  */
+/*!
+ * \brief Linear layer: y = x @ weight^T + bias.
+ * \param x Contiguous (..., K) tensor on CPU or CUDA (float32/float16/bfloat16);
+ *        leading dimensions are flattened to M = prod(x.shape[:-1]).
+ * \param weight Contiguous (N, K) tensor with the same dtype and device as x.
+ * \param bias Optional contiguous (N,) tensor with the same dtype and device as x.
+ * \return A newly allocated tensor of shape x.shape[:-1] + (N,).
+ */
+torch::Tensor Linear(const torch::Tensor& x, const torch::Tensor& weight,
+                     const std::optional<torch::Tensor>& bias);
+
 std::vector<torch::Tensor> AttentionGdn(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& a_log,

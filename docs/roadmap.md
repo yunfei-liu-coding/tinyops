@@ -15,7 +15,7 @@ pi0.5（`lerobot/pi05_base`，bf16）由 PaliGemma（SigLIP 视觉编码器 + 18
 | P0 | `gemma_rmsnorm`（`1+w`） | PaliGemma LLM 每层 `input_layernorm` / `post_attention_layernorm` 与最终 `norm` | ✅ 已实现 |
 | P0 | `adarmsnorm` | action expert 18 层 ×2（attn / mlp 前）+ 最终 norm，调制来自 `dense(cond)` 或预计算表 | ✅ 已实现 |
 | P0 | `apply_rope` | PaliGemma LLM 与 expert 共享 RoPE（预计算 cos/sin，cache 为 fp32） | ✅ 已实现 |
-| P1 | Linear / GEMM | `qkv_proj`、`o_proj`、`gate_up_proj`、`down_proj`、`action_in_proj` / `action_out_proj`、`time_mlp`、`multi_modal_projector` | 待实现 |
+| P1 | Linear / GEMM | `qkv_proj`、`o_proj`、`gate_up_proj`、`down_proj`、`action_in_proj` / `action_out_proj`、`time_mlp`、`multi_modal_projector` | ✅ 已实现（`linear`） |
 | P1 | `embedding` | PaliGemma `embed_tokens`（查表后乘 `sqrt(hidden)`） | 待实现 |
 | P1 | gated residual（`addcmul`） | action expert 每层两次 `torch.addcmul(residual, out, gate)` | 待实现 |
 | P1 | 时间嵌入 / flow update | sinusoidal 时间嵌入、`x_t + dt * v_t` | 待实现 |
@@ -53,7 +53,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | RoPE（partial rotary） | `apply_rope` | ✅ 已实现：`cos/sin` 最后一维 `rotary_dim <= head_dim` 时仅旋转前 `rotary_dim` 通道，尾部透传；兼容 3-D M-RoPE 预计算 cos/sin |
 | M-RoPE cos/sin 生成 | — | ❌ 可先用 PyTorch eager 生成（非热点），后续可选 `mrope_cos_sin` kernel |
 | Embedding lookup / 视觉 token 注入 | `embedding` | ✅ 查表已实现；视觉 token 注入（`masked_embedding_lookup` / `masked_scatter`）待 P1 |
-| LM head / 线性层 | — | ❌ 需 GEMM / Linear（bf16/fp16 Tensor Core） |
+| LM head / 线性层 | `linear` | ✅ 已实现（`y = x @ W^T + b`，CUTLASS 后端：bf16/fp16 Tensor Core + fp32 累加、fp32 SIMT；支持 bias 与小 M decode / 大 M prefill；lm_head 直接复用） |
 | Attention（causal GQA prefill/decode、视觉 varlen） | — | ❌ 需 Attention 算子族 |
 | GatedRMSNorm | `rmsnorm_silu_mul` | ✅ 已实现：`rmsnorm(x, weight, eps) * silu(gate)`（fp32 归约/门控后 cast） |
 | GDN q/k L2 normalize | `l2_norm` | ✅ 已实现（per-head 最后一维 L2 归一化，`eps=1e-6`，fp32 归约） |
@@ -82,7 +82,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 
 **P1：矩阵乘、注意力与 GDN 核心（性能关键）**
 
-10. GEMM / Linear：Qwen3 / Qwen3.5 所有投影（q/k/v/o、qkv、gate/up/down、GDN `in_proj_qkv/z/a/b`、`out_proj`、视觉 `qkv/proj/fc1/fc2`、merger linear、`lm_head`），bf16/fp16 Tensor Core，兼顾小 M decode 与大批量 prefill。
+10. ✅ GEMM / Linear（已实现 `linear`）：`y = x @ weight^T + bias`，覆盖 Qwen3 / Qwen3.5 所有投影（q/k/v/o、qkv、gate/up/down、GDN `in_proj_qkv/z/a/b`、`out_proj`、视觉 `qkv/proj/fc1/fc2`、merger linear、`lm_head`）。CUDA 按 M 与 dtype 分派：极小 M 用专用向量化 GEMV kernel，小 M 用 CUTLASS `GemmSplitKParallel` 沿 K 切分提升占用率，f16/bf16 中/大 M 用 Tensor Core（`32x128x32` / `128x128x32`），fp32 大 M 用 SIMT；bias 在 epilogue/reduction 中以 fp32 相加（单次输出舍入）；奇数/非对齐 shape 或缺少 CUTLASS 时回退 naive kernel。prefill 与 decode benchmark 已分离；后续可优化 fp32 中 M decode（向量化 split-K）与 fused epilogue。
 11. Attention：
     - prefill：causal GQA（ragged / padded，`head_dim=128/256`，支持 `cu_seqlens` / key mask）。
     - decode：paged KV cache（GQA + split-K，兼容 CUDA Graph）。
