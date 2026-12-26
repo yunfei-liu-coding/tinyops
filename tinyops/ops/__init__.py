@@ -10,6 +10,7 @@ from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
 from .layernorm import layernorm
 from .rmsnorm import rmsnorm
+from .rmsnorm_silu_mul import rmsnorm_silu_mul
 from .silu import silu
 from .silu_and_mul import silu_and_mul
 
@@ -23,6 +24,7 @@ __all__ = [
     "gemma_rmsnorm",
     "layernorm",
     "rmsnorm",
+    "rmsnorm_silu_mul",
     "silu",
     "silu_and_mul",
 ]

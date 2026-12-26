@@ -55,7 +55,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | Embedding lookup / 视觉 token 注入 | `embedding` | ✅ 查表已实现；视觉 token 注入（`masked_embedding_lookup` / `masked_scatter`）待 P1 |
 | LM head / 线性层 | — | ❌ 需 GEMM / Linear（bf16/fp16 Tensor Core） |
 | Attention（causal GQA prefill/decode、视觉 varlen） | — | ❌ 需 Attention 算子族 |
-| GatedRMSNorm | — | ❌ 需 `rmsnorm_silu_mul`：`rmsnorm(x, weight, eps) * silu(gate)` |
+| GatedRMSNorm | `rmsnorm_silu_mul` | ✅ 已实现：`rmsnorm(x, weight, eps) * silu(gate)`（fp32 归约/门控后 cast） |
 | GDN q/k L2 normalize | — | ❌ 需 `l2_norm`（per-head，`eps=1e-6`，fp32 归约） |
 | GDN 前置 causal conv | — | ❌ 需 `causal_conv`（depthwise causal conv1d，`kernel=4`，SiLU，输出 split q/k/v） |
 | Full attention 输出门控 | — | ❌ 需 `sigmoid_gate_mul`：`y = x * sigmoid(gate)` |
@@ -74,7 +74,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 2. ✅ `silu_and_mul(gate, up)`（已实现，分离输入 SwiGLU）——Qwen3 / Qwen3.5 SwiGLU。
 3. ✅ `embedding`（已实现，vocab lookup，支持 int32/int64 索引）；`masked_embedding_lookup` 可选融合 mask 留待 P1。
 4. ✅ `apply_rope` 已扩展：支持 `rotary_dim < head_dim` 的 partial rotary（Qwen3.5，`rotary_dim = cos.size(-1)`），并兼容 3-D M-RoPE 预计算 cos/sin。
-5. `rmsnorm_silu_mul`（GatedRMSNorm，`rmsnorm(x, weight, eps) * silu(gate)`）——Qwen3.5 GDN 输出。
+5. ✅ `rmsnorm_silu_mul`（已实现，GatedRMSNorm：`rmsnorm(x, weight, eps) * silu(gate)`）——Qwen3.5 GDN 输出。
 6. `l2_norm`（per-head L2 normalize，`eps=1e-6`）——Qwen3.5 GDN q/k。
 7. `causal_conv`（depthwise causal conv1d，`kernel=4`，SiLU，split q/k/v）——Qwen3.5 GDN 前置。
 8. `sigmoid_gate_mul`（`y = x * sigmoid(gate)`）——Qwen3.5 full attention 输出门控。

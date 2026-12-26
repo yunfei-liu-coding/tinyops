@@ -15,6 +15,7 @@
 | `silu_and_mul` | `silu_and_mul(gate, up) -> y` | `y = silu(gate) * up`（分离输入 SwiGLU） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/silu_and_mul](docs/silu_and_mul/README.md) |
 | `rmsnorm` | `rmsnorm(x, weight, eps=1e-5) -> y` | `y = x * rsqrt(mean(x^2, dim=-1) + eps) * weight` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/rmsnorm](docs/rmsnorm/README.md) |
 | `gemma_rmsnorm` | `gemma_rmsnorm(x, weight, eps=1e-6) -> y` | `y = x * rsqrt(mean(x^2, dim=-1) + eps) * (1 + weight)` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gemma_rmsnorm](docs/gemma_rmsnorm/README.md) |
+| `rmsnorm_silu_mul` | `rmsnorm_silu_mul(x, gate, weight, eps=1e-6) -> y` | `y = rmsnorm(x, weight, eps) * silu(gate)`（GatedRMSNorm） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/rmsnorm_silu_mul](docs/rmsnorm_silu_mul/README.md) |
 | `layernorm` | `layernorm(x, weight, bias, eps=1e-5) -> y` | `y = (x - mean(x)) * rsqrt(var(x) + eps) * weight + bias` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/layernorm](docs/layernorm/README.md) |
 | `adarmsnorm` | `adarmsnorm(x, modulation, eps=1e-6) -> (out, gate)` | `scale, shift, gate = chunk(modulation, 3, -1); out = x * rsqrt(mean(x^2)+eps) * (1+scale) + shift; gate = gate` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/adarmsnorm](docs/adarmsnorm/README.md) |
 | `apply_rope` | `apply_rope(q, k, cos, sin) -> (q_out, k_out)` | `out = x * cos + rotate_half(x) * sin`（NeoX rotate-half，支持 `rotary_dim <= head_dim` partial rotary） | float32 / float16 / bfloat16（cos/sin 可为独立浮点 dtype） | CPU / CUDA | ✅ | [docs/apply_rope](docs/apply_rope/README.md) |
@@ -28,6 +29,7 @@
 - `gated_activation`：输入最后一维为 `2N`，按 `[gate, up]` 拆分；`act(gate)` 先舍入回输入 dtype 再与 `up` 相乘；一个 block 处理一行，block 大小随 `N` 自适应（32/64/128/256）。
 - `silu_and_mul`：分离输入版 SwiGLU（Qwen3 / Qwen3.5 的 `gate_proj` / `up_proj` 输出），`gate` / `up` 需同 shape、同 dtype、同设备；elementwise 128-bit 向量化，舍入边界与 `gated_activation` 一致。
 - `rmsnorm` / `gemma_rmsnorm` / `layernorm`：对最后一维归一化，`x` 为 contiguous 张量 `(..., hidden)`，`weight`（`layernorm` 还有 `bias`）为 contiguous 1-D 张量 `(hidden,)`，与 `x` 同 dtype、同设备；归约与仿射在 fp32 下进行；一个 block 处理一行，block 大小随 `hidden` 自适应；`gemma_rmsnorm` 的缩放为 `(1 + weight)`；`layernorm` 采用 mean → var → affine 三趟算法。
+- `rmsnorm_silu_mul`：GatedRMSNorm（Qwen3.5 GDN 输出），`x` / `gate` 同 shape、`weight` 为 `(hidden,)`；两趟算法（sum_sq → `x * inv_rms * weight * silu(gate)`），fp32 计算后一次性舍入回输入 dtype。
 - `adarmsnorm`：`modulation` 为 contiguous `(..., 3 * hidden)`，最后一维依次为 `[scale | shift | gate]`；调制行按连续分组广播到 `x` 的行（`rows / mod_rows`），`gate` 输出 shape 为 `modulation.shape[:-1] + (hidden,)`。
 - `apply_rope`：`q` / `k` 为 contiguous `(..., Hq/Hk, D)`（`D` 为偶数，允许 GQA 不同 head 数），`cos` / `sin` 为 contiguous `q.shape[:-2] + (R,)` 且两半重复；`R == D` 为全量旋转，`R < D` 为 partial rotary（仅旋转前 `R` 通道、尾部原样透传，如 Qwen3.5 `rotary_dim=64 / head_dim=256`）；旋转在 fp32 下计算，支持 fp32 cos/sin 配 bf16 q/k 及 3-D M-RoPE 预计算 cos/sin。
 - `embedding`：`weight` 为 contiguous `(vocab, hidden)`，`indices` 为 contiguous int32/int64 任意 shape，输出 `indices.shape + (hidden,)`；按行原始字节拷贝（CUDA 用 `uint4` 128-bit 向量拷贝），要求索引在 `[0, vocab)` 内（不做逐元素越界检查以保证 CUDA Graph 兼容）。
@@ -61,6 +63,10 @@ y = tinyops.rmsnorm(x, w, eps=1e-5)
 y = tinyops.gemma_rmsnorm(x, w, eps=1e-6)
 b = torch.zeros(1024, device="cuda", dtype=torch.bfloat16)
 y = tinyops.layernorm(x, w, b, eps=1e-5)
+
+# GatedRMSNorm（Qwen3.5 GDN 输出）
+gate = torch.randn(1024, 1024, device="cuda", dtype=torch.bfloat16)
+y = tinyops.rmsnorm_silu_mul(x, gate, w, eps=1e-6)
 
 # AdaRMSNorm（modulation 最后一维为 3 * hidden：[scale | shift | gate]）
 modulation = torch.randn(1, 3 * 1024, device="cuda", dtype=torch.bfloat16)
@@ -165,7 +171,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 990 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + silu_and_mul 79 + layernorm 71 + gemma_rmsnorm 75 + adarmsnorm 67 + apply_rope 126 + embedding 132），覆盖：
+当前共 1066 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + silu_and_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + adarmsnorm 67 + apply_rope 126 + embedding 132），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -194,6 +200,7 @@ tinyops/
     ├── silu_and_mul/
     ├── layernorm/
     ├── gemma_rmsnorm/
+    ├── rmsnorm_silu_mul/
     ├── adarmsnorm/
     ├── apply_rope/
     └── embedding/

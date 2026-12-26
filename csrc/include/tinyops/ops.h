@@ -63,6 +63,18 @@ torch::Tensor SiluAndMul(const torch::Tensor& gate, const torch::Tensor& up);
 torch::Tensor Embedding(const torch::Tensor& weight, const torch::Tensor& indices);
 
 /*!
+ * \brief Gated RMSNorm over the last dimension:
+ *   y = rmsnorm(x, weight, eps) * silu(gate)
+ * \param x Contiguous tensor (..., H) on CPU or CUDA (float32/float16/bfloat16).
+ * \param gate Contiguous tensor with the same shape, dtype and device as x.
+ * \param weight Contiguous 1-D tensor (H,), same dtype and device as x.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor RmsNormSiluMul(const torch::Tensor& x, const torch::Tensor& gate,
+                             const torch::Tensor& weight, double eps);
+
+/*!
  * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
  * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
  * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.

@@ -11,6 +11,7 @@ from .ops import (
     gemma_rmsnorm,
     layernorm,
     rmsnorm,
+    rmsnorm_silu_mul,
     silu,
     silu_and_mul,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "gemma_rmsnorm",
     "layernorm",
     "rmsnorm",
+    "rmsnorm_silu_mul",
     "silu",
     "silu_and_mul",
 ]
