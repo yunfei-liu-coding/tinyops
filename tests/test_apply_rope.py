@@ -14,13 +14,16 @@ TOLERANCES = {
     torch.float16: dict(rtol=2e-3, atol=2e-3),
     torch.bfloat16: dict(rtol=2e-2, atol=1e-2),
 }
-# (q_shape, k_shape, cos_shape); cos/sin have shape q.shape[:-2] + (head_dim,)
+# (q_shape, k_shape, cos_shape); cos/sin have shape q.shape[:-2] + (rotary_dim,)
 SHAPES = [
     ((5, 4, 8), (5, 2, 8), (5, 8)),  # ragged 3-D, GQA
     ((2, 3, 4, 16), (2, 3, 2, 16), (2, 3, 16)),  # 4-D, GQA
     ((17, 8, 64), (17, 8, 64), (17, 64)),  # vectorized path
     ((7, 3, 12), (7, 3, 12), (7, 12)),  # half=6 -> scalar path
     ((1, 1, 4), (1, 1, 4), (1, 4)),  # tiny
+    ((4, 8, 256), (4, 2, 256), (4, 64)),  # partial rotary, vectorized (Qwen3.5)
+    ((3, 2, 4, 256), (3, 2, 2, 256), (3, 2, 64)),  # partial rotary 4-D (M-RoPE layout)
+    ((6, 3, 12), (6, 2, 12), (6, 4)),  # partial rotary, scalar path (half=2, tail=8)
 ]
 requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA device not available")
 
@@ -45,13 +48,18 @@ def _reference(q, k, cos, sin):
         half = x.shape[-1] // 2
         return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
 
-    c = cos.unsqueeze(-2).float()
-    s = sin.unsqueeze(-2).float()
-    qf = q.float()
-    kf = k.float()
-    q_out = (qf * c + rotate_half(qf) * s).to(q.dtype)
-    k_out = (kf * c + rotate_half(kf) * s).to(k.dtype)
-    return q_out, k_out
+    def apply(x):
+        rotary_dim = cos.shape[-1]
+        xf = x.float()
+        c = cos.unsqueeze(-2).float()
+        s = sin.unsqueeze(-2).float()
+        if rotary_dim < xf.shape[-1]:
+            xr, xp = xf[..., :rotary_dim], xf[..., rotary_dim:]
+            rot = (xr * c + rotate_half(xr) * s).to(x.dtype)
+            return torch.cat([rot, xp.to(x.dtype)], dim=-1)
+        return (xf * c + rotate_half(xf) * s).to(x.dtype)
+
+    return apply(q), apply(k)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -98,6 +106,21 @@ def test_apply_rope_mixed_cos_dtype(device, q_dtype, cos_dtype):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("q_dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("cos_dtype", DTYPES, ids=str)
+def test_apply_rope_partial_mixed_cos_dtype(device, q_dtype, cos_dtype):
+    torch.manual_seed(8)
+    q_shape, k_shape, cos_shape = (5, 4, 256), (5, 2, 256), (5, 64)
+    q, k, cos, sin = _make_inputs(
+        q_shape, k_shape, cos_shape, q_dtype, device, cos_dtype=cos_dtype
+    )
+    q_out, k_out = tinyops.apply_rope(q, k, cos, sin)
+    ref_q, ref_k = _reference(q, k, cos, sin)
+    torch.testing.assert_close(q_out, ref_q, **TOLERANCES[q_dtype])
+    torch.testing.assert_close(k_out, ref_k, **TOLERANCES[q_dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", DTYPES, ids=str)
 def test_apply_rope_extreme_cos_sin(device, dtype):
     q = torch.randn(3, 2, 8, dtype=torch.float32, device=device).to(dtype)
@@ -113,6 +136,73 @@ def test_apply_rope_extreme_cos_sin(device, dtype):
     ref_q, ref_k = _reference(q, k, zeros, ones)
     torch.testing.assert_close(q_out, ref_q, rtol=0, atol=0)
     torch.testing.assert_close(k_out, ref_k, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_apply_rope_partial_identity_and_tail(device, dtype):
+    torch.manual_seed(6)
+    q = torch.randn(5, 2, 24, dtype=torch.float32, device=device).to(dtype)
+    k = torch.randn(5, 1, 24, dtype=torch.float32, device=device).to(dtype)
+    ones = torch.ones(5, 8, dtype=torch.float32, device=device).to(dtype)
+    zeros = torch.zeros(5, 8, dtype=torch.float32, device=device).to(dtype)
+
+    q_out, k_out = tinyops.apply_rope(q, k, ones, zeros)
+
+    torch.testing.assert_close(q_out, q, rtol=0, atol=0)
+    torch.testing.assert_close(k_out, k, rtol=0, atol=0)
+    torch.testing.assert_close(q_out[..., 8:], q[..., 8:], rtol=0, atol=0)
+    torch.testing.assert_close(k_out[..., 8:], k[..., 8:], rtol=0, atol=0)
+
+
+def _qwen35_mrope_cos_sin(position_ids, inv_freq, mrope_section):
+    """Interleaved 3-D M-RoPE (Qwen3.5 / Qwen3-VL) half-duplicated cos/sin."""
+    freqs = position_ids.unsqueeze(-1).float() * inv_freq  # (3, B, S, R/2)
+    freqs_t = freqs[0].clone()
+    for dim, offset in enumerate((1, 2), start=1):
+        length = mrope_section[dim] * 3
+        idx = slice(offset, length, 3)
+        freqs_t[..., idx] = freqs[dim, ..., idx]
+    emb = torch.cat([freqs_t, freqs_t], dim=-1)
+    return emb.cos().contiguous(), emb.sin().contiguous()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_apply_rope_qwen35_partial_mrope(device, dtype):
+    torch.manual_seed(5)
+    batch, seq, head_dim, rotary_dim = 2, 7, 256, 64
+    q_heads, k_heads = 8, 2
+    mrope_section = (11, 11, 10)
+    q = (torch.randn(batch, seq, q_heads, head_dim, dtype=torch.float32, device=device) * 2.0).to(
+        dtype
+    )
+    k = (torch.randn(batch, seq, k_heads, head_dim, dtype=torch.float32, device=device) * 2.0).to(
+        dtype
+    )
+    arange = torch.arange(seq, dtype=torch.int64, device=device)
+    position_ids = torch.stack(
+        [
+            arange.unsqueeze(0).expand(batch, seq),
+            (arange // 2).unsqueeze(0).expand(batch, seq),
+            (arange % 3).unsqueeze(0).expand(batch, seq),
+        ]
+    )
+    inv_freq = 1.0 / (
+        10000.0
+        ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
+    )
+    cos, sin = _qwen35_mrope_cos_sin(position_ids, inv_freq, mrope_section)
+    cos, sin = cos.to(dtype), sin.to(dtype)
+
+    q_out, k_out = tinyops.apply_rope(q, k, cos, sin)
+
+    assert cos.shape == (batch, seq, rotary_dim)
+    ref_q, ref_k = _reference(q, k, cos, sin)
+    torch.testing.assert_close(q_out, ref_q, **TOLERANCES[dtype])
+    torch.testing.assert_close(k_out, ref_k, **TOLERANCES[dtype])
+    torch.testing.assert_close(q_out[..., rotary_dim:], q[..., rotary_dim:], rtol=0, atol=0)
+    torch.testing.assert_close(k_out[..., rotary_dim:], k[..., rotary_dim:], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -173,8 +263,12 @@ def test_apply_rope_rejects_bad_shapes():
         tinyops.apply_rope(q, k, torch.randn(5, 16), torch.randn(5, 16))
     with pytest.raises(RuntimeError, match="sin shape must match cos shape"):
         tinyops.apply_rope(q, k, cos, torch.randn(4, 8))
-    with pytest.raises(RuntimeError, match="cos last dim must equal head_dim"):
-        tinyops.apply_rope(q, k, torch.randn(4, 8), torch.randn(4, 8))
+    with pytest.raises(RuntimeError, match="cos last dim must be > 0"):
+        tinyops.apply_rope(q, k, torch.randn(4, 0), torch.randn(4, 0))
+    with pytest.raises(RuntimeError, match="cos last dim must be even"):
+        tinyops.apply_rope(q, k, torch.randn(4, 7), torch.randn(4, 7))
+    with pytest.raises(RuntimeError, match="cos last dim must be <= head_dim"):
+        tinyops.apply_rope(q, k, torch.randn(4, 32), torch.randn(4, 32))
 
 
 def test_apply_rope_rejects_dtype_mismatch():
@@ -206,6 +300,7 @@ def test_torch_ops_namespace():
     [
         ((256, 8, 64), (256, 2, 64), (256, 64)),
         ((4, 16, 8, 32), (4, 16, 8, 32), (4, 16, 32)),
+        ((4, 16, 8, 256), (4, 16, 2, 256), (4, 16, 64)),
     ],
     ids=str,
 )
@@ -248,6 +343,26 @@ def test_apply_rope_non_default_stream(dtype):
     torch.manual_seed(4)
     q_shape, k_shape, cos_shape = (2048, 8, 64), (2048, 2, 64), (2048, 64)
     # fp32 cos/sin with half-precision q/k matches the pi0.5 cache dtype.
+    cos_dtype = torch.float32 if dtype != torch.float32 else dtype
+    q, k, cos, sin = _make_inputs(q_shape, k_shape, cos_shape, dtype, device, cos_dtype=cos_dtype)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+
+    with torch.cuda.stream(stream):
+        q_out, k_out = tinyops.apply_rope(q, k, cos, sin)
+    stream.synchronize()
+
+    ref_q, ref_k = _reference(q, k, cos, sin)
+    torch.testing.assert_close(q_out, ref_q, **TOLERANCES[dtype])
+    torch.testing.assert_close(k_out, ref_k, **TOLERANCES[dtype])
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_apply_rope_partial_non_default_stream(dtype):
+    device = torch.device("cuda:0")
+    torch.manual_seed(7)
+    q_shape, k_shape, cos_shape = (512, 8, 256), (512, 2, 256), (512, 64)
     cos_dtype = torch.float32 if dtype != torch.float32 else dtype
     q, k, cos, sin = _make_inputs(q_shape, k_shape, cos_shape, dtype, device, cos_dtype=cos_dtype)
     stream = torch.cuda.Stream(device=device)

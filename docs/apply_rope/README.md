@@ -13,9 +13,12 @@ out = x * cos + rotate_half(x) * sin
 - 支持设备：CPU、CUDA
 - 输入 `q`：contiguous 张量，shape `(..., Hq, D)`，`D` 为偶数
 - 输入 `k`：contiguous 张量，shape `(..., Hk, D)`，前导维与 `q` 相同，`Hk` 可与 `Hq` 不同（GQA）
-- 输入 `cos` / `sin`：contiguous 张量，shape `q.shape[:-2] + (D,)`，最后一维为完整 `head_dim`（两半重复，`[c0..c_{D/2-1}, c0..c_{D/2-1}]`），与 phyai `gather_cos_sin` 的布局一致
+- 输入 `cos` / `sin`：contiguous 张量，shape `q.shape[:-2] + (R,)`（`R = rotary_dim`，偶数且 `0 < R <= D`，两半重复 `[c0..c_{R/2-1}, c0..c_{R/2-1}]`），与 phyai `gather_cos_sin` 的布局一致
+  - `R == D`：全量旋转（pi0.5 / Qwen3 文本 / Qwen3-VL 文本与视觉 2D RoPE）
+  - `R < D`：partial rotary（Qwen3.5 `partial_rotary_factor=0.25`，`rotary_dim=64 / head_dim=256`），仅旋转前 `R` 个通道，尾部 `D - R` 个通道原样透传
+  - 3-D M-RoPE 预计算 cos/sin：`cos/sin` 的 shape 为 `q.shape[:-2] + (R,)`（例如 Qwen3.5 `(B, S, 64)` 配 `q (B, S, H, 256)`），weaving 后的 3 轴频率表直接传入即可
 - 输出：二元组 `(q_out, k_out)`，新分配，shape / dtype / device 与 `q` / `k` 相同
-- 用途：pi0.5 中 PaliGemma LLM 与 action expert 共享的 RoPE
+- 用途：pi0.5 中 PaliGemma LLM 与 action expert 共享的 RoPE；Qwen3 / Qwen3-VL 全量 M-RoPE；Qwen3.5 partial M-RoPE
 
 ## 接口
 
@@ -25,43 +28,57 @@ out = x * cos + rotate_half(x) * sin
 
 ## 设计思路
 
-- **校验**：设备一致、dtype 支持、全部 contiguous；`q.dim() >= 2`、`q`/`k` 同 rank 且前导维相同；`D > 0` 且为偶数、`q`/`k` 的 `D` 一致；`cos` 形状必须为 `q.shape[:-2] + (D,)`，`sin` 与 `cos` 同形；`q`/`k` 同 dtype，`cos`/`sin` 同 dtype。
-- **数值实现**：旋转在 `float32` 下计算后按 round-to-nearest 转回 `q`/`k` 的 dtype；`cos`/`sin` 以各自 dtype 读取并提升为 `float`，因此支持 fp32 cos/sin + bf16 q/k 的混合精度组合。
+- **校验**：设备一致、dtype 支持、全部 contiguous；`q.dim() >= 2`、`q`/`k` 同 rank 且前导维相同；`D > 0` 且为偶数、`q`/`k` 的 `D` 一致；`cos` 形状必须为 `q.shape[:-2] + (R,)`，`sin` 与 `cos` 同形；`R > 0`、`R` 为偶数、`R <= D`；`q`/`k` 同 dtype，`cos`/`sin` 同 dtype。
+- **数值实现**：旋转在 `float32` 下计算后按 round-to-nearest 转回 `q`/`k` 的 dtype；`cos`/`sin` 以各自 dtype 读取并提升为 `float`，因此支持 fp32 cos/sin + bf16 q/k 的混合精度组合；`R < D` 时尾部 `D - R` 通道按原始 dtype 原样拷贝（无舍入）。
 - **CUDA Kernel**：
   - 对 `q`、`k` 各启动一次 kernel（同一 stream 顺序执行），每个 block 处理一个 `(token, head)` 行，grid-stride 覆盖 `tokens * heads`（上限 65535）。
-  - 按 pair 处理：同时读取 `x[..., :D/2]` 与 `x[..., D/2:]` 两段 128-bit 向量（`RowVecTraits`），在寄存器中完成 `a*c - b*s` 与 `b*c + a*s` 后写回；`D/2` 不是 4/8 的倍数或指针未对齐时走标量路径；block 大小按工作量在 `{32, 64, 128, 256}` 中自适应。
+  - 按 pair 处理：同时读取 `x[..., :R/2]` 与 `x[..., R/2:R]` 两段 128-bit 向量（`RowVecTraits`），在寄存器中完成 `a*c - b*s` 与 `b*c + a*s` 后写回；尾部 `x[..., R:D]` 用 128-bit 向量直接拷贝；`R/2` / `D` 不是 4/8 的倍数或指针未对齐时走标量路径（旋转 + 标量透传）；block 大小按工作量在 `{32, 64, 128, 256}` 中自适应。
   - 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步，兼容 CUDA Graph。
-- **CPU 路径**：按 `(token, head, pair)` 标量计算，优先正确性与可读性。
+- **CPU 路径**：按 `(token, head, pair)` 标量计算并拷贝尾部通道，优先正确性与可读性。
 
 ## 测试
 
-[tests/test_apply_rope.py](../../tests/test_apply_rope.py) 覆盖（共 72 个用例）：
+[tests/test_apply_rope.py](../../tests/test_apply_rope.py) 覆盖（共 126 个用例）：
 
-- `2 device × 3 dtype × 5 组 (q, k, cos) 形状`：ragged 3-D GQA `(T, Hq/Hk, D)`、4-D `(B, T, Hq/Hk, D)`、`D=64` 向量化路径、`D=12`（`D/2=6` 标量路径）、极小尺寸，与 fp32 rotate-half 参考实现对比
-- `q` 与 `cos`/`sin` dtype 的全部 3×3 混合组合
-- 极端 cos/sin（`cos=1, sin=0` 恒等；`cos=0, sin=1` 等价于 `rotate_half`）
+- `2 device × 3 dtype × 8 组 (q, k, cos) 形状`：ragged 3-D GQA `(T, Hq/Hk, D)`、4-D `(B, T, Hq/Hk, D)`、`D=64` 向量化路径、`D=12`（`D/2=6` 标量路径）、极小尺寸，以及 3 组 partial rotary（`head_dim=256, rotary_dim=64` 向量化 3-D / 4-D M-RoPE 布局，`head_dim=12, rotary_dim=4` 标量路径），与 fp32 rotate-half 参考实现对比并校验尾部透传
+- `q` 与 `cos`/`sin` dtype 的全部 3×3 混合组合（全量旋转与 partial rotary 各一组）
+- 极端 cos/sin（`cos=1, sin=0` 恒等；`cos=0, sin=1` 等价于 `rotate_half`）、partial rotary 恒等 + 尾部原样透传
+- Qwen3.5 partial M-RoPE 端到端：`(3, B, S)` position_ids weave 出 `(B, S, 64)` cos/sin 后作用于 `(B, S, H, 256)` 的 Q/K
 - 空 token（`tokens=0`）、空 head（`Hq=0`）、非连续输入、形状/rank/dtype 错误、不支持的 dtype
 - `torch.ops.tinyops.apply_rope` 命名空间直调
-- CUDA Graph capture / 多次 replay（3 dtype × 2 种布局）、非默认 CUDA stream（fp32 cos/sin 配低精度 q/k）
+- CUDA Graph capture / 多次 replay（3 dtype × 3 种布局，含 partial rotary）、非默认 CUDA stream（全量与 partial 各一组）
 
 ## Benchmark
 
 - 设备：`NVIDIA GeForce RTX 3080 Ti`（80 SM，12 GB）
 - dtype：`float32` / `float16` / `bfloat16`（`cos` / `sin` 为 fp32）
-- 形状：`q=(T, 8, 64)`，`k=(T, 2, 64)`，`cos/sin=(T, 64)`，`T ∈ {16, 128, 1024, 4096, 16384}`，与 PyTorch 组合实现（`rotate_half` + 两次乘加）对比
-- 指标：访存量 `2 * qk_numel * elem_size + 2 * T * 64 * 4`，算力按 `3 FLOPs/元素` 估算
+- 形状：
+  - full rotary（pi0.5 风格）：`q=(T, 8, 64)`，`k=(T, 2, 64)`，`cos/sin=(T, 64)`
+  - partial rotary（Qwen3.5 风格）：`q=(T, 8, 256)`，`k=(T, 2, 256)`，`cos/sin=(T, 64)`（前 64 通道旋转，后 192 通道透传）
+  - `T ∈ {16, 128, 1024, 4096, 16384}`，与 PyTorch 组合实现（`rotate_half` + 两次乘加）对比
+- 指标：访存量 `2 * qk_numel * elem_size + 2 * T * rotary_dim * 4`，算力按 `3 * rotary_dim / head_dim FLOPs/元素` 估算
 
-![Apply RoPE benchmark](benchmark.png)
+![Apply RoPE full benchmark](benchmark.png)
 
-完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`T=16,384`）：
+完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`T=16,384`，full rotary）：
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
-| float32 | 0.1465 | 629.9 | 0.6265 | 147.3 | 4.28x |
-| float16 | 0.1340 | 375.5 | 0.3661 | 137.5 | 2.73x |
-| bfloat16 | 0.1348 | 373.5 | 0.3667 | 137.2 | 2.72x |
+| float32 | 0.1415 | 652.3 | 0.5917 | 156.0 | 4.18x |
+| float16 | 0.1347 | 373.6 | 0.3874 | 129.9 | 2.88x |
+| bfloat16 | 0.1478 | 340.6 | 0.3978 | 126.5 | 2.69x |
 
-结论：比 PyTorch 组合实现快 2.7–4.3x。fp32 下达到 ~630 GB/s；fp16/bf16 下带宽较低（~375 GB/s），主要因为每个 `(token, head)` 行只有 64 个元素（32 个 pair，向量化后仅 4 个 128-bit 块/线程块），且 fp32 `cos`/`sin` 按标量读取；后续可把多个 head 合并到一个 block 或向量化读取 cos/sin 以提升低精度带宽。
+![Apply RoPE partial benchmark](benchmark_partial.png)
+
+partial rotary 完整数据见 [benchmark_partial_results.md](benchmark_partial_results.md)，关键尺寸（`T=16,384`，`head_dim=256, rotary_dim=64`）：
+
+| dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
+|---|---:|---:|---:|---:|---:|
+| float32 | 0.4361 | 788.6 | 1.0478 | 328.2 | 2.40x |
+| float16 | 0.4219 | 417.6 | 0.7116 | 247.5 | 1.69x |
+| bfloat16 | 0.4216 | 417.8 | 0.7151 | 246.4 | 1.70x |
+
+结论：full rotary 比 PyTorch 组合实现快 2.7–4.3x（小 token 数可达 10–15x）；partial rotary 下 Qwen3.5 形状达到 ~789 GB/s（fp32），比 PyTorch 组合实现快 1.7–2.4x。fp16/bf16 带宽低于 fp32，主要因为每行需按 `cos`/`sin` 标量读取且旋转仅占 1/4 通道；后续可把多个 head 合并到一个 block 或向量化读取 cos/sin 以提升低精度带宽。
 
 ### 复现
 

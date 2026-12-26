@@ -18,9 +18,12 @@ def apply_rope(
 
         out = x * cos + rotate_half(x) * sin,  rotate_half([a, b]) = [-b, a]
 
-    ``cos`` and ``sin`` have shape ``q.shape[:-2] + (head_dim,)`` with each half
-    duplicated along the last dim (``[c0..c_{D/2-1}, c0..c_{D/2-1}]``), matching
-    ``gather_cos_sin`` in phyai. They may have a different floating dtype from
+    ``cos`` and ``sin`` have shape ``q.shape[:-2] + (rotary_dim,)`` with each half
+    duplicated along the last dim (``[c0..c_{R/2-1}, c0..c_{R/2-1}]``), matching
+    ``gather_cos_sin`` in phyai. ``rotary_dim`` may be smaller than ``head_dim``
+    (partial rotary, e.g. Qwen3.5 ``rotary_dim=64, head_dim=256``): only the
+    leading ``rotary_dim`` channels are rotated and the trailing channels are
+    passed through unchanged. They may have a different floating dtype from
     ``q`` / ``k`` (e.g. fp32 cos/sin with bf16 q/k); rotation is computed in fp32.
 
     Parameters
@@ -31,9 +34,10 @@ def apply_rope(
     k : torch.Tensor
         Contiguous tensor of shape ``(..., Hk, D)``, same leading dims and dtype as ``q``.
     cos : torch.Tensor
-        Contiguous tensor of shape ``(..., D)`` with the same leading dims as ``q``.
+        Contiguous tensor of shape ``(..., R)`` with the same leading dims as ``q``
+        and even ``0 < R <= D``.
     sin : torch.Tensor
-        Contiguous tensor of shape ``(..., D)``, same shape and dtype as ``cos``.
+        Contiguous tensor of shape ``(..., R)``, same shape and dtype as ``cos``.
 
     Returns
     -------

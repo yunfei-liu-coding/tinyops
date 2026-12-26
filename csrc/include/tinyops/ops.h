@@ -112,10 +112,14 @@ std::tuple<torch::Tensor, torch::Tensor> AdaRmsNorm(const torch::Tensor& x,
 /*!
  * \brief NeoX rotate-half RoPE applied to Q/K with precomputed cos/sin:
  *   out = x * cos + rotate_half(x) * sin,  rotate_half([a, b]) = [-b, a]
+ * Supports partial rotary: only the leading ``rotary_dim = cos.size(-1)``
+ * channels are rotated, and the trailing ``head_dim - rotary_dim`` channels are
+ * passed through unchanged.
  * \param q Contiguous tensor (..., Hq, D) on CPU or CUDA (float32/float16/bfloat16).
  * \param k Contiguous tensor (..., Hk, D), same leading dims and dtype as q.
- * \param cos Contiguous tensor (..., D) with q's leading dims (any floating dtype).
- * \param sin Contiguous tensor (..., D), same shape and dtype as cos.
+ * \param cos Contiguous tensor (..., rotary_dim) with q's leading dims and even
+ *        rotary_dim <= D (any floating dtype).
+ * \param sin Contiguous tensor (..., rotary_dim), same shape and dtype as cos.
  * \return A tuple (q_out, k_out) with the same shapes/dtypes/devices as q and k.
  */
 std::tuple<torch::Tensor, torch::Tensor> ApplyRope(const torch::Tensor& q, const torch::Tensor& k,

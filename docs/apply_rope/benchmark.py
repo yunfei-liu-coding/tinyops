@@ -1,7 +1,12 @@
 """Benchmark tinyops.apply_rope against a torch composite on CUDA.
 
-Uses pi0.5-style GQA shapes: ``q=(tokens, 8, 64)``, ``k=(tokens, 2, 64)`` and
-fp32 ``cos`` / ``sin`` tables of shape ``(tokens, 64)``.
+Runs two configurations:
+
+* full rotary (pi0.5-style): ``q=(tokens, 8, 64)``, ``k=(tokens, 2, 64)``,
+  fp32 ``cos`` / ``sin`` of shape ``(tokens, 64)``;
+* partial rotary (Qwen3.5-style): ``q=(tokens, 8, 256)``, ``k=(tokens, 2, 256)``,
+  fp32 ``cos`` / ``sin`` of shape ``(tokens, 64)`` (leading 64 channels rotated,
+  trailing 192 passed through).
 
 Run with::
 
@@ -32,12 +37,25 @@ from _bench_common import (  # noqa: E402
     write_results,
 )
 
-# Per q/k element: two multiplies and one add in the rotate-half mix.
-FLOPS_PER_ELEMENT = 3
-HEAD_DIM = 64
 Q_HEADS = 8
 K_HEADS = 2
 TOKENS = [16, 128, 1024, 4096, 16384]
+CONFIGS = [
+    dict(
+        name="full",
+        head_dim=64,
+        rotary_dim=64,
+        results_name="benchmark_results.md",
+        plot_name="benchmark.png",
+    ),
+    dict(
+        name="partial",
+        head_dim=256,
+        rotary_dim=64,
+        results_name="benchmark_partial_results.md",
+        plot_name="benchmark_partial.png",
+    ),
+]
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -46,30 +64,42 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def torch_apply_rope(q, k, cos, sin):
-    c = cos.unsqueeze(-2).to(q.dtype)
-    s = sin.unsqueeze(-2).to(q.dtype)
-    return q * c + rotate_half(q) * s, k * c + rotate_half(k) * s
+    def apply(x):
+        c = cos.unsqueeze(-2).to(x.dtype)
+        s = sin.unsqueeze(-2).to(x.dtype)
+        rotary_dim = cos.shape[-1]
+        if rotary_dim < x.shape[-1]:
+            xr, xp = x[..., :rotary_dim], x[..., rotary_dim:]
+            return torch.cat([xr * c + rotate_half(xr) * s, xp], dim=-1)
+        return x * c + rotate_half(x) * s
+
+    return apply(q), apply(k)
 
 
 def reference_fp32(q, k, cos, sin):
-    c = cos.unsqueeze(-2).float()
-    s = sin.unsqueeze(-2).float()
-    qf = q.float()
-    kf = k.float()
-    return (
-        (qf * c + rotate_half(qf) * s).to(q.dtype),
-        (kf * c + rotate_half(kf) * s).to(k.dtype),
-    )
+    def apply(x):
+        rotary_dim = cos.shape[-1]
+        c = cos.unsqueeze(-2).float()
+        s = sin.unsqueeze(-2).float()
+        xf = x.float()
+        if rotary_dim < xf.shape[-1]:
+            xr, xp = xf[..., :rotary_dim], xf[..., rotary_dim:]
+            rot = (xr * c + rotate_half(xr) * s).to(x.dtype)
+            return torch.cat([rot, xp.to(x.dtype)], dim=-1)
+        return (xf * c + rotate_half(xf) * s).to(x.dtype)
+
+    return apply(q), apply(k)
 
 
-def measure(device: torch.device, dtype: torch.dtype, tokens: int) -> dict:
-    q = (torch.randn(tokens, Q_HEADS, HEAD_DIM, dtype=torch.float32, device=device) * 2.0).to(
+def measure(device: torch.device, dtype: torch.dtype, tokens: int, head_dim: int,
+            rotary_dim: int) -> dict:
+    q = (torch.randn(tokens, Q_HEADS, head_dim, dtype=torch.float32, device=device) * 2.0).to(
         dtype
     )
-    k = (torch.randn(tokens, K_HEADS, HEAD_DIM, dtype=torch.float32, device=device) * 2.0).to(
+    k = (torch.randn(tokens, K_HEADS, head_dim, dtype=torch.float32, device=device) * 2.0).to(
         dtype
     )
-    angles = torch.randn(tokens, HEAD_DIM // 2, dtype=torch.float32, device=device)
+    angles = torch.randn(tokens, rotary_dim // 2, dtype=torch.float32, device=device)
     cos = torch.cat([angles.cos(), angles.cos()], dim=-1).contiguous()
     sin = torch.cat([angles.sin(), angles.sin()], dim=-1).contiguous()
 
@@ -78,10 +108,10 @@ def measure(device: torch.device, dtype: torch.dtype, tokens: int) -> dict:
     torch.testing.assert_close(q_out, ref_q, **TOLERANCES[dtype])
     torch.testing.assert_close(k_out, ref_k, **TOLERANCES[dtype])
 
-    numel = tokens * (Q_HEADS + K_HEADS) * HEAD_DIM
+    numel = tokens * (Q_HEADS + K_HEADS) * head_dim
     elem = q.element_size()
-    bytes_moved = 2 * numel * elem + 2 * tokens * HEAD_DIM * 4
-    flops = numel * FLOPS_PER_ELEMENT
+    bytes_moved = 2 * numel * elem + 2 * tokens * rotary_dim * 4
+    flops = tokens * (Q_HEADS + K_HEADS) * rotary_dim * 3
     rep = max(20, min(2000, 200_000_000 // numel))
     t_ours = bench_ms(lambda: tinyops.apply_rope(q, k, cos, sin), 10, rep)
     t_torch = bench_ms(lambda: torch_apply_rope(q, k, cos, sin), 10, rep)
@@ -105,43 +135,42 @@ def measure(device: torch.device, dtype: torch.dtype, tokens: int) -> dict:
     )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", default="cuda:0")
-    args = parser.parse_args()
-    device = torch.device(args.device)
-    props = torch.cuda.get_device_properties(device)
+def run_config(device: torch.device, props, cfg: dict) -> None:
     peak_bw = peak_memory_bandwidth_gbs(props)
     peak_tflops = peak_fp32_tflops(props)
+    head_dim = cfg["head_dim"]
+    rotary_dim = cfg["rotary_dim"]
+    flops_per_element = 3.0 * rotary_dim / head_dim
 
     results: dict[str, list[dict]] = {}
     for name, dtype in DTYPES:
         results[name] = []
         for tokens in TOKENS:
-            r = measure(device, dtype, tokens)
+            r = measure(device, dtype, tokens, head_dim, rotary_dim)
             results[name].append(r)
             print(
-                f"[{name}] tokens={tokens:>6,d}  ours={r['t_ours']:.4f} ms "
+                f"[{cfg['name']}][{name}] tokens={tokens:>6,d}  ours={r['t_ours']:.4f} ms "
                 f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS)  "
                 f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:7.1f} GB/s)  "
                 f"speedup={r['speedup']:.2f}x"
             )
 
     write_results(
-        DOC_DIR / "benchmark_results.md",
-        "Apply RoPE",
+        DOC_DIR / cfg["results_name"],
+        f"Apply RoPE ({cfg['name']} rotary)",
         props,
         peak_bw,
         peak_tflops,
-        FLOPS_PER_ELEMENT,
-        "2 * qk_numel * elem_size + 2 * tokens * head_dim * 4 (fp32 cos/sin)",
+        flops_per_element,
+        f"2 * qk_numel * elem_size + 2 * tokens * {rotary_dim} * 4 (fp32 cos/sin)",
         results,
         "tokens",
         "tokens",
     )
     plot_bandwidth(
-        DOC_DIR / "benchmark.png",
-        "Apply RoPE benchmark (Hq=8, Hk=2, head_dim=64, fp32 cos/sin)",
+        DOC_DIR / cfg["plot_name"],
+        f"Apply RoPE benchmark ({cfg['name']} rotary, Hq={Q_HEADS}, Hk={K_HEADS}, "
+        f"head_dim={head_dim}, rotary_dim={rotary_dim}, fp32 cos/sin)",
         props,
         results,
         "numel",
@@ -149,7 +178,17 @@ def main() -> None:
         "tinyops.apply_rope",
         "torch composite",
     )
-    print(f"wrote {DOC_DIR / 'benchmark.png'} and {DOC_DIR / 'benchmark_results.md'}")
+    print(f"wrote {DOC_DIR / cfg['plot_name']} and {DOC_DIR / cfg['results_name']}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", default="cuda:0")
+    args = parser.parse_args()
+    device = torch.device(args.device)
+    props = torch.cuda.get_device_properties(device)
+    for cfg in CONFIGS:
+        run_config(device, props, cfg)
 
 
 if __name__ == "__main__":
