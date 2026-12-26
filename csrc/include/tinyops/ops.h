@@ -99,6 +99,14 @@ std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tenso
                                       const std::string& activation);
 
 /*!
+ * \brief Sigmoid output gating: y = x * sigmoid(gate).
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param gate Contiguous tensor with the same shape, dtype and device as x.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor SigmoidGateMul(const torch::Tensor& x, const torch::Tensor& gate);
+
+/*!
  * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
  * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
  * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.

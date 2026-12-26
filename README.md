@@ -13,6 +13,7 @@
 | `gelu_tanh` | `gelu_tanh(x) -> y` | `y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gelu_tanh](docs/gelu_tanh/README.md) |
 | `gated_activation` | `gated_activation(x, activation="silu") -> y` | `gate, up = chunk(x, 2, -1); y = act(gate) * up`，`act ∈ {silu, gelu, gelu_tanh}` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gated_activation](docs/gated_activation/README.md) |
 | `silu_and_mul` | `silu_and_mul(gate, up) -> y` | `y = silu(gate) * up`（分离输入 SwiGLU） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/silu_and_mul](docs/silu_and_mul/README.md) |
+| `sigmoid_gate_mul` | `sigmoid_gate_mul(x, gate) -> y` | `y = x * sigmoid(gate)`（full attention 输出门控） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/sigmoid_gate_mul](docs/sigmoid_gate_mul/README.md) |
 | `rmsnorm` | `rmsnorm(x, weight, eps=1e-5) -> y` | `y = x * rsqrt(mean(x^2, dim=-1) + eps) * weight` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/rmsnorm](docs/rmsnorm/README.md) |
 | `gemma_rmsnorm` | `gemma_rmsnorm(x, weight, eps=1e-6) -> y` | `y = x * rsqrt(mean(x^2, dim=-1) + eps) * (1 + weight)` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/gemma_rmsnorm](docs/gemma_rmsnorm/README.md) |
 | `rmsnorm_silu_mul` | `rmsnorm_silu_mul(x, gate, weight, eps=1e-6) -> y` | `y = rmsnorm(x, weight, eps) * silu(gate)`（GatedRMSNorm） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/rmsnorm_silu_mul](docs/rmsnorm_silu_mul/README.md) |
@@ -30,6 +31,7 @@
 - `silu` / `gelu` / `gelu_tanh`：elementwise 算子，fp32 用 `float4`、fp16/bf16 用 `uint4`（8 元素）128-bit 向量化，尾部元素在 kernel 内标量处理；`gelu_tanh` 对应 `F.gelu(..., approximate="tanh")`。
 - `gated_activation`：输入最后一维为 `2N`，按 `[gate, up]` 拆分；`act(gate)` 先舍入回输入 dtype 再与 `up` 相乘；一个 block 处理一行，block 大小随 `N` 自适应（32/64/128/256）。
 - `silu_and_mul`：分离输入版 SwiGLU（Qwen3 / Qwen3.5 的 `gate_proj` / `up_proj` 输出），`gate` / `up` 需同 shape、同 dtype、同设备；elementwise 128-bit 向量化，舍入边界与 `gated_activation` 一致。
+- `sigmoid_gate_mul`：Sigmoid 输出门控（Qwen3.5 full attention），`y = x * sigmoid(gate)`，`x` / `gate` 需同 shape、同 dtype、同设备；elementwise 128-bit 向量化，fp32 计算后一次性舍入回输入 dtype。
 - `rmsnorm` / `gemma_rmsnorm` / `layernorm`：对最后一维归一化，`x` 为 contiguous 张量 `(..., hidden)`，`weight`（`layernorm` 还有 `bias`）为 contiguous 1-D 张量 `(hidden,)`，与 `x` 同 dtype、同设备；归约与仿射在 fp32 下进行；一个 block 处理一行，block 大小随 `hidden` 自适应；`gemma_rmsnorm` 的缩放为 `(1 + weight)`；`layernorm` 采用 mean → var → affine 三趟算法。
 - `rmsnorm_silu_mul`：GatedRMSNorm（Qwen3.5 GDN 输出），`x` / `gate` 同 shape、`weight` 为 `(hidden,)`；两趟算法（sum_sq → `x * inv_rms * weight * silu(gate)`），fp32 计算后一次性舍入回输入 dtype。
 - `l2_norm`：对最后一维做 L2 归一化（Qwen3.5 GDN per-head q/k），两趟算法（`sum(x^2)` → `x * rsqrt(sum + eps)`），fp32 计算后一次性舍入回输入 dtype。
@@ -79,6 +81,9 @@ y = tinyops.l2_norm(x, eps=1e-6)
 mixed = torch.randn(2, 128, 8192, device="cuda", dtype=torch.bfloat16)
 conv_w = torch.randn(8192, 1, 4, device="cuda", dtype=torch.bfloat16)
 q, k, v = tinyops.causal_conv(mixed, conv_w, [2048, 2048, 4096], activation="silu")
+
+# Sigmoid 输出门控（Qwen3.5 full attention）
+y = tinyops.sigmoid_gate_mul(x, gate)
 
 # AdaRMSNorm（modulation 最后一维为 3 * hidden：[scale | shift | gate]）
 modulation = torch.randn(1, 3 * 1024, device="cuda", dtype=torch.bfloat16)
@@ -183,7 +188,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 1284 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + silu_and_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + adarmsnorm 67 + apply_rope 126 + embedding 132），覆盖：
+当前共 1363 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + adarmsnorm 67 + apply_rope 126 + embedding 132），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -210,6 +215,7 @@ tinyops/
     ├── gelu_tanh/
     ├── gated_activation/
     ├── silu_and_mul/
+    ├── sigmoid_gate_mul/
     ├── layernorm/
     ├── gemma_rmsnorm/
     ├── rmsnorm_silu_mul/

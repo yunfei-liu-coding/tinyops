@@ -14,6 +14,7 @@ from .ops import (
     layernorm,
     rmsnorm,
     rmsnorm_silu_mul,
+    sigmoid_gate_mul,
     silu,
     silu_and_mul,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "layernorm",
     "rmsnorm",
     "rmsnorm_silu_mul",
+    "sigmoid_gate_mul",
     "silu",
     "silu_and_mul",
 ]

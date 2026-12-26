@@ -13,6 +13,7 @@ from .l2_norm import l2_norm
 from .layernorm import layernorm
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
+from .sigmoid_gate_mul import sigmoid_gate_mul
 from .silu import silu
 from .silu_and_mul import silu_and_mul
 
@@ -29,6 +30,7 @@ __all__ = [
     "layernorm",
     "rmsnorm",
     "rmsnorm_silu_mul",
+    "sigmoid_gate_mul",
     "silu",
     "silu_and_mul",
 ]
