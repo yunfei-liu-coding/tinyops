@@ -8,6 +8,7 @@ from .gated_activation import gated_activation
 from .gelu import gelu
 from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
+from .l2_norm import l2_norm
 from .layernorm import layernorm
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
@@ -22,6 +23,7 @@ __all__ = [
     "gelu",
     "gelu_tanh",
     "gemma_rmsnorm",
+    "l2_norm",
     "layernorm",
     "rmsnorm",
     "rmsnorm_silu_mul",

@@ -75,6 +75,15 @@ torch::Tensor RmsNormSiluMul(const torch::Tensor& x, const torch::Tensor& gate,
                              const torch::Tensor& weight, double eps);
 
 /*!
+ * \brief L2 normalization over the last dimension (per-head, e.g. Qwen3.5 GDN q/k):
+ *   y = x * rsqrt(sum(x^2, dim=-1) + eps)
+ * \param x Contiguous tensor (..., D) on CPU or CUDA (float32/float16/bfloat16).
+ * \param eps Small constant added to the sum of squares before rsqrt.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor L2Norm(const torch::Tensor& x, double eps);
+
+/*!
  * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
  * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
  * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.

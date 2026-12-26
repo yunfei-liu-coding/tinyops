@@ -21,6 +21,8 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("embedding(Tensor weight, Tensor indices) -> Tensor");
   // Gated RMSNorm: y = rmsnorm(x, weight, eps) * silu(gate)
   m.def("rmsnorm_silu_mul(Tensor x, Tensor gate, Tensor weight, float eps) -> Tensor");
+  // L2 normalization over the last dim: y = x * rsqrt(sum(x^2) + eps)
+  m.def("l2_norm(Tensor x, float eps) -> Tensor");
   // RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
   // Gemma RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1 + weight)
@@ -41,6 +43,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
+  m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);
@@ -56,6 +59,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
+  m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);
