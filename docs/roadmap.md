@@ -52,7 +52,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | RoPE（全 `head_dim`、预计算 cos/sin） | `apply_rope` | ✅ Qwen3 文本 / Qwen3-VL 文本 / 视觉 2D RoPE 可直接复用 |
 | RoPE（partial rotary） | `apply_rope` | ⚠️ Qwen3.5 仅旋转前 `rotary_dim=64` 通道，需扩展 `rotary_dim` 参数（尾部通道透传） |
 | M-RoPE cos/sin 生成 | — | ❌ 可先用 PyTorch eager 生成（非热点），后续可选 `mrope_cos_sin` kernel |
-| Embedding lookup / 视觉 token 注入 | — | ❌ 需 `embedding`（含 `masked_embedding_lookup` / `masked_scatter` 融合） |
+| Embedding lookup / 视觉 token 注入 | `embedding` | ✅ 查表已实现；视觉 token 注入（`masked_embedding_lookup` / `masked_scatter`）待 P1 |
 | LM head / 线性层 | — | ❌ 需 GEMM / Linear（bf16/fp16 Tensor Core） |
 | Attention（causal GQA prefill/decode、视觉 varlen） | — | ❌ 需 Attention 算子族 |
 | GatedRMSNorm | — | ❌ 需 `rmsnorm_silu_mul`：`rmsnorm(x, weight, eps) * silu(gate)` |
@@ -72,7 +72,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 
 1. ✅ `gelu_tanh`（已实现）——Qwen3 / Qwen3.5 视觉 MLP 与 merger。
 2. ✅ `silu_and_mul(gate, up)`（已实现，分离输入 SwiGLU）——Qwen3 / Qwen3.5 SwiGLU。
-3. `embedding`（vocab lookup；可选融合 mask 的 `masked_embedding_lookup`）。
+3. ✅ `embedding`（已实现，vocab lookup，支持 int32/int64 索引）；`masked_embedding_lookup` 可选融合 mask 留待 P1。
 4. `apply_rope` 扩展：支持 `rotary_dim < head_dim` 的 partial rotary（Qwen3.5），并兼容 3-D M-RoPE 预计算 cos/sin。
 5. `rmsnorm_silu_mul`（GatedRMSNorm，`rmsnorm(x, weight, eps) * silu(gate)`）——Qwen3.5 GDN 输出。
 6. `l2_norm`（per-head L2 normalize，`eps=1e-6`）——Qwen3.5 GDN q/k。

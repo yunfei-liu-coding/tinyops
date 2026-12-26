@@ -4,6 +4,7 @@ from __future__ import annotations
 from .ops import (
     adarmsnorm,
     apply_rope,
+    embedding,
     gated_activation,
     gelu,
     gelu_tanh,
@@ -17,6 +18,7 @@ from .ops import (
 __all__ = [
     "adarmsnorm",
     "apply_rope",
+    "embedding",
     "gated_activation",
     "gelu",
     "gelu_tanh",

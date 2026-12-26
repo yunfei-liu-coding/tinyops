@@ -17,6 +17,8 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("gated_activation(Tensor x, str activation) -> Tensor");
   // Separate-input SwiGLU: y = silu(gate) * up
   m.def("silu_and_mul(Tensor gate, Tensor up) -> Tensor");
+  // Embedding lookup: out[..., :] = weight[indices[..., :], :]
+  m.def("embedding(Tensor weight, Tensor indices) -> Tensor");
   // RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
   // Gemma RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1 + weight)
@@ -35,6 +37,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("gelu_tanh", &tinyops::GeluTanh);
   m.impl("gated_activation", &tinyops::GatedActivation);
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
+  m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);
@@ -48,6 +51,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("gelu_tanh", &tinyops::GeluTanh);
   m.impl("gated_activation", &tinyops::GatedActivation);
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
+  m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);

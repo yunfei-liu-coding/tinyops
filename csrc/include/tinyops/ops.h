@@ -52,6 +52,17 @@ torch::Tensor GatedActivation(const torch::Tensor& x, const std::string& activat
 torch::Tensor SiluAndMul(const torch::Tensor& gate, const torch::Tensor& up);
 
 /*!
+ * \brief Embedding lookup: out[i, :] = weight[indices[i], :].
+ * \param weight Contiguous 2-D tensor (vocab, hidden) on CPU or CUDA
+ *        (float32/float16/bfloat16).
+ * \param indices Contiguous int32/int64 tensor of any shape on the same device; every
+ *        value must be in [0, vocab).
+ * \return A newly allocated tensor of shape indices.shape + (hidden,) with weight's
+ *         dtype and device.
+ */
+torch::Tensor Embedding(const torch::Tensor& weight, const torch::Tensor& indices);
+
+/*!
  * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
  * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
  * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.

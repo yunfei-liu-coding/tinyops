@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .adarmsnorm import adarmsnorm
 from .apply_rope import apply_rope
+from .embedding import embedding
 from .gated_activation import gated_activation
 from .gelu import gelu
 from .gelu_tanh import gelu_tanh
@@ -15,6 +16,7 @@ from .silu_and_mul import silu_and_mul
 __all__ = [
     "adarmsnorm",
     "apply_rope",
+    "embedding",
     "gated_activation",
     "gelu",
     "gelu_tanh",
