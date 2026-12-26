@@ -1,6 +1,6 @@
 # tinyops
 
-一个小型算子库：手写 C++/CUDA kernel，通过 PyTorch 自定义算子接口（`TORCH_LIBRARY`）注册并暴露为 `tinyops.<op>` / `torch.ops.tinyops.<op>`，不依赖 tvm-ffi。
+一个小型算子库：手写 C++/CUDA kernel，通过 PyTorch 自定义算子接口（`TORCH_LIBRARY`）注册并暴露为 `tinyops.<op>` / `torch.ops.tinyops.<op>`。
 
 ## 算子列表
 
@@ -27,78 +27,7 @@
 - `adarmsnorm`：`modulation` 为 contiguous `(..., 3 * hidden)`，最后一维依次为 `[scale | shift | gate]`；调制行按连续分组广播到 `x` 的行（`rows / mod_rows`），`gate` 输出 shape 为 `modulation.shape[:-1] + (hidden,)`。
 - `apply_rope`：`q` / `k` 为 contiguous `(..., Hq/Hk, D)`（`D` 为偶数，允许 GQA 不同 head 数），`cos` / `sin` 为 contiguous `q.shape[:-2] + (D,)` 且两半重复；旋转在 fp32 下计算，支持 fp32 cos/sin 配 bf16 q/k。
 
-### pi0.5 算子需求与实现优先级
-
-pi0.5（`lerobot/pi05_base`，bf16）由 PaliGemma（SigLIP 视觉编码器 + 18 层 Gemma LLM）+ action expert（18 层 Gemma，AdaRMSNorm）+ flow-matching 头组成。按其在模型中的位置与实现难度排序：
-
-| 优先级 | 算子 | pi0.5 使用位置 | 状态 |
-|---|---|---|---|
-| P0 | `silu` | flow-matching 时间 MLP（`Linear → SiLU → Linear → SiLU`） | ✅ 已实现 |
-| P0 | `gelu`（精确） | SigLIP MLP（`fc1 → GELU → fc2`）、PaliGemma/expert 门控 MLP 激活 | ✅ 已实现 |
-| P0 | `gated_activation`（`gelu`） | PaliGemma LLM + action expert 的 `gate_up_proj` 输出（`[gate, up]`）→ `down_proj` 之间 | ✅ 已实现 |
-| P0 | `layernorm`（weight+bias） | SigLIP 视觉编码器每层 `layer_norm1` / `layer_norm2` 与 `post_layernorm` | ✅ 已实现 |
-| P0 | `gemma_rmsnorm`（`1+w`） | PaliGemma LLM 每层 `input_layernorm` / `post_attention_layernorm` 与最终 `norm` | ✅ 已实现 |
-| P0 | `adarmsnorm` | action expert 18 层 ×2（attn / mlp 前）+ 最终 norm，调制来自 `dense(cond)` 或预计算表 | ✅ 已实现 |
-| P0 | `apply_rope` | PaliGemma LLM 与 expert 共享 RoPE（预计算 cos/sin，cache 为 fp32） | ✅ 已实现 |
-| P1 | Linear / GEMM | `qkv_proj`、`o_proj`、`gate_up_proj`、`down_proj`、`action_in_proj` / `action_out_proj`、`time_mlp`、`multi_modal_projector` | 待实现 |
-| P1 | `embedding` | PaliGemma `embed_tokens`（查表后乘 `sqrt(hidden)`） | 待实现 |
-| P1 | gated residual（`addcmul`） | action expert 每层两次 `torch.addcmul(residual, out, gate)` | 待实现 |
-| P1 | 时间嵌入 / flow update | sinusoidal 时间嵌入、`x_t + dt * v_t` | 待实现 |
-| P2 | Attention | PaliGemma prefix self-attn（paged KV cache/mask）+ expert joint attn | 待实现 |
-| P2 | Conv2d patch embedding | SigLIP 14×14 stride 14 patch embed + position embedding | 待实现 |
-
-P0 的 8 个逐元素 / 行归约算子已全部落地（本轮新增 6 个：`gelu`、`gated_activation`、`layernorm`、`gemma_rmsnorm`、`adarmsnorm`、`apply_rope`），覆盖了 pi0.5 除线性层、注意力、卷积与少量融合算子之外的全部归一化 / 激活 / RoPE 需求；P1、P2 作为后续实现重点。
-
-### 规划算子（参考 `D:/work2027/hpc-ops`）
-
-以下算子清单来自本地参考仓库 `D:/work2027/hpc-ops`（`hpc/` 目录的对外接口，面向 LLM 推理热路径，主要目标 SM90/SM100/SM120 + BF16/FP8），当前 `tinyops` 尚未实现，列出作为后续实现规划：
-
-| 类别 | 算子 / 入口（hpc-ops） | 说明 | 精度 |
-|---|---|---|---|
-| Activation | `act_mul_and_quant`、`masked_act_mul_and_quant`、`masked_act_mul_and_blockwise_quant` | 对 gate_up 投影做「激活 + 相乘 + 量化」融合，支持按 expert mask | BF16 / FP8 |
-| Activation | `scaled_fp8_quant` | 带 per-tensor scale 的 FP8 量化 | FP8 |
-| Normalization | `fused_rmsnorm_with_scale` | RMSNorm + 缩放融合，输出 fp8_e4m3（含 MoE 变体） | BF16 / FP8 |
-| RoPE | `rope_norm_store_kv`、`rope_norm_store_kv_fp8` | RoPE + 可选 QK RMSNorm + 写入 paged KV cache（BF16 / FP8） | BF16 / FP8 |
-| TopK | `topk` | 变长 FP32 行的精确 Top-K 索引 | FP32 |
-| Sampler | `fused_sampler` | 2-kernel 融合采样：repetition penalty、temperature、Top-K、Top-P、Softmax、随机采样 | BF16 / FP32 |
-| Attention | `attention_prefill_bf16` | 变长 prefill attention | BF16 |
-| Attention | `attention_with_kvcache_prefill_bf16`、`attention_with_kvcache_prefill_fp8` | 带 paged KV cache 的 prefill attention | BF16 / FP8 |
-| Attention | `attention_with_kvcache_blocksparse_prefill_fp8` | 块稀疏（block-sparse）paged FP8 KV prefill attention | FP8 |
-| Attention | `attention_decode_bf16`、`attention_decode_fp8`、`assign_attention_decode_task` | decode attention（split-k + 动态任务调度） | BF16 / FP8 |
-| GEMM | `gemm_bf16xfp32` | BF16 x FP32 GEMM（FP32 权重拆成两个 BF16 走 Tensor Core） | BF16 x FP32 |
-| GEMM | `gated_mla_gemm` | gated GEMM：`y = atten_output * sigmoid(x @ weight.T)`（SM100） | BF16 |
-| Grouped GEMM | `group_gemm_pertensor_fp8`、`group_gemm_blockwise_fp8`、`group_gemm_fp8`、`reformat_x_scale` | 专家分组 GEMM（per-tensor / blockwise FP8）及 scale 重排 | FP8 |
-| Fused MoE | `count_and_gather`、`reduce` | MoE token 按专家分配排序聚合与加权归约 | BF16 / FP8 |
-| Fused MoE | `fuse_moe`、`fuse_moe_pertensor_fp8`、`fuse_moe_blockwise_fp8`、`fuse_moe_blockwise`、`fuse_moe_mxfp8` | 融合 MoE 流水线：routing + gate-up GEMM + 激活量化 + down GEMM + top-k 归约 | BF16 / FP8 / MXFP8 |
-| Communication | `fuse_allreduce_rmsnorm_high_throughput`、`fuse_allreduce_rmsnorm_low_latency` | AllReduce + Residual Add + RMSNorm 融合（高吞吐 multicast / 低延迟 Lamport P2P） | BF16 |
-| Stem | `stem_paged_kv`、`stem_oam_prep_paged_kv`、`stem_oam_prep_varlen_q`、`stem_oam_gemm`、`stem_tpd` | 稀疏 attention 的 block mask 生成：OAM GEMM + top-k policy denoising | FP8 |
-| iHC | `fuse_ihc_pre`、`fuse_ihc_post`、`fuse_ihc_head`、`fuse_ihc_post_pre` | 独立 Hyper-Connections（iHC）pre / post / head 融合块 | BF16 |
-
-### 规划算子（参考 `D:/work2027/phyai`）
-
-以下算子清单来自本地参考仓库 `D:/work2027/phyai`（`phyai/src/phyai/kernel/ops/` 的算子注册表与 `phyai-kernel/phyai_kernel/{triton,cuda,iluvatar}` 的 kernel 实现，面向 Physical AI 低延迟推理，支持 NVIDIA / AMD / MetaX / Iluvatar 等多后端）。其中 `rmsnorm`、`gemma_rmsnorm`、`layernorm`、`adarmsnorm`、`gated_activation`（`silu` / `gelu` / `gelu_tanh`）与 `apply_rope`（预计算 cos/sin 路径）已在上方「已实现算子」中落地，下表保留尚未实现的部分：
-
-| 类别 | 算子 / 入口（phyai） | 说明 | 精度 |
-|---|---|---|---|
-| Normalization | `rmsnorm_hf`、`rmsnorm_cast_affine`、`fused_add_rmsnorm`、`gemma_fused_add_rmsnorm` | RMSNorm 其余变体：HuggingFace 舍入语义、归一化后先 cast 再仿射、residual add 融合（in-place） | BF16 / FP16 / FP32 |
-| Normalization | `layernorm_gated_residual`、`layernorm_modulate` | LayerNorm 与残差门控 / 调制融合 | BF16 / FP16 / FP32 |
-| Normalization | `lingbot_rmsnorm`、`lingbot_layernorm`、`lingbot_adarmsnorm`、`channel_l2_norm` | LingBot 系列归一化、channel L2 归一化 | BF16 / FP16 / FP32 |
-| Normalization / Activation | `rmsnorm_silu_mul` | `RMSNorm(x) * SiLU(gate)` 融合 | BF16 / FP16 / FP32 |
-| Activation | `silu_and_mul`、`gelu_and_mul`、`gelu_tanh_and_mul`、`situ_and_mul` | 其余门控激活变体（SiTU 等），`gated_activation` 已覆盖 SwiGLU / GeGLU / tanh-GeGLU | BF16 / FP16 |
-| Activation | `t5_gelu` | Wan/T5 的 tanh GELU（逐步低精度舍入语义） | FP16 / BF16 |
-| Modulation | `modulate`、`layernorm_modulate` | `x * (1 + scale) + shift` 调制与调制 LayerNorm | BF16 / FP16 / FP32 |
-| Embedding | `embedding` / `masked_embedding_lookup` | 融合 mask 的 vocab-parallel embedding lookup | BF16 / FP16 / FP32 |
-| RoPE | `rope` / `rope_cached` | 按 positions 从 cache 取 cos/sin 并旋转（`apply_rope` 已覆盖预计算表路径） | BF16 / FP16（部分 FP32） |
-| RoPE / Norm | `qk_rmsnorm_rope` | Q/K RMSNorm + RoPE 融合 | BF16 / FP16 / FP32 |
-| Attention | `attention`、`attention_paged`、`batch_prefill_paged`、`batch_prefill_ragged`、`batch_prefill_padded` | FMHA：paged KV cache、cacheless ragged / padded prefill 与 decode | BF16 / FP16 / FP8 |
-| Conv | `causal_conv` / `causal_conv1d_silu_split_qkv` | depthwise causal Conv1d + SiLU + QKV 切分融合 | BF16 / FP16 |
-| GDN | `attention_gdn` / `fused_recurrent_gated_delta_rule` / `chunk_gated_delta_rule` / `chunk_gated_delta_rule_triton` | Gated DeltaNet：recurrent decode 与 chunk prefill | BF16 / FP16 |
-| GEMM | `gemm` / `bf16_linear` / `linear_kpad32` | 通用 GEMM、BF16 线性层、K 方向 pad 到 32 的 GEMM | BF16 / FP16 |
-| GEMM / MLP（SM110） | `Gemm`、`GemmBlackwellFP16`、`DenseMLPFusion`（`gated_table`、`prefix_gated`、`vision_gelu`） | Blackwell SM110 CUDA GEMM、专家 GEMM、Dense MLP 融合 | BF16 / FP16 |
-| MoE | `moe` / `fused_moe` | 融合 SwiGLU 专家 MoE（ixmm group GEMM） | BF16 / FP16 |
-| Dense MLP | `dense_mlp` | Dense MLP 融合（gate-up GEMM + 激活 + down） | BF16 / FP16 |
-| KV Cache | `create_paged_kv_indices` | 生成 flashinfer 的 `paged_kv_indices` 页表 | int32 |
-| Gather | `humanwam_goal_gather` | HumanWAM-Goal 张量 gather 辅助 kernel | FP16 / BF16 |
+更多算子规划（pi0.5 实现优先级、`hpc-ops` / `phyai` 参考算子清单）见 [docs/roadmap.md](docs/roadmap.md)。
 
 ## 使用示例
 
@@ -238,8 +167,9 @@ tinyops/
 │   ├── _ext.py            # 编译加载扩展（ninja 增量构建、平台/架构适配）
 │   └── ops/               # Python 封装
 ├── tests/                 # pytest 测试
-└── docs/                  # 每个算子一个目录：设计思路、benchmark 脚本/图表/结果
+└── docs/                  # 算子文档与规划
     ├── _bench_common.py   # benchmark 共享工具（计时/峰值带宽/绘图/结果表）
+    ├── roadmap.md         # pi0.5 算子优先级与 hpc-ops / phyai 规划算子清单
     ├── silu/
     ├── rmsnorm/
     ├── gelu/
