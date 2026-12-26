@@ -8,6 +8,7 @@ from .attention_gdn import attention_gdn
 from .attention_prefill import attention_prefill
 from .bilinear_pos_embed import bilinear_pos_embed
 from .causal_conv import causal_conv, causal_conv_decode
+from .cu_seqlens_from_grid import cu_seqlens_from_grid
 from .deepstack_add import deepstack_add
 from .embedding import embedding
 from .flow_update import flow_update
@@ -22,6 +23,7 @@ from .linear import linear
 from .masked_embedding_lookup import masked_embedding_lookup
 from .masked_scatter import masked_scatter
 from .mrope_cos_sin import mrope_cos_sin
+from .pack_rows import pack_rows, unpad
 from .patch_embed import patch_embed
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
@@ -29,6 +31,7 @@ from .sigmoid_gate_mul import sigmoid_gate_mul
 from .silu import silu
 from .silu_and_mul import silu_and_mul
 from .sinusoidal_time_embed import sinusoidal_time_embed
+from .vision_rope_cos_sin import vision_rope_cos_sin
 
 __all__ = [
     "adarmsnorm",
@@ -39,6 +42,7 @@ __all__ = [
     "bilinear_pos_embed",
     "causal_conv",
     "causal_conv_decode",
+    "cu_seqlens_from_grid",
     "deepstack_add",
     "embedding",
     "flow_update",
@@ -53,6 +57,7 @@ __all__ = [
     "masked_embedding_lookup",
     "masked_scatter",
     "mrope_cos_sin",
+    "pack_rows",
     "patch_embed",
     "rmsnorm",
     "rmsnorm_silu_mul",
@@ -60,4 +65,6 @@ __all__ = [
     "silu",
     "silu_and_mul",
     "sinusoidal_time_embed",
+    "unpad",
+    "vision_rope_cos_sin",
 ]

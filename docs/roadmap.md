@@ -110,7 +110,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 ### 最小可用算子集合（按模型）
 
 - **Qwen3 文本（dense）**：`rmsnorm`、`apply_rope`、`gated_activation`（SwiGLU）、`embedding`、GEMM、Attention、`lm_head`。
-- **Qwen3-VL 增量**：M-RoPE cos/sin、`patch_embed`、`bilinear_pos_embed`、`layernorm`、`gelu_tanh`、视觉 2D RoPE（复用 `apply_rope`）、varlen attention、merger、`masked_scatter`、`deepstack_add`；完整算子清单与缺口见下文「Qwen3-VL 算子需求与规划」。
+- **Qwen3-VL 增量**：M-RoPE cos/sin、`patch_embed`、`bilinear_pos_embed`、`layernorm`、`gelu_tanh`、`vision_rope_cos_sin`（视觉 2D 轴向 RoPE cos/sin，配合 `apply_rope`）、varlen attention、merger、`masked_scatter`、`deepstack_add`、`pack_rows` / `unpad`、`cu_seqlens_from_grid`；完整算子清单与缺口见下文「Qwen3-VL 算子需求与规划」。
 - **Qwen3.5 增量**：`gemma_rmsnorm`、partial M-RoPE（扩展 `apply_rope`）、`sigmoid_gate_mul`、`rmsnorm_silu_mul`、`l2_norm`、`causal_conv`、GDN 核心（`attention_gdn`，已实现 recurrent 版）、`gated_residual`、原生 ViT 相关算子。
 - **MoE 变体增量**：`topk` router、token 重排、grouped GEMM / `fused_moe`。
 
@@ -124,7 +124,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 |---|---|---|---|
 | 视觉 patch embedding | Conv3d `(2,16,16)` kernel=stride → patch 展平 + Linear + bias（视频 T 帧） | `patch_embed` | ✅ 已实现 |
 | 视觉位置编码 | learned grid 四角双线性 gather + 加权求和 | `bilinear_pos_embed` | ✅ 已实现 |
-| 视觉 2-D 轴向 RoPE | `(row, col)` 位置 ids → cos/sin（轴向 2-D）；rotate-half 旋转 q/k | 旋转复用 `apply_rope`；cos/sin 生成无对应 | ⚠️ 缺口：`vision_rope_cos_sin`（或扩展 `mrope_cos_sin`） |
+| 视觉 2-D 轴向 RoPE | `(row, col)` 位置 ids → cos/sin（轴向 2-D）；rotate-half 旋转 q/k | `vision_rope_cos_sin` + `apply_rope` | ✅ 已实现 |
 | 视觉 LayerNorm | `LayerNorm`（weight+bias，eps=1e-6） | `layernorm` | ✅ 已实现 |
 | 视觉 block-diagonal attention | 每帧独立窗口 varlen attention（`cu_seqlens` 分段，non-causal，16 heads，`head_dim=72`） | `attention_prefill`（ragged non-causal，`head_dim=72` 已支持） | ✅ 已实现 |
 | 视觉 MLP | `fc1 → gelu_tanh → fc2`（带 bias） | `linear` + `gelu_tanh` | ✅ 已实现 |
@@ -137,16 +137,16 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | 文本 causal GQA attention | padded/ragged prefill（`head_dim=128`）与 paged KV decode | `attention_prefill` / `attention_decode` | ✅ 已实现 |
 | 文本 SwiGLU MLP | `gate_proj` / `up_proj` / `down_proj` + SwiGLU | `linear` + `silu_and_mul`（或 `gated_activation`） | ✅ 已实现 |
 | 残差 / 输出 | residual add、LM head（`tie_word_embeddings=False`） | 逐元素 add、`linear` | ✅ 已实现 |
-| 变长打包 / 位置工具 | `get_vision_cu_seqlens`（grid_thw → 每帧 `cu_seqlens`）、`get_vision_position_ids`、`get_rope_index`（3-D 位置 ids）、`pack_rows`（valid token 打包/还原） | 目前为 host/Python 逻辑 | ⚠️ 可补小工具算子（`pack_rows` / `unpad` / `cu_seqlens_from_grid`） |
+| 变长打包 / 位置工具 | `get_vision_cu_seqlens`（grid_thw → 每帧 `cu_seqlens`）、`get_vision_position_ids`、`get_rope_index`（3-D 位置 ids）、`pack_rows`（valid token 打包/还原） | `pack_rows` / `unpad` + `cu_seqlens_from_grid` | ✅ 已实现（`get_vision_position_ids` / `get_rope_index` 位置 ids 构造仍为 host/Python 逻辑） |
 | 图像/视频前处理 | resize / normalize / temporal patch 拼接 / patchify | — | 不属于算子内核，保留在推理前端 |
 
 ### 实施优先级
 
-**P0：跑通 Qwen3-VL 必需（当前缺口）**
+**P0：跑通 Qwen3-VL 必需（已全部完成）**
 
 1. ✅ `attention_prefill` 已支持视觉 `head_dim=72`（Qwen3-VL 视觉塔 `1152 / 16 = 72`；fp16/bf16 Tensor Core 路径将 D 零填充到 80 后按 16-k chunk 执行，fp32 SIMT 路径按 `ceil(D/32)=3` 边界保护读写）。
-2. 新增视觉 2-D 轴向 RoPE cos/sin 生成（`vision_rope_cos_sin(position_ids, inv_freq)`，输出 `(N, head_dim)` 半重复 cos/sin，兼容 `apply_rope`），或扩展 `mrope_cos_sin` 支持 `(row, col)` 2-D 位置与 `theta` 参数。
-3. 变长打包工具：`pack_rows` / `unpad`（按 `cu_seqlens` 或 mask 打包 valid token 并还原），以及 `grid_thw → 每帧 cu_seqlens` 的轻量 helper；如接受 Python 实现可降级为可选。
+2. ✅ 新增视觉 2-D 轴向 RoPE cos/sin 生成 `vision_rope_cos_sin(position_ids, inv_freq, attention_scaling=1.0)`：`position_ids (N, 2)`（row, col）、`inv_freq (head_dim/4,)`，输出 `(N, head_dim)` fp32 半重复 cos/sin（`head_dim = 4 * len(inv_freq)`，Qwen3-VL 为 72），可直接送入 `apply_rope`。
+3. ✅ 变长打包工具：`pack_rows(x, mask) -> (packed, index, cu_seqlens)` 与 `unpad(packed, index, padded_shape)`（任意 dtype 按字节拷贝，`uint4` 向量化）；`cu_seqlens_from_grid(grid_thw)` 由 `(t, h, w)` 网格生成每帧 `cu_seqlens`。`get_vision_position_ids` / `get_rope_index` 等位置 ids 构造保留在 host/Python 侧。
 
 **P1：性能与融合（可选，参考 flashinfer / sglang）**
 

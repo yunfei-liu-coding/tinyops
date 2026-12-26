@@ -308,6 +308,43 @@ def _case_silu_and_mul(device):
     return run
 
 
+def _case_cu_seqlens_from_grid(device):
+    def run(stream):
+        grid = torch.tensor([[1, 2, 2], [2, 2, 3]], dtype=torch.int32, device=device)
+        return tinyops.cu_seqlens_from_grid(grid, stream=stream)
+    return run
+
+
+def _case_pack_rows(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 6, 16, device=device, dtype=torch.bfloat16)
+        mask = torch.tensor(
+            [[False, True, True, False, True, False], [True, False, True, True, False, False]],
+            device=device,
+        )
+        return tinyops.pack_rows(x, mask, stream=stream)
+    return run
+
+
+def _case_unpad(device):
+    def run(stream):
+        torch.manual_seed(0)
+        packed = torch.randn(5, 16, device=device, dtype=torch.bfloat16)
+        index = torch.tensor([1, 2, 4, 6, 9], device=device)
+        return tinyops.unpad(packed, index, (2, 6), stream=stream)
+    return run
+
+
+def _case_vision_rope_cos_sin(device):
+    def run(stream):
+        torch.manual_seed(0)
+        pos = torch.randint(0, 12, (8, 2), device=device)
+        inv = 1.0 / (10000 ** (torch.arange(0, 36, 2, device=device, dtype=torch.float32) / 36))
+        return tinyops.vision_rope_cos_sin(pos, inv, stream=stream)
+    return run
+
+
 CASES = {
     "adarmsnorm": _case_adarmsnorm,
     "apply_rope": _case_apply_rope,
@@ -318,6 +355,7 @@ CASES = {
     "causal_conv": _case_causal_conv,
     "causal_conv_decode": _case_causal_conv_decode,
     "causal_conv_ragged": _case_causal_conv_ragged,
+    "cu_seqlens_from_grid": _case_cu_seqlens_from_grid,
     "deepstack_add": _case_deepstack_add,
     "embedding": _case_embedding,
     "flow_update": _case_flow_update,
@@ -332,6 +370,7 @@ CASES = {
     "masked_embedding_lookup": _case_masked_embedding_lookup,
     "masked_scatter": _case_masked_scatter,
     "mrope_cos_sin": _case_mrope_cos_sin,
+    "pack_rows": _case_pack_rows,
     "patch_embed": _case_patch_embed,
     "rmsnorm": _case_rmsnorm,
     "rmsnorm_silu_mul": _case_rmsnorm_silu_mul,
@@ -339,6 +378,8 @@ CASES = {
     "silu": _case_silu,
     "sinusoidal_time_embed": _case_sinusoidal_time_embed,
     "silu_and_mul": _case_silu_and_mul,
+    "unpad": _case_unpad,
+    "vision_rope_cos_sin": _case_vision_rope_cos_sin,
 }
 
 

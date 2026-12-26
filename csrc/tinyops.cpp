@@ -65,6 +65,14 @@ TORCH_LIBRARY(tinyops, m) {
   // Interleaved 3-D M-RoPE cos/sin generation
   m.def("mrope_cos_sin(Tensor position_ids, Tensor inv_freq, int[] mrope_section, "
         "float attention_scaling) -> (Tensor, Tensor)");
+  // Axial 2-D vision RoPE cos/sin generation
+  m.def("vision_rope_cos_sin(Tensor position_ids, Tensor inv_freq, float attention_scaling) "
+        "-> (Tensor, Tensor)");
+  // Varlen row packing / restoring
+  m.def("pack_rows(Tensor x, Tensor mask) -> (Tensor, Tensor, Tensor)");
+  m.def("unpad(Tensor packed, Tensor index, int[] padded_shape) -> Tensor");
+  // Per-frame cu_seqlens from a (t, h, w) patch grid
+  m.def("cu_seqlens_from_grid(Tensor grid_thw) -> Tensor");
   // Paged-KV GQA decode attention (split-K, CUDA Graph compatible)
   m.def("attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, "
         "Tensor seq_lens, float sm_scale) -> Tensor");
@@ -104,6 +112,10 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("masked_scatter", &tinyops::MaskedScatter);
   m.impl("deepstack_add", &tinyops::DeepstackAdd);
   m.impl("mrope_cos_sin", &tinyops::MropeCosSin);
+  m.impl("vision_rope_cos_sin", &tinyops::VisionRopeCosSin);
+  m.impl("pack_rows", &tinyops::PackRows);
+  m.impl("unpad", &tinyops::Unpad);
+  m.impl("cu_seqlens_from_grid", &tinyops::CuSeqlensFromGrid);
   m.impl("attention_decode", &tinyops::AttentionDecode);
   m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
   m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);
@@ -136,6 +148,10 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("masked_scatter", &tinyops::MaskedScatter);
   m.impl("deepstack_add", &tinyops::DeepstackAdd);
   m.impl("mrope_cos_sin", &tinyops::MropeCosSin);
+  m.impl("vision_rope_cos_sin", &tinyops::VisionRopeCosSin);
+  m.impl("pack_rows", &tinyops::PackRows);
+  m.impl("unpad", &tinyops::Unpad);
+  m.impl("cu_seqlens_from_grid", &tinyops::CuSeqlensFromGrid);
   m.impl("attention_decode", &tinyops::AttentionDecode);
   m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
   m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);

@@ -34,6 +34,10 @@
 | `masked_scatter` | `masked_scatter(input, mask, source) -> y` | 按行掩码把 `source` 连续行注入 `input`（等价逐行 `masked_scatter`，视觉 token 注入） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/masked_scatter](docs/masked_scatter/README.md) |
 | `deepstack_add` | `deepstack_add(hidden_states, mask, visual_embeds, inplace=False) -> y` | `hidden_states[mask] += visual_embeds`（DeepStack 特征注入视觉 token 位置） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/deepstack_add](docs/deepstack_add/README.md) |
 | `mrope_cos_sin` | `mrope_cos_sin(position_ids, inv_freq, mrope_section, attention_scaling=1.0) -> (cos, sin)` | 3-D interleaved M-RoPE cos/sin（stride-3 交织 t/h/w，半重复布局，fp32 输出） | 输入位置 int32/int64，输出 float32 | CPU / CUDA | ✅ | [docs/mrope_cos_sin](docs/mrope_cos_sin/README.md) |
+| `vision_rope_cos_sin` | `vision_rope_cos_sin(position_ids, inv_freq, attention_scaling=1.0) -> (cos, sin)` | 视觉塔轴向 2-D RoPE cos/sin（`(row, col)` 双轴频率拼接 + rotate-half 半重复，`head_dim = 4 * len(inv_freq)`，fp32 输出） | 输入位置 int32/int64，输出 float32 | CPU / CUDA | ✅ | [docs/vision_rope_cos_sin](docs/vision_rope_cos_sin/README.md) |
+| `pack_rows` | `pack_rows(x, mask) -> (packed, index, cu_seqlens)` | 变长行打包：按 `(B, S)` bool mask 把 `(B, S, ...)` 的有效行按行主序压缩为 `(N_kept, ...)`，返回 int64 扁平行号 `index` 与 int32 `cu_seqlens`（每 batch 行有效数前缀和） | 任意 dtype（按字节拷贝） | CPU / CUDA | ✅ | [docs/pack_rows](docs/pack_rows/README.md) |
+| `unpad` | `unpad(packed, index, padded_shape) -> padded` | `pack_rows` 的逆操作：把 packed 行 scatter 回全零 padded 张量（形状 `padded_shape + packed.shape[1:]`），未选中行保持 0 | 任意 dtype（按字节拷贝） | CPU / CUDA | ✅ | [docs/pack_rows](docs/pack_rows/README.md) |
+| `cu_seqlens_from_grid` | `cu_seqlens_from_grid(grid_thw) -> cu_seqlens` | 视觉 patch 网格 `(num_images, 3)` 的 `(t, h, w)` → 每帧 `cu_seqlens`（int32，长度 `sum(t)+1`，供视觉 block-diagonal attention） | 输入网格 int32/int64，输出 int32 | CPU / CUDA | ✅ | [docs/cu_seqlens_from_grid](docs/cu_seqlens_from_grid/README.md) |
 | `masked_embedding_lookup` | `masked_embedding_lookup(weight, indices, mask, source) -> y` | 融合 embedding 查表 + 视觉 token 注入：`out[r] = source[k] if mask[r] else weight[indices[r]]`（等价 `masked_scatter(embedding(...), mask, source)`，单趟完成） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/masked_embedding_lookup](docs/masked_embedding_lookup/README.md) |
 | `sinusoidal_time_embed` | `sinusoidal_time_embed(time, dimension, *, min_period=4e-3, max_period=4.0) -> emb` | pi0.5 flow-matching 时间嵌入：`[sin(ω_k t), cos(ω_k t)]`，`ω_k = 2π / (min_period * (max_period/min_period)^(k/(dim/2-1)))` | float32 / float16 / bfloat16（fp32 计算后 cast） | CPU / CUDA | ✅ | [docs/sinusoidal_time_embed](docs/sinusoidal_time_embed/README.md) |
 | `flow_update` | `flow_update(x, v, dt) -> y` | `y = x + dt * v`（pi0.5 flow-matching Euler 步，fp32 计算后单次舍入） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/flow_update](docs/flow_update/README.md) |
@@ -65,6 +69,9 @@
 - `bilinear_pos_embed`：`pos_weight (num_pos, hidden)` + `indices (4, N)`（int32/int64）+ `weights (4, N)` 浮点 → `(N, hidden)`；fp32 加权累加、单次舍入；每 block 处理一行（block 大小随 hidden 自适应），`weights` 非 fp32 时内部转 fp32；索引不做逐元素越界检查。
 - `masked_scatter` / `deepstack_add`：按行掩码注入视觉 token / DeepStack 特征；`mask` 为 bool，支持逐行形状 `(...,)` 或行内常量全量形状 `(..., H)`（取每行首元素）；`source` / `visual_embeds` 为 `(num_selected, H)`；CUDA 两阶段（单 block 前缀和算源行号 + 每行一个 block 拷贝/加法，`masked_scatter` 对齐时用 `uint4` 128-bit 拷贝）；`deepstack_add` 默认 out-of-place（一次写出），`inplace=True` 原地更新并返回输入；CUDA 上不检查 source 行数是否足够（避免 host 同步），CPU 路径检查报错。
 - `mrope_cos_sin`：`position_ids (3, B, S)` 或 `(B, S)`（int32/int64）、`inv_freq (rotary_dim/2,)`、`mrope_section (t, h, w)`（和为 `rotary_dim/2`）；temporal 填满槽位，height/width 按 stride 3 覆盖对应槽位，输出 `(cos, sin)` 各 `(B, S, rotary_dim)` fp32（半重复布局），可直接配 `apply_rope`（支持 partial rotary）；`attention_scaling` 同时乘入 cos/sin。
+- `vision_rope_cos_sin`：Qwen3-VL 视觉塔轴向 2-D RoPE；`position_ids (N, 2)`（int32/int64，第 0 列 row、第 1 列 col）、`inv_freq (head_dim/4,)`（两轴共享），`freqs = cat([row_pos * inv_freq, col_pos * inv_freq])` 后 rotate-half 半重复到 `head_dim = 4 * len(inv_freq)`（`head_dim=72` 时 `inv_freq` 长 18），输出 `(cos, sin)` 各 `(N, head_dim)` fp32，可直接配 `apply_rope`；`attention_scaling` 同时乘入 cos/sin。
+- `pack_rows` / `unpad`：变长打包与还原（对齐 phyai `pack_rows`）；`x (B, S, ...)` 任意 dtype 按行原始字节拷贝（CUDA 行 16 字节对齐时 `uint4` 128-bit 向量拷贝），`mask (B, S)` bool；输出 `packed (N_kept, ...)`、`index (N_kept,)` int64 扁平行号 `b*S+s`、`cu_seqlens (B+1,)` int32（可直接喂 `attention_prefill` ragged）；`unpad(packed, index, padded_shape)` 输出全零 padded 张量并 scatter 有效行；`N_kept` 依赖 mask 数据，`pack_rows` CUDA 需一次 host 同步（同 `nonzero`，不兼容 CUDA Graph），`unpad` 形状固定、兼容 CUDA Graph；CUDA `unpad` 不检查 index 越界，CPU 检查。
+- `cu_seqlens_from_grid`：`grid_thw (num_images, 3)`（int32/int64，每行 `(t, h, w)`）→ int32 `(sum(t)+1,)` 每帧边界（`[0, h0*w0, ...]`，同 phyai `get_vision_cu_seqlens`）；输出长度依赖数据，CUDA 输入一次 host 同步（控制路径 helper）。
 
 更多算子规划（pi0.5 实现优先级、`hpc-ops` / `phyai` 参考算子清单）见 [docs/roadmap.md](docs/roadmap.md)。
 
@@ -202,6 +209,25 @@ pos_ids = torch.randint(0, 4096, (3, 1, 512), device="cuda")  # (t, h, w) positi
 inv_freq = 1.0 / (10000 ** (torch.arange(0, 128, 2, device="cuda", dtype=torch.float32) / 128))
 cos, sin = tinyops.mrope_cos_sin(pos_ids, inv_freq, [24, 20, 20])  # -> (1, 512, 128) fp32
 
+# Qwen3-VL 视觉塔轴向 2-D RoPE（head_dim=72，每个 patch 的 (row, col) 位置）
+v_pos = torch.stack(
+    [torch.randint(0, 32, (1024,), device="cuda"), torch.randint(0, 32, (1024,), device="cuda")],
+    dim=-1,
+)
+v_inv = 1.0 / (10000 ** (torch.arange(0, 36, 2, device="cuda", dtype=torch.float32) / 36))
+v_cos, v_sin = tinyops.vision_rope_cos_sin(v_pos, v_inv)  # -> (1024, 72) fp32
+
+# Qwen3-VL 视觉塔每帧 cu_seqlens + 文本侧 ragged 打包 / 还原
+grid_thw = torch.tensor([[1, 2, 2], [2, 2, 3]], device="cuda", dtype=torch.int32)
+cu_vision = tinyops.cu_seqlens_from_grid(grid_thw)  # -> [0, 4, 10, 16] int32
+x_pad = torch.randn(2, 8, 4096, device="cuda", dtype=torch.bfloat16)
+valid = torch.tensor(
+    [[False, True, True, True, False, True, True, True], [True, False, True, True, True, True, False, False]],
+    device="cuda",
+)
+packed, row_index, cu_text = tinyops.pack_rows(x_pad, valid)  # packed (11, 4096), cu_text int32 (3,)
+restored = tinyops.unpad(packed, row_index, (2, 8))  # invalid 行补 0
+
 # P1 补充：ragged / decode causal_conv、融合 embedding 注入、pi0.5 时间嵌入与 flow update
 conv_w = torch.randn(8192, 1, 4, device="cuda", dtype=torch.bfloat16)
 cu = torch.tensor([0, 300, 512], device="cuda", dtype=torch.int32)
@@ -313,7 +339,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 3432 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + stream 参数 35），覆盖：
+当前共 3567 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + stream 参数 39），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -359,6 +385,10 @@ tinyops/
 │   ├── masked_embedding_lookup/
 │   ├── sinusoidal_time_embed/
 │   ├── flow_update/
+│   ├── vision_rope_cos_sin/
+│   ├── pack_rows/
+│   ├── unpad/
+│   ├── cu_seqlens_from_grid/
 │   ├── adarmsnorm/
 │   ├── apply_rope/
 │   └── embedding/
@@ -392,6 +422,9 @@ tinyops/
     ├── masked_embedding_lookup/
     ├── sinusoidal_time_embed/
     ├── flow_update/
+    ├── vision_rope_cos_sin/
+    ├── pack_rows/
+    ├── cu_seqlens_from_grid/
     ├── adarmsnorm/
     ├── apply_rope/
     └── embedding/

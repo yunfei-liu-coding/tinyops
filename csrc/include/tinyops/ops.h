@@ -350,6 +350,59 @@ std::tuple<torch::Tensor, torch::Tensor> MropeCosSin(
     const std::vector<int64_t>& mrope_section, double attention_scaling);
 
 /*!
+ * \brief Axial 2-D vision RoPE cos/sin generation (Qwen3-VL vision tower).
+ *
+ * Each patch has a (row, col) position pair; inv_freq is shared by both axes.
+ * freqs = [row_pos * inv_freq, col_pos * inv_freq] (length 2 * len(inv_freq))
+ * is half-duplicated (rotate-half layout) to rotary_dim = 4 * len(inv_freq) =
+ * head_dim, and cos/sin are scaled by attention_scaling in float32.
+ * \param position_ids Contiguous int32/int64 tensor (N, 2) (row, col).
+ * \param inv_freq Contiguous 1-D floating tensor (head_dim/4,), same device.
+ * \param attention_scaling Scalar multiplied into cos and sin.
+ * \return A tuple (cos, sin), each (N, head_dim) float32 on position_ids' device.
+ */
+std::tuple<torch::Tensor, torch::Tensor> VisionRopeCosSin(
+    const torch::Tensor& position_ids, const torch::Tensor& inv_freq, double attention_scaling);
+
+/*!
+ * \brief Pack the valid rows of a padded token batch down to ragged rows.
+ *
+ * \param x Contiguous (B, S, ...) tensor of any dtype on CPU or CUDA.
+ * \param mask Contiguous bool (B, S) tensor, same device as x.
+ * \return A tuple (packed, index, cu_seqlens): packed is (N_kept, ...) with
+ *         x's trailing shape/dtype/device, index is int64 (N_kept,) holding the
+ *         flat row ids (b * S + s) in row-major order, cu_seqlens is int32
+ *         (B + 1,) with the cumulative valid counts per batch row. N_kept is
+ *         data-dependent, so CUDA input performs one host sync (like nonzero).
+ */
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> PackRows(const torch::Tensor& x,
+                                                                 const torch::Tensor& mask);
+
+/*!
+ * \brief Restore packed rows into a zero-filled padded tensor (inverse of pack_rows).
+ *
+ * \param packed Contiguous (N, ...) tensor of any dtype on CPU or CUDA.
+ * \param index Contiguous int64 (N,) flat row ids in [0, prod(padded_shape)).
+ * \param padded_shape Leading dimensions of the output, e.g. (B, S).
+ * \return A newly allocated zero tensor of shape padded_shape + packed.shape[1:].
+ *         CUDA does not bounds-check index (no host sync); CPU raises on bad ids.
+ */
+torch::Tensor Unpad(const torch::Tensor& packed, const torch::Tensor& index,
+                    const std::vector<int64_t>& padded_shape);
+
+/*!
+ * \brief Per-frame cu_seqlens (int32) for packed vision patches from grid_thw.
+ *
+ * For each image i with (t, h, w), t frames of h * w patches each are
+ * appended: cu = [0, len_0, len_0 + len_1, ...] with sum(t) frames. The output
+ * length is data-dependent, so the tiny grid is read on the host (one sync for
+ * CUDA input).
+ * \param grid_thw Contiguous int32/int64 tensor (num_images, 3) (t, h, w).
+ * \return A newly allocated int32 tensor (sum(t) + 1,) on grid_thw's device.
+ */
+torch::Tensor CuSeqlensFromGrid(const torch::Tensor& grid_thw);
+
+/*!
  * \brief Paged-KV GQA decode attention with split-K (FlashDecoding style).
  *
  * out[b, hq, :] = softmax(sm_scale * q[b, hq] @ K^T) @ V over the first

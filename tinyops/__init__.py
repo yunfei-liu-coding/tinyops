@@ -10,6 +10,7 @@ from .ops import (
     bilinear_pos_embed,
     causal_conv,
     causal_conv_decode,
+    cu_seqlens_from_grid,
     deepstack_add,
     embedding,
     flow_update,
@@ -24,6 +25,7 @@ from .ops import (
     masked_embedding_lookup,
     masked_scatter,
     mrope_cos_sin,
+    pack_rows,
     patch_embed,
     rmsnorm,
     rmsnorm_silu_mul,
@@ -31,6 +33,8 @@ from .ops import (
     silu,
     silu_and_mul,
     sinusoidal_time_embed,
+    unpad,
+    vision_rope_cos_sin,
 )
 
 __all__ = [
@@ -42,6 +46,7 @@ __all__ = [
     "bilinear_pos_embed",
     "causal_conv",
     "causal_conv_decode",
+    "cu_seqlens_from_grid",
     "deepstack_add",
     "embedding",
     "flow_update",
@@ -56,6 +61,7 @@ __all__ = [
     "masked_embedding_lookup",
     "masked_scatter",
     "mrope_cos_sin",
+    "pack_rows",
     "patch_embed",
     "rmsnorm",
     "rmsnorm_silu_mul",
@@ -63,4 +69,6 @@ __all__ = [
     "silu",
     "silu_and_mul",
     "sinusoidal_time_embed",
+    "unpad",
+    "vision_rope_cos_sin",
 ]
