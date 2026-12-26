@@ -7,9 +7,10 @@ from .attention_decode import attention_decode
 from .attention_gdn import attention_gdn
 from .attention_prefill import attention_prefill
 from .bilinear_pos_embed import bilinear_pos_embed
-from .causal_conv import causal_conv
+from .causal_conv import causal_conv, causal_conv_decode
 from .deepstack_add import deepstack_add
 from .embedding import embedding
+from .flow_update import flow_update
 from .gated_activation import gated_activation
 from .gated_residual import gated_residual
 from .gelu import gelu
@@ -18,6 +19,7 @@ from .gemma_rmsnorm import gemma_rmsnorm
 from .l2_norm import l2_norm
 from .layernorm import layernorm
 from .linear import linear
+from .masked_embedding_lookup import masked_embedding_lookup
 from .masked_scatter import masked_scatter
 from .mrope_cos_sin import mrope_cos_sin
 from .patch_embed import patch_embed
@@ -26,6 +28,7 @@ from .rmsnorm_silu_mul import rmsnorm_silu_mul
 from .sigmoid_gate_mul import sigmoid_gate_mul
 from .silu import silu
 from .silu_and_mul import silu_and_mul
+from .sinusoidal_time_embed import sinusoidal_time_embed
 
 __all__ = [
     "adarmsnorm",
@@ -35,8 +38,10 @@ __all__ = [
     "attention_prefill",
     "bilinear_pos_embed",
     "causal_conv",
+    "causal_conv_decode",
     "deepstack_add",
     "embedding",
+    "flow_update",
     "gated_activation",
     "gated_residual",
     "gelu",
@@ -45,6 +50,7 @@ __all__ = [
     "l2_norm",
     "layernorm",
     "linear",
+    "masked_embedding_lookup",
     "masked_scatter",
     "mrope_cos_sin",
     "patch_embed",
@@ -53,4 +59,5 @@ __all__ = [
     "sigmoid_gate_mul",
     "silu",
     "silu_and_mul",
+    "sinusoidal_time_embed",
 ]

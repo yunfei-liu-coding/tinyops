@@ -24,7 +24,11 @@ TORCH_LIBRARY(tinyops, m) {
   // L2 normalization over the last dim: y = x * rsqrt(sum(x^2) + eps)
   m.def("l2_norm(Tensor x, float eps) -> Tensor");
   // Depthwise causal Conv1d + activation + 3-way split: returns (q, k, v)
-  m.def("causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation) -> Tensor[]");
+  m.def("causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation, "
+        "Tensor? cu_seqlens=None) -> Tensor[]");
+  // Incremental single-token causal Conv1d decode with in-place conv state
+  m.def("causal_conv_decode(Tensor x, Tensor conv_state, Tensor weight, int[] split_sizes, "
+        "str activation, Tensor? state_indices=None) -> Tensor[]");
   // Sigmoid output gate: y = x * sigmoid(gate)
   m.def("sigmoid_gate_mul(Tensor x, Tensor gate) -> Tensor");
   // Gated residual: y = residual + out * gate (broadcastable)
@@ -64,6 +68,14 @@ TORCH_LIBRARY(tinyops, m) {
   // Paged-KV GQA decode attention (split-K, CUDA Graph compatible)
   m.def("attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, "
         "Tensor seq_lens, float sm_scale) -> Tensor");
+  // Fused embedding lookup + masked visual-token injection
+  m.def("masked_embedding_lookup(Tensor weight, Tensor indices, Tensor mask, Tensor source) "
+        "-> Tensor");
+  // Sinusoidal timestep embedding for flow matching (pi0.5)
+  m.def("sinusoidal_time_embed(Tensor time, int dimension, float min_period, "
+        "float max_period) -> Tensor");
+  // Flow-matching Euler update: y = x + dt * v
+  m.def("flow_update(Tensor x, Tensor v, float dt) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
@@ -76,6 +88,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
   m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("causal_conv", &tinyops::CausalConv);
+  m.impl("causal_conv_decode", &tinyops::CausalConvDecode);
   m.impl("sigmoid_gate_mul", &tinyops::SigmoidGateMul);
   m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
@@ -92,6 +105,9 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("deepstack_add", &tinyops::DeepstackAdd);
   m.impl("mrope_cos_sin", &tinyops::MropeCosSin);
   m.impl("attention_decode", &tinyops::AttentionDecode);
+  m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
+  m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);
+  m.impl("flow_update", &tinyops::FlowUpdate);
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
@@ -104,6 +120,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
   m.impl("l2_norm", &tinyops::L2Norm);
   m.impl("causal_conv", &tinyops::CausalConv);
+  m.impl("causal_conv_decode", &tinyops::CausalConvDecode);
   m.impl("sigmoid_gate_mul", &tinyops::SigmoidGateMul);
   m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
@@ -120,4 +137,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("deepstack_add", &tinyops::DeepstackAdd);
   m.impl("mrope_cos_sin", &tinyops::MropeCosSin);
   m.impl("attention_decode", &tinyops::AttentionDecode);
+  m.impl("masked_embedding_lookup", &tinyops::MaskedEmbeddingLookup);
+  m.impl("sinusoidal_time_embed", &tinyops::SinusoidalTimeEmbed);
+  m.impl("flow_update", &tinyops::FlowUpdate);
 }

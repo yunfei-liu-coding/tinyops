@@ -18,11 +18,11 @@ pi0.5（`lerobot/pi05_base`，bf16）由 PaliGemma（SigLIP 视觉编码器 + 18
 | P1 | Linear / GEMM | `qkv_proj`、`o_proj`、`gate_up_proj`、`down_proj`、`action_in_proj` / `action_out_proj`、`time_mlp`、`multi_modal_projector` | ✅ 已实现（`linear`） |
 | P1 | `embedding` | PaliGemma `embed_tokens`（查表后乘 `sqrt(hidden)`） | ✅ 已实现（`embedding`） |
 | P1 | gated residual（`addcmul`） | action expert 每层两次 `torch.addcmul(residual, out, gate)` | ✅ 已实现（`gated_residual`） |
-| P1 | 时间嵌入 / flow update | sinusoidal 时间嵌入、`x_t + dt * v_t` | 待实现 |
+| P1 | 时间嵌入 / flow update | sinusoidal 时间嵌入、`x_t + dt * v_t` | ✅ 已实现（`sinusoidal_time_embed` + `linear`/`silu`，`flow_update`） |
 | P2 | Attention | PaliGemma prefix self-attn（paged KV cache/mask）+ expert joint attn | ⚠️ `attention_prefill` / `attention_decode` 已实现；prefix 变长/mask 组合待验证 |
 | P2 | Conv2d patch embedding | SigLIP 14×14 stride 14 patch embed + position embedding | ✅ 已实现（`patch_embed` 2-D 图像路径） |
 
-P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`、`gated_activation`、`layernorm`、`gemma_rmsnorm`、`adarmsnorm`、`apply_rope`），覆盖了 pi0.5 除线性层、注意力、卷积与少量融合算子之外的全部归一化 / 激活 / RoPE 需求；P1、P2 作为后续实现重点。
+P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`、`gated_activation`、`layernorm`、`gemma_rmsnorm`、`adarmsnorm`、`apply_rope`），覆盖了 pi0.5 除线性层、注意力、卷积与少量融合算子之外的全部归一化 / 激活 / RoPE 需求；P1 已全部实现（含 `sinusoidal_time_embed` / `flow_update`），P2（MoE 与融合算子）作为后续实现重点。
 
 ## Qwen3 / Qwen3.5 算子规划
 
@@ -52,12 +52,12 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | RoPE（全 `head_dim`、预计算 cos/sin） | `apply_rope` | ✅ Qwen3 文本 / Qwen3-VL 文本 / 视觉 2D RoPE 可直接复用 |
 | RoPE（partial rotary） | `apply_rope` | ✅ 已实现：`cos/sin` 最后一维 `rotary_dim <= head_dim` 时仅旋转前 `rotary_dim` 通道，尾部透传；兼容 3-D M-RoPE 预计算 cos/sin |
 | M-RoPE cos/sin 生成 | `mrope_cos_sin` | ✅ 已实现：3-D interleaved M-RoPE cos/sin（支持 2-D 位置退化为 1-D RoPE、partial rotary） |
-| Embedding lookup / 视觉 token 注入 | `embedding` / `masked_scatter` | ✅ 查表与按行掩码注入已实现；`masked_embedding_lookup`（查表 + mask 融合）可选留待 P1 |
+| Embedding lookup / 视觉 token 注入 | `embedding` / `masked_scatter` / `masked_embedding_lookup` | ✅ 查表、按行掩码注入，以及融合查表 + 视觉注入（`masked_embedding_lookup`，单趟完成）均已实现 |
 | LM head / 线性层 | `linear` | ✅ 已实现（`y = x @ W^T + b`，CUTLASS 后端：bf16/fp16 Tensor Core + fp32 累加、fp32 SIMT；支持 bias 与小 M decode / 大 M prefill；lm_head 直接复用） |
-| Attention（causal GQA prefill/decode、视觉 varlen） | `attention_prefill` | ⚠️ prefill 已实现（padded/ragged，causal/non-causal，GQA，`head_dim ∈ {32,64,128,256}`；fp16/bf16 走 `mma.m16n8k16` Tensor Core 路径，fp32 走 SIMT）；decode（paged KV cache）待实现 |
+| Attention（causal GQA prefill/decode、视觉 varlen） | `attention_prefill` / `attention_decode` | ✅ prefill 已实现（padded/ragged，causal/non-causal，GQA，`head_dim ∈ {32,64,128,256}`；fp16/bf16 走 `mma.m16n8k16` Tensor Core 路径，fp32 走 SIMT）；decode 已实现（paged KV cache + GQA + split-K，兼容 CUDA Graph）；视觉 varlen 复用 prefill ragged 路径 |
 | GatedRMSNorm | `rmsnorm_silu_mul` | ✅ 已实现：`rmsnorm(x, weight, eps) * silu(gate)`（fp32 归约/门控后 cast） |
 | GDN q/k L2 normalize | `l2_norm` | ✅ 已实现（per-head 最后一维 L2 归一化，`eps=1e-6`，fp32 归约） |
-| GDN 前置 causal conv | `causal_conv` | ✅ 已实现（depthwise 因果 Conv1d，`kernel=4`，激活 + 3 路 split q/k/v，padded `(B,S,C)`） |
+| GDN 前置 causal conv | `causal_conv` / `causal_conv_decode` | ✅ 已实现（depthwise 因果 Conv1d，`kernel=4`，激活 + 3 路 split q/k/v；padded `(B,S,C)` + ragged `(T,C)` + `cu_seqlens`；decode 单 token 增量更新 `conv_state` 并支持 state pool / CUDA Graph） |
 | Full attention 输出门控 | `sigmoid_gate_mul` | ✅ 已实现：`y = x * sigmoid(gate)`（fp32 计算后 cast） |
 | Gated residual | `gated_residual` | ✅ 已实现：`residual + out * gate`（等价 `torch.addcmul`，支持广播） |
 | GDN 核心 | `attention_gdn` | ✅ 已实现：融合 q/k L2 norm、gate/beta、scale 与 state pool/indices 的 recurrent kernel（prefill padded/ragged 与 decode 统一；chunked prefill 为后续优化） |
@@ -72,11 +72,11 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 
 1. ✅ `gelu_tanh`（已实现）——Qwen3 / Qwen3.5 视觉 MLP 与 merger。
 2. ✅ `silu_and_mul(gate, up)`（已实现，分离输入 SwiGLU）——Qwen3 / Qwen3.5 SwiGLU。
-3. ✅ `embedding`（已实现，vocab lookup，支持 int32/int64 索引）；`masked_embedding_lookup` 可选融合 mask 留待 P1。
+3. ✅ `embedding`（已实现，vocab lookup，支持 int32/int64 索引）；`masked_embedding_lookup` 融合查表 + 视觉 token 注入已实现。
 4. ✅ `apply_rope` 已扩展：支持 `rotary_dim < head_dim` 的 partial rotary（Qwen3.5，`rotary_dim = cos.size(-1)`），并兼容 3-D M-RoPE 预计算 cos/sin。
 5. ✅ `rmsnorm_silu_mul`（已实现，GatedRMSNorm：`rmsnorm(x, weight, eps) * silu(gate)`）——Qwen3.5 GDN 输出。
 6. ✅ `l2_norm`（已实现，per-head L2 normalize，`eps=1e-6`）——Qwen3.5 GDN q/k。
-7. ✅ `causal_conv`（已实现，depthwise causal conv1d，`kernel=4`，激活 + split q/k/v，padded `(B,S,C)`；ragged/decode 状态路径留待 P1 GDN 核心）——Qwen3.5 GDN 前置。
+7. ✅ `causal_conv`（已实现，depthwise causal conv1d，`kernel=4`，激活 + split q/k/v，padded `(B,S,C)` + ragged `(T,C)` + `cu_seqlens`）与 `causal_conv_decode`（单 token 增量状态路径，state pool / CUDA Graph）——Qwen3.5 GDN 前置。
 8. ✅ `sigmoid_gate_mul`（已实现，`y = x * sigmoid(gate)`）——Qwen3.5 full attention 输出门控。
 9. ✅ `gated_residual`（已实现，`residual + out * gate`，支持广播，等价 `torch.addcmul`）——残差与门控融合。
 
@@ -95,6 +95,10 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
     - `bilinear_pos_embed`（四角索引 + 权重加权 gather）。
     - `deepstack_add` / `masked_scatter`（视觉 token 与 DeepStack 特征注入文本隐藏状态，支持 inplace）。
     - `mrope_cos_sin`（3-D interleaved M-RoPE cos/sin 生成，支持 2-D 位置与 partial rotary）。
+14. ✅ P1 补充：
+    - `causal_conv` 扩展 ragged `cu_seqlens` 路径（每段重置卷积历史，CUDA 端二分定位段、无 host 同步）与 `causal_conv_decode`（单 token 增量状态更新 + state pool，CUDA Graph 兼容）。
+    - `masked_embedding_lookup`（融合 embedding 查表 + 视觉 token 注入，等价 `masked_scatter(embedding(...), mask, source)`，单趟完成）。
+    - pi0.5 `sinusoidal_time_embed`（时间嵌入，配 `linear` + `silu` 构成 time MLP）与 `flow_update`（`y = x + dt * v`）。
 
 **P2：MoE 变体与融合优化**
 

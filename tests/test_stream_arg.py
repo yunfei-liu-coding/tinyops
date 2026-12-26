@@ -90,6 +90,26 @@ def _case_causal_conv(device):
     return run
 
 
+def _case_causal_conv_decode(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 16, device=device, dtype=torch.bfloat16)
+        state = torch.zeros(2, 16, 3, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(16, 1, 4, device=device, dtype=torch.bfloat16)
+        return tinyops.causal_conv_decode(x, state, weight, (4, 4, 8), stream=stream)
+    return run
+
+
+def _case_causal_conv_ragged(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(6, 16, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(16, 1, 4, device=device, dtype=torch.bfloat16)
+        cu = torch.tensor([0, 2, 6], device=device, dtype=torch.int32)
+        return tinyops.causal_conv(x, weight, (4, 4, 8), stream=stream, cu_seqlens=cu)
+    return run
+
+
 def _case_deepstack_add(device):
     def run(stream):
         torch.manual_seed(0)
@@ -182,6 +202,28 @@ def _case_linear(device):
     return run
 
 
+def _case_flow_update(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
+        v = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.flow_update(x, v, 0.1, stream=stream)
+    return run
+
+
+def _case_masked_embedding_lookup(device):
+    def run(stream):
+        torch.manual_seed(0)
+        weight = torch.randn(32, 16, device=device, dtype=torch.bfloat16)
+        indices = torch.randint(0, 32, (2, 5), device=device)
+        mask = torch.tensor(
+            [[True, False, True, False, False], [False, True, False, False, True]], device=device
+        )
+        source = torch.randn(4, 16, device=device, dtype=torch.bfloat16)
+        return tinyops.masked_embedding_lookup(weight, indices, mask, source, stream=stream)
+    return run
+
+
 def _case_masked_scatter(device):
     def run(stream):
         torch.manual_seed(0)
@@ -241,6 +283,14 @@ def _case_sigmoid_gate_mul(device):
     return run
 
 
+def _case_sinusoidal_time_embed(device):
+    def run(stream):
+        torch.manual_seed(0)
+        time = torch.rand(4, device=device, dtype=torch.bfloat16)
+        return tinyops.sinusoidal_time_embed(time, 32, stream=stream)
+    return run
+
+
 def _case_silu(device):
     def run(stream):
         torch.manual_seed(0)
@@ -266,8 +316,11 @@ CASES = {
     "attention_prefill": _case_attention_prefill,
     "bilinear_pos_embed": _case_bilinear_pos_embed,
     "causal_conv": _case_causal_conv,
+    "causal_conv_decode": _case_causal_conv_decode,
+    "causal_conv_ragged": _case_causal_conv_ragged,
     "deepstack_add": _case_deepstack_add,
     "embedding": _case_embedding,
+    "flow_update": _case_flow_update,
     "gated_activation": _case_gated_activation,
     "gated_residual": _case_gated_residual,
     "gelu": _case_gelu,
@@ -276,6 +329,7 @@ CASES = {
     "l2_norm": _case_l2_norm,
     "layernorm": _case_layernorm,
     "linear": _case_linear,
+    "masked_embedding_lookup": _case_masked_embedding_lookup,
     "masked_scatter": _case_masked_scatter,
     "mrope_cos_sin": _case_mrope_cos_sin,
     "patch_embed": _case_patch_embed,
@@ -283,6 +337,7 @@ CASES = {
     "rmsnorm_silu_mul": _case_rmsnorm_silu_mul,
     "sigmoid_gate_mul": _case_sigmoid_gate_mul,
     "silu": _case_silu,
+    "sinusoidal_time_embed": _case_sinusoidal_time_embed,
     "silu_and_mul": _case_silu_and_mul,
 }
 

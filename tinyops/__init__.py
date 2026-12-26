@@ -9,8 +9,10 @@ from .ops import (
     attention_prefill,
     bilinear_pos_embed,
     causal_conv,
+    causal_conv_decode,
     deepstack_add,
     embedding,
+    flow_update,
     gated_activation,
     gated_residual,
     gelu,
@@ -19,6 +21,7 @@ from .ops import (
     l2_norm,
     layernorm,
     linear,
+    masked_embedding_lookup,
     masked_scatter,
     mrope_cos_sin,
     patch_embed,
@@ -27,6 +30,7 @@ from .ops import (
     sigmoid_gate_mul,
     silu,
     silu_and_mul,
+    sinusoidal_time_embed,
 )
 
 __all__ = [
@@ -37,8 +41,10 @@ __all__ = [
     "attention_prefill",
     "bilinear_pos_embed",
     "causal_conv",
+    "causal_conv_decode",
     "deepstack_add",
     "embedding",
+    "flow_update",
     "gated_activation",
     "gated_residual",
     "gelu",
@@ -47,6 +53,7 @@ __all__ = [
     "l2_norm",
     "layernorm",
     "linear",
+    "masked_embedding_lookup",
     "masked_scatter",
     "mrope_cos_sin",
     "patch_embed",
@@ -55,4 +62,5 @@ __all__ = [
     "sigmoid_gate_mul",
     "silu",
     "silu_and_mul",
+    "sinusoidal_time_embed",
 ]

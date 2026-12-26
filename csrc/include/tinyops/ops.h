@@ -86,18 +86,55 @@ torch::Tensor RmsNormSiluMul(const torch::Tensor& x, const torch::Tensor& gate,
 torch::Tensor L2Norm(const torch::Tensor& x, double eps);
 
 /*!
- * \brief Depthwise causal Conv1d on token-major (B, S, C) inputs, fused with an
+ * \brief Depthwise causal Conv1d on token-major inputs, fused with an
  * activation and split into 3 contiguous outputs (q / k / v):
  *   out[b, t, c] = act(sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l, c])
- * \param x Contiguous tensor (B, S, C) on CPU or CUDA (float32/float16/bfloat16).
+ *
+ * Padded prefill: x (B, S, C) -> three (B, S, s_i) tensors.
+ * Ragged prefill (cu_seqlens given): x (T, C) with int32/int64 cu_seqlens (B + 1,);
+ * the convolution history resets at every sequence boundary; returns three (T, s_i)
+ * tensors. cu_seqlens[0] must be 0, non-decreasing, and cu_seqlens[-1] must equal T.
+ * \param x Contiguous tensor (B, S, C) or ragged (T, C) on CPU or CUDA
+ *        (float32/float16/bfloat16).
  * \param weight Contiguous depthwise weight (C, 1, K), same dtype and device as x.
  * \param split_sizes Three non-negative widths (key_dim, key_dim, value_dim) summing to C.
  * \param activation Activation name ("silu", "gelu" or "gelu_tanh").
- * \return Three newly allocated contiguous tensors of shapes (B, S, s_i).
+ * \param cu_seqlens Optional int32/int64 (B + 1,) ragged token offsets.
+ * \return Three newly allocated contiguous tensors of shapes (B, S, s_i) or (T, s_i).
  */
 std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tensor& weight,
                                       const std::vector<int64_t>& split_sizes,
-                                      const std::string& activation);
+                                      const std::string& activation,
+                                      const std::optional<torch::Tensor>& cu_seqlens);
+
+/*!
+ * \brief Incremental single-token causal Conv1d decode with an in-place conv state.
+ *
+ * For each batch row b (state slot s = state_indices[b] or b):
+ *   out[b, c] = act(sum_{j=0}^{K-2} weight[c, 0, j] * conv_state[s, c, j]
+ *                   + weight[c, 0, K-1] * x[b, c])
+ *   conv_state[s, c, 0..K-3] = conv_state[s, c, 1..K-2]
+ *   conv_state[s, c, K-2] = x[b, c]
+ * The state holds the last K - 1 inputs per channel in chronological order
+ * (oldest first), so feeding a sequence token by token from a zero state matches
+ * the full causal_conv prefill output. state_indices maps batch rows to state
+ * pool slots (CUDA Graph compatible; values must be in [0, num_slots)).
+ * \param x Contiguous (B, C) or (B, 1, C) tensor on CPU or CUDA
+ *        (float32/float16/bfloat16).
+ * \param conv_state Contiguous (num_slots, C, K - 1) tensor, same dtype/device as x,
+ *        updated in place.
+ * \param weight Contiguous depthwise weight (C, 1, K), same dtype and device as x.
+ * \param split_sizes Three non-negative widths summing to C.
+ * \param activation Activation name ("silu", "gelu" or "gelu_tanh").
+ * \param state_indices Optional int32/int64 (B,) state pool indices.
+ * \return Three newly allocated contiguous tensors of shapes (B, s_i) or (B, 1, s_i).
+ */
+std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
+                                            const torch::Tensor& conv_state,
+                                            const torch::Tensor& weight,
+                                            const std::vector<int64_t>& split_sizes,
+                                            const std::string& activation,
+                                            const std::optional<torch::Tensor>& state_indices);
 
 /*!
  * \brief Sigmoid output gating: y = x * sigmoid(gate).
@@ -331,6 +368,49 @@ std::tuple<torch::Tensor, torch::Tensor> MropeCosSin(
 torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cache,
                               const torch::Tensor& v_cache, const torch::Tensor& block_table,
                               const torch::Tensor& seq_lens, double sm_scale);
+
+/*!
+ * \brief Fused embedding lookup + masked visual-token injection (vision towers).
+ *
+ * Over the row-major flattened token rows r of ``indices``:
+ *   out[r, :] = source[k, :]          if mask[r] (k = number of true masks before r)
+ *             = weight[indices[r], :]  otherwise
+ * Equivalent to ``masked_scatter(embedding(weight, indices), mask, source)`` in a
+ * single pass (no intermediate embedding tensor).
+ * \param weight Contiguous 2-D (vocab, hidden) tensor (float32/float16/bfloat16).
+ * \param indices Contiguous int32/int64 tensor of any shape on the same device.
+ * \param mask Contiguous bool tensor with the same shape as ``indices``.
+ * \param source Contiguous 2-D (num_selected, hidden) tensor, same dtype/device as weight.
+ * \return A newly allocated tensor of shape indices.shape + (hidden,).
+ */
+torch::Tensor MaskedEmbeddingLookup(const torch::Tensor& weight, const torch::Tensor& indices,
+                                    const torch::Tensor& mask, const torch::Tensor& source);
+
+/*!
+ * \brief Sinusoidal timestep embedding for flow matching (pi0.5):
+ *   fraction[k] = k / (dim/2 - 1)  (0 when dim/2 == 1)
+ *   period[k]   = min_period * (max_period / min_period) ** fraction[k]
+ *   out[b, k]          = sin(2*pi/period[k] * time[b])
+ *   out[b, dim/2 + k]  = cos(2*pi/period[k] * time[b])
+ * computed in fp32 and cast to time.dtype.
+ * \param time Contiguous 1-D tensor (B,) on CPU or CUDA (float32/float16/bfloat16).
+ * \param dimension Positive even output width.
+ * \param min_period Smallest period (pi0.5 default 4e-3).
+ * \param max_period Largest period (pi0.5 default 4.0).
+ * \return A newly allocated (B, dimension) tensor with time's dtype and device.
+ */
+torch::Tensor SinusoidalTimeEmbed(const torch::Tensor& time, int64_t dimension, double min_period,
+                                  double max_period);
+
+/*!
+ * \brief Flow-matching Euler update: y = x + dt * v (pi0.5 action expert),
+ * computed in fp32 with a single output rounding.
+ * \param x Contiguous floating tensor (float32/float16/bfloat16) on CPU or CUDA.
+ * \param v Contiguous tensor with the same shape, dtype and device as x.
+ * \param dt Scalar step size (signed).
+ * \return A newly allocated tensor with x's shape, dtype and device.
+ */
+torch::Tensor FlowUpdate(const torch::Tensor& x, const torch::Tensor& v, double dt);
 
 std::vector<torch::Tensor> AttentionGdn(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
