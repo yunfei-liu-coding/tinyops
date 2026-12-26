@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .adarmsnorm import adarmsnorm
 from .apply_rope import apply_rope
+from .attention_gdn import attention_gdn
 from .causal_conv import causal_conv
 from .embedding import embedding
 from .gated_activation import gated_activation
@@ -21,6 +22,7 @@ from .silu_and_mul import silu_and_mul
 __all__ = [
     "adarmsnorm",
     "apply_rope",
+    "attention_gdn",
     "causal_conv",
     "embedding",
     "gated_activation",

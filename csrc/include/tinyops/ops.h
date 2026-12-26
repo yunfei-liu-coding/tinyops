@@ -5,6 +5,7 @@
 #ifndef TINYOPS_OPS_H_
 #define TINYOPS_OPS_H_
 
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -179,6 +180,44 @@ std::tuple<torch::Tensor, torch::Tensor> AdaRmsNorm(const torch::Tensor& x,
 std::tuple<torch::Tensor, torch::Tensor> ApplyRope(const torch::Tensor& q, const torch::Tensor& k,
                                                    const torch::Tensor& cos,
                                                    const torch::Tensor& sin);
+
+/*!
+ * \brief Gated DeltaNet (GDN) attention core (Qwen3.5 linear attention).
+ *
+ * Recurrence per value head hv with fp32 state S (D_v, D_k):
+ *   g = -exp(a_log[hv]) * softplus(a_t + dt_bias[hv]); alpha = exp(g); beta = sigmoid(b_t)
+ *   S <- alpha * S; delta = beta * (v_t - S @ k_t); S <- S + delta @ k_t^T
+ *   o_t = scale * (S @ q_t)
+ * q_t / k_t are optionally L2-normalized per head in fp32.
+ *
+ * Supports padded 4-D inputs (B, S, H, D), ragged 3-D inputs (T, H, D) with
+ * cu_seqlens, and decode with a per-batch or pooled fp32 state (D_v, D_k).
+ *
+ * \param q,k Contiguous (B, S, H, D) or (T, H, D) tensors (float32/float16/bfloat16).
+ * \param v Contiguous (..., HV, D), HV a multiple of H (GVA).
+ * \param a,b Contiguous gate logits of shape (..., HV).
+ * \param a_log Contiguous float32 (HV,).
+ * \param dt_bias Contiguous (HV,) float32/float16/bfloat16.
+ * \param scale Output scale (typically 1 / sqrt(D)).
+ * \param use_qk_l2norm Whether to L2-normalize q/k per head in fp32.
+ * \param l2norm_eps Epsilon added to the squared norm before rsqrt.
+ * \param initial_state Optional fp32 state (B, HV, D, D) or pool (rows, HV, D, D).
+ * \param output_state Optional fp32 state written with the final state; when
+ *        omitted and initial_state is given, initial_state is updated in place.
+ * \param cu_seqlens Optional int32/int64 (B + 1,) offsets for 3-D ragged inputs.
+ * \param state_indices Optional int32/int64 (B,) decode-only pool indices.
+ * \param output_state_indices Optional int32/int64 (B,) output pool indices.
+ * \return A vector {out} or {out, final_state}.
+ */
+std::vector<torch::Tensor> AttentionGdn(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& a_log,
+    const torch::Tensor& dt_bias, double scale, bool use_qk_l2norm, double l2norm_eps,
+    const std::optional<torch::Tensor>& initial_state,
+    const std::optional<torch::Tensor>& output_state,
+    const std::optional<torch::Tensor>& cu_seqlens,
+    const std::optional<torch::Tensor>& state_indices,
+    const std::optional<torch::Tensor>& output_state_indices);
 
 }  // namespace tinyops
 

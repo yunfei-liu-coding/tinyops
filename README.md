@@ -20,6 +20,7 @@
 | `rmsnorm_silu_mul` | `rmsnorm_silu_mul(x, gate, weight, eps=1e-6) -> y` | `y = rmsnorm(x, weight, eps) * silu(gate)`（GatedRMSNorm） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/rmsnorm_silu_mul](docs/rmsnorm_silu_mul/README.md) |
 | `l2_norm` | `l2_norm(x, eps=1e-6) -> y` | `y = x * rsqrt(sum(x^2, dim=-1) + eps)`（per-head L2 归一化） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/l2_norm](docs/l2_norm/README.md) |
 | `causal_conv` | `causal_conv(x, weight, split_sizes, activation="silu") -> (q, k, v)` | `out[b,t,c] = act(sum_l weight[c,0,K-1-l] * x[b,t-l,c])`（depthwise 因果 Conv1d + 3 路切分） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/causal_conv](docs/causal_conv/README.md) |
+| `attention_gdn` | `attention_gdn(q, k, v, a, b, a_log, dt_bias, *, scale=None, use_qk_l2norm=True, l2norm_eps=1e-6, initial_state=None, output_state=None, cu_seqlens=None, state_indices=None, output_state_indices=None) -> (out, state)` | Gated DeltaNet 核心：`g = -exp(a_log)*softplus(a+dt_bias); S = exp(g)*S + sigmoid(b)*(v - S@k)@k^T; o = scale*(S@q)`（支持 padded/ragged、state pool） | float32 / float16 / bfloat16（状态 fp32） | CPU / CUDA | ✅ | [docs/attention_gdn](docs/attention_gdn/README.md) |
 | `layernorm` | `layernorm(x, weight, bias, eps=1e-5) -> y` | `y = (x - mean(x)) * rsqrt(var(x) + eps) * weight + bias` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/layernorm](docs/layernorm/README.md) |
 | `adarmsnorm` | `adarmsnorm(x, modulation, eps=1e-6) -> (out, gate)` | `scale, shift, gate = chunk(modulation, 3, -1); out = x * rsqrt(mean(x^2)+eps) * (1+scale) + shift; gate = gate` | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/adarmsnorm](docs/adarmsnorm/README.md) |
 | `apply_rope` | `apply_rope(q, k, cos, sin) -> (q_out, k_out)` | `out = x * cos + rotate_half(x) * sin`（NeoX rotate-half，支持 `rotary_dim <= head_dim` partial rotary） | float32 / float16 / bfloat16（cos/sin 可为独立浮点 dtype） | CPU / CUDA | ✅ | [docs/apply_rope](docs/apply_rope/README.md) |
@@ -38,6 +39,7 @@
 - `rmsnorm_silu_mul`：GatedRMSNorm（Qwen3.5 GDN 输出），`x` / `gate` 同 shape、`weight` 为 `(hidden,)`；两趟算法（sum_sq → `x * inv_rms * weight * silu(gate)`），fp32 计算后一次性舍入回输入 dtype。
 - `l2_norm`：对最后一维做 L2 归一化（Qwen3.5 GDN per-head q/k），两趟算法（`sum(x^2)` → `x * rsqrt(sum + eps)`），fp32 计算后一次性舍入回输入 dtype。
 - `causal_conv`：token-major `(B, S, C)` depthwise 因果 Conv1d + 激活 + 3 路切分（Qwen3.5 GDN 前置 conv），权重 `(C, 1, K)`，`split_sizes` 为 3 个非负宽度（和为 `C`），输出 3 个 contiguous 张量；左 padding `K-1` 实现因果性，激活支持 `silu` / `gelu` / `gelu_tanh`。
+- `attention_gdn`：Qwen3.5 GDN 核心（gated delta rule），状态 `(B, HV, D, D)` fp32（value 维在前、key 维在后），支持 GVA（`HV % H == 0`）、padded `(B, S, H, D)` / ragged `(T, H, D)` + `cu_seqlens`、decode state pool（`state_indices` / `output_state_indices`，负索引为 inactive 输出 0）；融合 fp32 q/k L2 norm、`g = -exp(a_log) * softplus(a + dt_bias)`、`beta = sigmoid(b)` 与 `scale = 1/sqrt(D)`；省略 `output_state` 时原地更新 `initial_state`，两者都省略则 `final_state = None`；prefill 与 decode 共用寄存器常驻状态的 recurrent kernel（chunked prefill 为后续优化）。
 - `adarmsnorm`：`modulation` 为 contiguous `(..., 3 * hidden)`，最后一维依次为 `[scale | shift | gate]`；调制行按连续分组广播到 `x` 的行（`rows / mod_rows`），`gate` 输出 shape 为 `modulation.shape[:-1] + (hidden,)`。
 - `apply_rope`：`q` / `k` 为 contiguous `(..., Hq/Hk, D)`（`D` 为偶数，允许 GQA 不同 head 数），`cos` / `sin` 为 contiguous `q.shape[:-2] + (R,)` 且两半重复；`R == D` 为全量旋转，`R < D` 为 partial rotary（仅旋转前 `R` 通道、尾部原样透传，如 Qwen3.5 `rotary_dim=64 / head_dim=256`）；旋转在 fp32 下计算，支持 fp32 cos/sin 配 bf16 q/k 及 3-D M-RoPE 预计算 cos/sin。
 - `embedding`：`weight` 为 contiguous `(vocab, hidden)`，`indices` 为 contiguous int32/int64 任意 shape，输出 `indices.shape + (hidden,)`；按行原始字节拷贝（CUDA 用 `uint4` 128-bit 向量拷贝），要求索引在 `[0, vocab)` 内（不做逐元素越界检查以保证 CUDA Graph 兼容）。
@@ -83,6 +85,30 @@ y = tinyops.l2_norm(x, eps=1e-6)
 mixed = torch.randn(2, 128, 8192, device="cuda", dtype=torch.bfloat16)
 conv_w = torch.randn(8192, 1, 4, device="cuda", dtype=torch.bfloat16)
 q, k, v = tinyops.causal_conv(mixed, conv_w, [2048, 2048, 4096], activation="silu")
+
+# Gated DeltaNet 核心（Qwen3.5 GDN）：padded prefill
+q = q.reshape(2, 128, 16, 128)
+k = k.reshape(2, 128, 16, 128)
+v = v.reshape(2, 128, 16, 128)
+a = torch.randn(2, 128, 16, device="cuda", dtype=torch.bfloat16)
+b = torch.randn(2, 128, 16, device="cuda", dtype=torch.bfloat16)
+a_log = torch.randn(16, device="cuda", dtype=torch.float32)
+dt_bias = torch.randn(16, device="cuda", dtype=torch.bfloat16)
+state = torch.zeros(2, 16, 128, 128, device="cuda", dtype=torch.float32)
+out, state = tinyops.attention_gdn(
+    q, k, v, a, b, a_log, dt_bias, initial_state=state, output_state=state
+)
+# decode（单 token，state pool 原地更新）
+q1 = torch.randn(2, 1, 16, 128, device="cuda", dtype=torch.bfloat16)
+k1 = torch.randn_like(q1)
+v1 = torch.randn_like(q1)
+a1 = torch.randn(2, 1, 16, device="cuda", dtype=torch.bfloat16)
+b1 = torch.randn_like(a1)
+state_indices = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+out1, _ = tinyops.attention_gdn(
+    q1, k1, v1, a1, b1, a_log, dt_bias,
+    initial_state=state, state_indices=state_indices,
+)
 
 # Sigmoid 输出门控（Qwen3.5 full attention）
 y = tinyops.sigmoid_gate_mul(x, gate)
@@ -196,7 +222,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 1481 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + adarmsnorm 67 + apply_rope 126 + embedding 132），覆盖：
+当前共 1585 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + attention_gdn 104 + adarmsnorm 67 + apply_rope 126 + embedding 132），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -229,6 +255,7 @@ tinyops/
 │   ├── rmsnorm_silu_mul/
 │   ├── l2_norm/
 │   ├── causal_conv/
+│   ├── attention_gdn/
 │   ├── adarmsnorm/
 │   ├── apply_rope/
 │   └── embedding/
@@ -247,6 +274,7 @@ tinyops/
     ├── rmsnorm_silu_mul/
     ├── l2_norm/
     ├── causal_conv/
+    ├── attention_gdn/
     ├── adarmsnorm/
     ├── apply_rope/
     └── embedding/

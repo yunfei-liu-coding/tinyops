@@ -60,7 +60,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | GDN 前置 causal conv | `causal_conv` | ✅ 已实现（depthwise 因果 Conv1d，`kernel=4`，激活 + 3 路 split q/k/v，padded `(B,S,C)`） |
 | Full attention 输出门控 | `sigmoid_gate_mul` | ✅ 已实现：`y = x * sigmoid(gate)`（fp32 计算后 cast） |
 | Gated residual | `gated_residual` | ✅ 已实现：`residual + out * gate`（等价 `torch.addcmul`，支持广播） |
-| GDN 核心 | — | ❌ 需 `attention_gdn`：prefill chunked delta rule + decode recurrent（state pool/indices） |
+| GDN 核心 | `attention_gdn` | ✅ 已实现：融合 q/k L2 norm、gate/beta、scale 与 state pool/indices 的 recurrent kernel（prefill padded/ragged 与 decode 统一；chunked prefill 为后续优化） |
 | Conv3d patch embed | — | ❌ 可等价为 reshape + GEMM（kernel = stride 无重叠），封装为 `patch_embed` |
 | Bilinear pos embed | — | ❌ 需 `bilinear_pos_embed`（4 角索引 + 权重加权 gather）或先用 PyTorch 索引组合 |
 | DeepStack 注入 | — | ❌ 需 `deepstack_add` / `masked_add`（按视觉 token mask 加到文本隐藏状态） |
@@ -87,9 +87,9 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
     - prefill：causal GQA（ragged / padded，`head_dim=128/256`，支持 `cu_seqlens` / key mask）。
     - decode：paged KV cache（GQA + split-K，兼容 CUDA Graph）。
     - 视觉塔：varlen block-diagonal attention（`cu_seqlens` 分段，`causal=False`），可复用同一 ragged attention kernel。
-12. GDN 核心 `attention_gdn`：
-    - prefill：chunked gated delta rule（chunk=64），融合 q/k L2 norm、`g = -exp(A_log) * softplus(a + dt_bias)`、`beta = sigmoid(b)`、`scale = 1/sqrt(head_dim)`，输出 `o` 与 final state。
-    - decode：单 token recurrent 更新 `state(B, H, D, D)`（fp32），支持 state pool / `state_indices` 与 CUDA Graph。
+12. ✅ GDN 核心 `attention_gdn`（已实现）：
+    - prefill：当前与 decode 共用融合 recurrent kernel（padded `(B,S,H,D)` / ragged `(T,H,D)` + `cu_seqlens`），融合 q/k L2 norm、`g = -exp(A_log) * softplus(a + dt_bias)`、`beta = sigmoid(b)`、`scale = 1/sqrt(head_dim)`，输出 `o` 与 final state；状态常驻寄存器，无全局中间缓冲。chunked gated delta rule（chunk=64）prefill kernel 留作后续性能优化。
+    - decode：单 token recurrent 更新 `state(B, HV, D, D)`（fp32，value 维在前），支持 state pool / `state_indices` / `output_state_indices`、inactive 索引与 CUDA Graph。
 13. 视觉相关：
     - `patch_embed`（Conv3d 2×16×16，等价 reshape + GEMM + bias）。
     - `bilinear_pos_embed`（四角索引 + 权重加权 gather）。
@@ -107,7 +107,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 
 - **Qwen3 文本（dense）**：`rmsnorm`、`apply_rope`、`gated_activation`（SwiGLU）、`embedding`、GEMM、Attention、`lm_head`。
 - **Qwen3-VL 增量**：M-RoPE cos/sin、`patch_embed`、`bilinear_pos_embed`、`layernorm`、`gelu_tanh`、视觉 2D RoPE（复用 `apply_rope`）、varlen attention、merger、`masked_scatter`、`deepstack_add`。
-- **Qwen3.5 增量**：`gemma_rmsnorm`、partial M-RoPE（扩展 `apply_rope`）、`sigmoid_gate_mul`、`rmsnorm_silu_mul`、`l2_norm`、`causal_conv`、GDN 核心（`attention_gdn`）、`gated_residual`、原生 ViT 相关算子。
+- **Qwen3.5 增量**：`gemma_rmsnorm`、partial M-RoPE（扩展 `apply_rope`）、`sigmoid_gate_mul`、`rmsnorm_silu_mul`、`l2_norm`、`causal_conv`、GDN 核心（`attention_gdn`，已实现 recurrent 版）、`gated_residual`、原生 ViT 相关算子。
 - **MoE 变体增量**：`topk` router、token 重排、grouped GEMM / `fused_moe`。
 
 ## 规划算子（参考 `D:/work2027/hpc-ops`）
