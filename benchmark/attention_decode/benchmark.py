@@ -28,6 +28,7 @@ from _bench_common import (  # noqa: E402
     peak_fp32_tflops,
     peak_memory_bandwidth_gbs,
     plot_bandwidth,
+    plot_tflops,
     write_results,
 )
 
@@ -114,6 +115,10 @@ def main() -> None:
     props = torch.cuda.get_device_properties(device)
     peak_bw = peak_memory_bandwidth_gbs(props)
     peak_tflops = peak_fp32_tflops(props)
+    # The decode kernel computes the dot products / softmax / PV in fp32 SIMT
+    # (no Tensor Core), so the FP32 FMA roof applies to every dtype.
+    peak_by_dtype = {name: peak_tflops for name, _ in DTYPES}
+    peak_labels = {name: "FP32 SIMT FMA" for name, _ in DTYPES}
 
     results: dict[str, list[dict]] = {}
     for name, dtype in DTYPES:
@@ -123,8 +128,10 @@ def main() -> None:
             results[name].append(r)
             print(
                 f"[{name}] seq={seq_len:>5,d}  ours={r['t_ours']:.4f} ms "
-                f"({r['bw_ours']:7.1f} GB/s)  torch={r['t_torch']:.4f} ms "
-                f"({r['bw_torch']:7.1f} GB/s)  speedup={r['speedup']:.2f}x"
+                f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS = "
+                f"{100.0 * r['tf_ours'] / peak_tflops:4.1f}% roof)  "
+                f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:7.1f} GB/s)  "
+                f"speedup={r['speedup']:.2f}x"
             )
 
     write_results(
@@ -133,11 +140,13 @@ def main() -> None:
         props,
         peak_bw,
         peak_tflops,
-        0,
+        FLOPS_PER_ELEMENT,
         "2 * B * Hk * seq_len * D * elem_size (+ q / out)",
         results,
         "n",
         "seq_len",
+        peak_by_dtype=peak_by_dtype,
+        peak_labels=peak_labels,
     )
     plot_bandwidth(
         BENCH_DIR / "benchmark.png",
@@ -149,7 +158,21 @@ def main() -> None:
         "tinyops.attention_decode",
         "torch gather + SDPA",
     )
-    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
+    plot_tflops(
+        BENCH_DIR / "benchmark_tflops.png",
+        "Paged decode attention (B=1, Hq=8, Hk=2, D=128, block=16)",
+        props,
+        results,
+        "n",
+        "seq_len",
+        "tinyops.attention_decode",
+        "torch gather + SDPA",
+        peak_by_dtype=peak_by_dtype,
+    )
+    print(
+        f"wrote {BENCH_DIR / 'benchmark.png'}, {BENCH_DIR / 'benchmark_tflops.png'} "
+        f"and {BENCH_DIR / 'benchmark_results.md'}"
+    )
 
 
 if __name__ == "__main__":

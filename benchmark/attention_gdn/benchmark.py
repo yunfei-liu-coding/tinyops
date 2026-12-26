@@ -34,6 +34,7 @@ from _bench_common import (  # noqa: E402
     peak_fp32_tflops,
     peak_memory_bandwidth_gbs,
     plot_bandwidth,
+    plot_tflops,
     write_results,
 )
 
@@ -279,6 +280,10 @@ def main() -> None:
     props = torch.cuda.get_device_properties(device)
     peak_bw = peak_memory_bandwidth_gbs(props)
     peak_tflops = peak_fp32_tflops(props)
+    # The GDN kernels are fp32 SIMT recurrent updates (no Tensor Core), so the
+    # FP32 FMA roof applies to every dtype.
+    peak_by_dtype = {name: peak_tflops for name, _ in DTYPES}
+    peak_labels = {name: "FP32 SIMT FMA" for name, _ in DTYPES}
 
     prefill_results: dict[str, list[dict]] = {}
     decode_results: dict[str, list[dict]] = {}
@@ -289,7 +294,8 @@ def main() -> None:
             prefill_results[name].append(r)
             print(
                 f"[prefill {name}] seq={seq:>5,d}  ours={r['t_ours']:.4f} ms "
-                f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS)  "
+                f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS = "
+                f"{100.0 * r['tf_ours'] / peak_tflops:4.1f}% roof)  "
                 f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:7.1f} GB/s)  "
                 f"speedup={r['speedup']:.2f}x"
             )
@@ -299,7 +305,8 @@ def main() -> None:
             decode_results[name].append(r)
             print(
                 f"[decode  {name}] batch={batch:>3,d}  ours={r['t_ours']:.4f} ms "
-                f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS)  "
+                f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:5.2f} TFLOPS = "
+                f"{100.0 * r['tf_ours'] / peak_tflops:4.1f}% roof)  "
                 f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:7.1f} GB/s)  "
                 f"speedup={r['speedup']:.2f}x"
             )
@@ -315,6 +322,8 @@ def main() -> None:
         prefill_results,
         "seq",
         "seq",
+        peak_by_dtype=peak_by_dtype,
+        peak_labels=peak_labels,
     )
     plot_bandwidth(
         BENCH_DIR / "benchmark.png",
@@ -325,6 +334,17 @@ def main() -> None:
         "tokens",
         "tinyops.attention_gdn",
         "torch chunked GDN",
+    )
+    plot_tflops(
+        BENCH_DIR / "benchmark_tflops.png",
+        "GDN prefill benchmark (heads=16, head_dim=128, batch=1)",
+        props,
+        prefill_results,
+        "tokens",
+        "tokens",
+        "tinyops.attention_gdn",
+        "torch chunked GDN",
+        peak_by_dtype=peak_by_dtype,
     )
     write_results(
         BENCH_DIR / "benchmark_results_decode.md",
@@ -337,6 +357,8 @@ def main() -> None:
         decode_results,
         "batch",
         "batch",
+        peak_by_dtype=peak_by_dtype,
+        peak_labels=peak_labels,
     )
     plot_bandwidth(
         BENCH_DIR / "benchmark_decode.png",
@@ -348,7 +370,22 @@ def main() -> None:
         "tinyops.attention_gdn",
         "torch eager recurrent",
     )
-    print(f"wrote {BENCH_DIR / 'benchmark.png'} and results tables")
+    plot_tflops(
+        BENCH_DIR / "benchmark_decode_tflops.png",
+        "GDN decode benchmark (heads=16, head_dim=128, seq=1)",
+        props,
+        decode_results,
+        "batch",
+        "batch",
+        "tinyops.attention_gdn",
+        "torch eager recurrent",
+        peak_by_dtype=peak_by_dtype,
+    )
+    print(
+        f"wrote {BENCH_DIR / 'benchmark.png'}, {BENCH_DIR / 'benchmark_tflops.png'}, "
+        f"{BENCH_DIR / 'benchmark_decode.png'}, "
+        f"{BENCH_DIR / 'benchmark_decode_tflops.png'} and results tables"
+    )
 
 
 if __name__ == "__main__":

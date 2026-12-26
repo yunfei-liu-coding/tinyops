@@ -52,15 +52,16 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 
 ## Benchmark
 
-脚本：[benchmark/benchmark.py](../../benchmark/attention_decode/benchmark.py)，结果：[benchmark_results.md](../../benchmark/attention_decode/benchmark_results.md)、[benchmark.png](../../benchmark/attention_decode/benchmark.png)。
+脚本：[benchmark/benchmark.py](../../benchmark/attention_decode/benchmark.py)，结果：[benchmark_results.md](../../benchmark/attention_decode/benchmark_results.md)、[benchmark.png](../../benchmark/attention_decode/benchmark.png)、[benchmark_tflops.png](../../benchmark/attention_decode/benchmark_tflops.png)。
 
-配置：`B=1, Hq=8, Hk=2, D=128, block_size=16`，RTX 3080 Ti，对比 torch（paged gather 到连续 KV + `scaled_dot_product_attention`，含 gather 开销）：
+配置：`B=1, Hq=8, Hk=2, D=128, block_size=16`，RTX 3080 Ti，对比 torch（paged gather 到连续 KV + `scaled_dot_product_attention`，含 gather 开销）。kernel 点积 / softmax / PV 在 fp32 SIMT 下计算（无 Tensor Core），计算屋顶按 FP32 FMA 峰值 34.71 TFLOPS 计：
 
 | seq_len | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
 |---:|---|---|---|
-| 512 | 0.0305 ms (16.6x) / 0.505 ms | 0.0267 ms (14.6x) / 0.388 ms | 0.0267 ms (13.4x) / 0.357 ms |
-| 2048 | 0.0290 ms (33.3x) / 0.963 ms | 0.0282 ms (13.7x) / 0.388 ms | 0.0287 ms (14.0x) / 0.400 ms |
-| 8192 | 0.0679 ms (40.9x) / 2.778 ms | 0.0659 ms (9.0x) / 0.591 ms | 0.0661 ms (8.9x) / 0.585 ms |
+| 512 | 0.0303 ms (16.5x) / 0.499 ms | 0.0264 ms (13.5x) / 0.355 ms | 0.0266 ms (12.9x) / 0.343 ms |
+| 2048 | 0.0337 ms (28.3x) / 0.952 ms | 0.0288 ms (14.7x) / 0.422 ms | 0.0290 ms (13.6x) / 0.394 ms |
+| 8192 | 0.0673 ms (40.3x) / 2.713 ms | 0.0656 ms (8.9x) / 0.583 ms | 0.0657 ms (9.1x) / 0.601 ms |
 
-- 小 `seq_len`（≤ 2048）主要受 kernel launch + split-K reduce 的固定开销支配（~0.027–0.030 ms）；`seq_len=8192` 时 f32 达到 ~247 GB/s（按 `2*Hk*S*D` 计，GQA 4 个 query head 共享 KV，实际 HBM 读取更少，L2 复用后带宽表现更好）。
+- 小 `seq_len`（≤ 2048）主要受 kernel launch + split-K reduce 的固定开销支配（~0.027–0.034 ms）；`seq_len=8192` 时 f32 达到 ~249 GB/s（按 `2*Hk*S*D` 计，GQA 4 个 query head 共享 KV，实际 HBM 读取更少，L2 复用后带宽表现更好）。
+- 算力仅 0.07–0.50 TFLOPS（FP32 屋顶的 0.2–1.4%），远低于计算屋顶，瓶颈在访存与固定开销而非算力。
 - **后续优化方向**：CTA 内按 KV head 共享 KV 加载（GQA 组内一次加载多 query head）、`float4`/`uint4` 向量化 K/V 读取、warp 数量与 split 数按 `seq_len` 动态调优、`__expf` → `exp2f` 预缩放。

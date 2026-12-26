@@ -23,9 +23,12 @@ import tinyops  # noqa: E402
 from _bench_common import (  # noqa: E402
     DTYPES,
     bench_ms,
+    dtype_peak_label,
+    dtype_peak_tflops,
     peak_fp32_tflops,
     peak_memory_bandwidth_gbs,
     plot_bandwidth,
+    plot_tflops,
     write_results,
 )
 
@@ -81,16 +84,20 @@ def main() -> None:
     props = torch.cuda.get_device_properties(device)
     peak_bw = peak_memory_bandwidth_gbs(props)
     peak_tflops = peak_fp32_tflops(props)
+    peak_by_dtype = {name: dtype_peak_tflops(props, dtype) for name, dtype in DTYPES}
+    peak_labels = {name: dtype_peak_label(dtype) for name, dtype in DTYPES}
 
     results: dict[str, list[dict]] = {}
     for name, dtype in DTYPES:
         results[name] = []
+        peak = peak_by_dtype[name]
         for n in PATCHES:
             r = measure(device, dtype, n)
             results[name].append(r)
             print(
                 f"[{name}] patches={n:>5,d}  ours={r['t_ours']:.4f} ms "
-                f"({r['bw_ours']:7.1f} GB/s)  torch={r['t_torch']:.4f} ms "
+                f"({r['bw_ours']:7.1f} GB/s, {r['tf_ours']:6.2f} TFLOPS = "
+                f"{100.0 * r['tf_ours'] / peak:4.1f}% roof)  torch={r['t_torch']:.4f} ms "
                 f"({r['bw_torch']:7.1f} GB/s)  speedup={r['speedup']:.2f}x"
             )
 
@@ -100,11 +107,13 @@ def main() -> None:
         props,
         peak_bw,
         peak_tflops,
-        0,
+        FLOPS_PER_ELEMENT,
         "x + weight + output bytes (flattened patch path; GEMM delegated to linear)",
         results,
         "n",
         "patches",
+        peak_by_dtype=peak_by_dtype,
+        peak_labels=peak_labels,
     )
     plot_bandwidth(
         BENCH_DIR / "benchmark.png",
@@ -116,7 +125,21 @@ def main() -> None:
         "tinyops.patch_embed",
         "torch F.linear",
     )
-    print(f"wrote {BENCH_DIR / 'benchmark.png'} and {BENCH_DIR / 'benchmark_results.md'}")
+    plot_tflops(
+        BENCH_DIR / "benchmark_tflops.png",
+        "Patch embed (K=1536, out=1152)",
+        props,
+        results,
+        "n",
+        "patches",
+        "tinyops.patch_embed",
+        "torch F.linear",
+        peak_by_dtype=peak_by_dtype,
+    )
+    print(
+        f"wrote {BENCH_DIR / 'benchmark.png'}, {BENCH_DIR / 'benchmark_tflops.png'} "
+        f"and {BENCH_DIR / 'benchmark_results.md'}"
+    )
 
 
 if __name__ == "__main__":

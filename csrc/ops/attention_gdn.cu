@@ -241,6 +241,267 @@ __global__ void GdnRecurrentKernel(const T* __restrict__ q, const T* __restrict_
   }
 }
 
+// ---------------------------------------------------------------------------
+// Prefill precompute + streamlined recurrent kernel
+//
+// The fused kernel above recomputes the gates (softplus + exp) and the q/k L2
+// normalization in every value-row warp for every token. For prefill (many
+// tokens) that redundant transcendental work dominates. The two tiny kernels
+// below compute per-token gates and normalized fp32 q/k once, and the
+// streamlined recurrent kernel then only streams q/k and performs the
+// delta-rule rank-1 update.
+// ---------------------------------------------------------------------------
+template <typename T>
+__global__ void GdnGatePrecomputeKernel(const T* __restrict__ a_ptr,
+                                        const T* __restrict__ b_ptr,
+                                        const float* __restrict__ a_log,
+                                        const void* __restrict__ dt_bias, GdnMeta meta,
+                                        float* __restrict__ alpha_out,
+                                        float* __restrict__ beta_out) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = meta.num_tokens * meta.num_v_heads;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t hv = idx % meta.num_v_heads;
+  const float neg_exp_a = -expf(a_log[hv]);
+  const float dt_bias_val = LoadScalarF32(dt_bias, hv, meta.dt_bias_code);
+  const float av = static_cast<float>(a_ptr[idx]);
+  const float bv = static_cast<float>(b_ptr[idx]);
+  alpha_out[idx] = expf(neg_exp_a * GdnSoftplus(av + dt_bias_val));
+  beta_out[idx] = 1.0f / (1.0f + expf(-bv));
+}
+
+// One warp per (token, k head) row, lane-strided layout matching the recurrent
+// kernel so the sum-of-squares reduction order (and result) is identical.
+template <typename T, int ITERS>
+__global__ void GdnQkNormKernel(const T* __restrict__ q, const T* __restrict__ k,
+                                int64_t num_tokens, int64_t num_k_heads, int64_t head_dim,
+                                float l2norm_eps, int use_l2norm, float* __restrict__ qn,
+                                float* __restrict__ kn) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + warp;
+  if (row >= num_tokens * num_k_heads) {
+    return;
+  }
+  const int64_t base = row * head_dim;
+  float q_reg[ITERS];
+  float k_reg[ITERS];
+  float q_sq = 0.0f;
+  float k_sq = 0.0f;
+#pragma unroll
+  for (int r = 0; r < ITERS; ++r) {
+    const int64_t c = static_cast<int64_t>(lane) + r * kWarpSize;
+    if (c < head_dim) {
+      const float qv = static_cast<float>(q[base + c]);
+      const float kv = static_cast<float>(k[base + c]);
+      q_reg[r] = qv;
+      k_reg[r] = kv;
+      q_sq += qv * qv;
+      k_sq += kv * kv;
+    } else {
+      q_reg[r] = 0.0f;
+      k_reg[r] = 0.0f;
+    }
+  }
+  if (use_l2norm) {
+    const float q_inv = rsqrtf(WarpSumAll(q_sq) + l2norm_eps);
+    const float k_inv = rsqrtf(WarpSumAll(k_sq) + l2norm_eps);
+#pragma unroll
+    for (int r = 0; r < ITERS; ++r) {
+      q_reg[r] *= q_inv;
+      k_reg[r] *= k_inv;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < ITERS; ++r) {
+    const int64_t c = static_cast<int64_t>(lane) + r * kWarpSize;
+    if (c < head_dim) {
+      qn[base + c] = q_reg[r];
+      kn[base + c] = k_reg[r];
+    }
+  }
+}
+
+template <typename T, int ITERS, bool kVec4, int kRows>
+__global__ void GdnRecurrentPrecomputedKernel(
+    const float* __restrict__ qn, const float* __restrict__ kn, const T* __restrict__ v,
+    const float* __restrict__ alpha_ptr, const float* __restrict__ beta_ptr,
+    const float* __restrict__ initial_state, float* __restrict__ output_state,
+    T* __restrict__ out, const void* __restrict__ cu_seqlens,
+    const void* __restrict__ state_indices, const void* __restrict__ output_state_indices,
+    GdnMeta meta) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+  const int64_t hv = static_cast<int64_t>(blockIdx.x) % meta.num_v_heads;
+  const int64_t batch = static_cast<int64_t>(blockIdx.x) / meta.num_v_heads;
+  const int64_t v_base =
+      (static_cast<int64_t>(blockIdx.y) * kWarpsPerBlock + warp) * kRows;
+  if (batch >= meta.batch || v_base >= meta.head_dim) {
+    return;
+  }
+
+  const int64_t D = meta.head_dim;
+  const int64_t HV = meta.num_v_heads;
+  const int64_t H = meta.num_k_heads;
+  const int64_t hk = hv / meta.group_size;
+
+  int64_t seq_start;
+  int64_t seq_end;
+  if (meta.has_cu_seqlens) {
+    seq_start = LoadIndex(cu_seqlens, batch, meta.cu_is_i64);
+    seq_end = LoadIndex(cu_seqlens, batch + 1, meta.cu_is_i64);
+  } else {
+    seq_start = batch * meta.seq_len;
+    seq_end = seq_start + meta.seq_len;
+  }
+  seq_start = seq_start < 0 ? 0 : seq_start;
+  seq_end = seq_end > meta.num_tokens ? meta.num_tokens : seq_end;
+  seq_end = seq_end < seq_start ? seq_start : seq_end;
+
+  int64_t in_slot = batch;
+  int64_t out_slot = batch;
+  if (meta.has_state_indices) {
+    in_slot = LoadIndex(state_indices, batch, meta.indices_is_i64);
+    out_slot = meta.has_output_state_indices
+                   ? LoadIndex(output_state_indices, batch, meta.out_indices_is_i64)
+                   : in_slot;
+  }
+  const bool out_active = out_slot >= 0 && out_slot < meta.num_slots;
+
+  float s[kRows][ITERS];
+#pragma unroll
+  for (int ri = 0; ri < kRows; ++ri) {
+#pragma unroll
+    for (int r = 0; r < ITERS; ++r) {
+      s[ri][r] = 0.0f;
+    }
+  }
+  if (meta.has_initial_state) {
+#pragma unroll
+    for (int ri = 0; ri < kRows; ++ri) {
+      const int64_t v_idx = v_base + ri;
+      if (v_idx < D) {
+        const float* row = initial_state + ((in_slot * HV + hv) * D + v_idx) * D;
+        if constexpr (kVec4) {
+          const float4 sv =
+              *reinterpret_cast<const float4*>(row + static_cast<int64_t>(lane) * 4);
+          s[ri][0] = sv.x;
+          s[ri][1] = sv.y;
+          s[ri][2] = sv.z;
+          s[ri][3] = sv.w;
+        } else {
+#pragma unroll
+          for (int r = 0; r < ITERS; ++r) {
+            const int64_t c = static_cast<int64_t>(lane) + r * kWarpSize;
+            if (c < D) {
+              s[ri][r] = row[c];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (int64_t t = seq_start; t < seq_end; ++t) {
+    const int64_t qk_base = (t * H + hk) * D;
+    float q_reg[ITERS];
+    float k_reg[ITERS];
+    if constexpr (kVec4) {
+      const float4 qv = *reinterpret_cast<const float4*>(qn + qk_base + lane * 4);
+      const float4 kv = *reinterpret_cast<const float4*>(kn + qk_base + lane * 4);
+      q_reg[0] = qv.x;
+      q_reg[1] = qv.y;
+      q_reg[2] = qv.z;
+      q_reg[3] = qv.w;
+      k_reg[0] = kv.x;
+      k_reg[1] = kv.y;
+      k_reg[2] = kv.z;
+      k_reg[3] = kv.w;
+    } else {
+#pragma unroll
+      for (int r = 0; r < ITERS; ++r) {
+        const int64_t c = static_cast<int64_t>(lane) + r * kWarpSize;
+        if (c < D) {
+          q_reg[r] = qn[qk_base + c];
+          k_reg[r] = kn[qk_base + c];
+        } else {
+          q_reg[r] = 0.0f;
+          k_reg[r] = 0.0f;
+        }
+      }
+    }
+
+    const int64_t gv = t * HV + hv;
+    const float alpha = alpha_ptr[gv];
+    const float beta = beta_ptr[gv];
+    float dot_sk[kRows];
+#pragma unroll
+    for (int ri = 0; ri < kRows; ++ri) {
+      dot_sk[ri] = 0.0f;
+#pragma unroll
+      for (int r = 0; r < ITERS; ++r) {
+        s[ri][r] *= alpha;
+        dot_sk[ri] += s[ri][r] * k_reg[r];
+      }
+      dot_sk[ri] = WarpSumAll(dot_sk[ri]);
+    }
+
+    float delta[kRows];
+#pragma unroll
+    for (int ri = 0; ri < kRows; ++ri) {
+      const int64_t v_idx = v_base + ri;
+      const float vv =
+          (v_idx < D) ? static_cast<float>(v[gv * D + v_idx]) : 0.0f;
+      delta[ri] = (vv - dot_sk[ri]) * beta;
+    }
+
+    float dot_sq[kRows];
+#pragma unroll
+    for (int ri = 0; ri < kRows; ++ri) {
+      dot_sq[ri] = 0.0f;
+#pragma unroll
+      for (int r = 0; r < ITERS; ++r) {
+        s[ri][r] += delta[ri] * k_reg[r];
+        dot_sq[ri] += s[ri][r] * q_reg[r];
+      }
+      dot_sq[ri] = WarpSumAll(dot_sq[ri]) * meta.scale;
+    }
+    if (lane == 0) {
+#pragma unroll
+      for (int ri = 0; ri < kRows; ++ri) {
+        const int64_t v_idx = v_base + ri;
+        if (v_idx < D) {
+          out[gv * D + v_idx] = static_cast<T>(dot_sq[ri]);
+        }
+      }
+    }
+  }
+
+  if (meta.has_output_state && out_active) {
+#pragma unroll
+    for (int ri = 0; ri < kRows; ++ri) {
+      const int64_t v_idx = v_base + ri;
+      if (v_idx < D) {
+        float* row = output_state + ((out_slot * HV + hv) * D + v_idx) * D;
+        if constexpr (kVec4) {
+          *reinterpret_cast<float4*>(row + static_cast<int64_t>(lane) * 4) =
+              make_float4(s[ri][0], s[ri][1], s[ri][2], s[ri][3]);
+        } else {
+#pragma unroll
+          for (int r = 0; r < ITERS; ++r) {
+            const int64_t c = static_cast<int64_t>(lane) + r * kWarpSize;
+            if (c < D) {
+              row[c] = s[ri][r];
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 template <typename scalar_t, int ITERS>
 void LaunchGdnKernel(const scalar_t* q, const scalar_t* k, const scalar_t* v,
                      const scalar_t* a_ptr, const scalar_t* b_ptr, const float* a_log,
@@ -255,16 +516,69 @@ void LaunchGdnKernel(const scalar_t* q, const scalar_t* k, const scalar_t* v,
       state_indices, output_state_indices, meta);
 }
 
+template <typename scalar_t, int ITERS, bool kVec4, int kRows>
+void LaunchGdnPrecomputed(const scalar_t* q, const scalar_t* k, const scalar_t* v,
+                          const scalar_t* a_ptr, const scalar_t* b_ptr, const float* a_log,
+                          const void* dt_bias, const float* initial_state, float* output_state,
+                          scalar_t* out, const void* cu_seqlens, const void* state_indices,
+                          const void* output_state_indices, const GdnMeta& meta, float* qn,
+                          float* kn, float* alpha, float* beta, cudaStream_t stream) {
+  const int64_t gate_total = meta.num_tokens * meta.num_v_heads;
+  GdnGatePrecomputeKernel<scalar_t>
+      <<<NumBlocks(gate_total), kThreadsPerBlock, 0, stream>>>(a_ptr, b_ptr, a_log, dt_bias, meta,
+                                                               alpha, beta);
+  constexpr int kNormWarps = 4;
+  const int64_t norm_rows = meta.num_tokens * meta.num_k_heads;
+  GdnQkNormKernel<scalar_t, ITERS>
+      <<<static_cast<unsigned int>(CeilDiv(norm_rows, kNormWarps)), kNormWarps * kWarpSize, 0,
+         stream>>>(q, k, meta.num_tokens, meta.num_k_heads, meta.head_dim, meta.l2norm_eps,
+                   meta.use_qk_l2norm, qn, kn);
+  const dim3 grid(static_cast<unsigned int>(meta.batch * meta.num_v_heads),
+                  static_cast<unsigned int>(CeilDiv(meta.head_dim, kWarpsPerBlock * kRows)));
+  GdnRecurrentPrecomputedKernel<scalar_t, ITERS, kVec4, kRows>
+      <<<grid, kWarpsPerBlock * kWarpSize, 0, stream>>>(
+          qn, kn, v, alpha, beta, initial_state, output_state, out, cu_seqlens, state_indices,
+          output_state_indices, meta);
+}
+
 template <typename scalar_t>
 void DispatchGdnCuda(const scalar_t* q, const scalar_t* k, const scalar_t* v,
                      const scalar_t* a_ptr, const scalar_t* b_ptr, const float* a_log,
                      const void* dt_bias, const float* initial_state, float* output_state,
                      scalar_t* out, const void* cu_seqlens, const void* state_indices,
-                     const void* output_state_indices, const GdnMeta& meta,
-                     cudaStream_t stream) {
+                     const void* output_state_indices, const GdnMeta& meta, float* qn,
+                     float* kn, float* alpha, float* beta, cudaStream_t stream) {
   if constexpr (!std::is_same_v<scalar_t, double>) {
     const int64_t D = meta.head_dim;
-    if (D <= kWarpSize) {
+    const bool precompute = qn != nullptr;
+    if (precompute && D == 128) {
+      LaunchGdnPrecomputed<scalar_t, 4, true, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias,
+                                                 initial_state, output_state, out, cu_seqlens,
+                                                 state_indices, output_state_indices, meta, qn, kn,
+                                                 alpha, beta, stream);
+    } else if (precompute) {
+      if (D <= kWarpSize) {
+        LaunchGdnPrecomputed<scalar_t, 1, false, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias,
+                                                    initial_state, output_state, out, cu_seqlens,
+                                                    state_indices, output_state_indices, meta, qn,
+                                                    kn, alpha, beta, stream);
+      } else if (D <= 2 * kWarpSize) {
+        LaunchGdnPrecomputed<scalar_t, 2, false, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias,
+                                                    initial_state, output_state, out, cu_seqlens,
+                                                    state_indices, output_state_indices, meta, qn,
+                                                    kn, alpha, beta, stream);
+      } else if (D <= 4 * kWarpSize) {
+        LaunchGdnPrecomputed<scalar_t, 4, false, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias,
+                                                    initial_state, output_state, out, cu_seqlens,
+                                                    state_indices, output_state_indices, meta, qn,
+                                                    kn, alpha, beta, stream);
+      } else {
+        LaunchGdnPrecomputed<scalar_t, 8, false, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias,
+                                                    initial_state, output_state, out, cu_seqlens,
+                                                    state_indices, output_state_indices, meta, qn,
+                                                    kn, alpha, beta, stream);
+      }
+    } else if (D <= kWarpSize) {
       LaunchGdnKernel<scalar_t, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias, initial_state,
                                    output_state, out, cu_seqlens, state_indices,
                                    output_state_indices, meta, stream);
@@ -607,6 +921,27 @@ std::vector<torch::Tensor> AttentionGdn(
   if (q.is_cuda()) {
     const c10::cuda::CUDAGuard device_guard(q.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    // Prefill with enough tokens to amortize the extra launches: precompute
+    // gates and normalized q/k once instead of per value-row warp.
+    const bool use_precompute = !meta.has_state_indices &&
+                                (meta.seq_len > 1 || meta.has_cu_seqlens) &&
+                                meta.num_tokens >= 64;
+    torch::Tensor qn_t, kn_t, alpha_t, beta_t;
+    float* qn_ptr = nullptr;
+    float* kn_ptr = nullptr;
+    float* alpha_ptr = nullptr;
+    float* beta_ptr = nullptr;
+    if (use_precompute) {
+      auto f32_opts = at::TensorOptions().dtype(at::kFloat).device(q.device());
+      qn_t = torch::empty({num_tokens, num_k_heads, head_dim}, f32_opts);
+      kn_t = torch::empty({num_tokens, num_k_heads, head_dim}, f32_opts);
+      alpha_t = torch::empty({num_tokens, num_v_heads}, f32_opts);
+      beta_t = torch::empty({num_tokens, num_v_heads}, f32_opts);
+      qn_ptr = qn_t.data_ptr<float>();
+      kn_ptr = kn_t.data_ptr<float>();
+      alpha_ptr = alpha_t.data_ptr<float>();
+      beta_ptr = beta_t.data_ptr<float>();
+    }
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, q.scalar_type(), "attention_gdn_cuda", [&] {
           if constexpr (!std::is_same_v<scalar_t, double>) {
@@ -614,7 +949,7 @@ std::vector<torch::Tensor> AttentionGdn(
                 q.data_ptr<scalar_t>(), k.data_ptr<scalar_t>(), v.data_ptr<scalar_t>(),
                 a.data_ptr<scalar_t>(), b.data_ptr<scalar_t>(), a_log.data_ptr<float>(),
                 dt_bias.data_ptr(), initial_ptr, output_ptr, out.data_ptr<scalar_t>(), cu_ptr,
-                idx_ptr, oidx_ptr, meta, stream);
+                idx_ptr, oidx_ptr, meta, qn_ptr, kn_ptr, alpha_ptr, beta_ptr, stream);
           }
         });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());

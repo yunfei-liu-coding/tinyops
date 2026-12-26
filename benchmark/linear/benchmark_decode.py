@@ -13,10 +13,6 @@ import argparse
 import sys
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
 import torch  # noqa: E402
 
 BENCH_DIR = Path(__file__).resolve().parent
@@ -29,8 +25,12 @@ import tinyops  # noqa: E402
 from _bench_common import (  # noqa: E402
     DTYPES,
     bench_ms,
+    dtype_peak_label,
+    dtype_peak_tflops,
     peak_fp32_tflops,
     peak_memory_bandwidth_gbs,
+    plot_bandwidth,
+    plot_tflops,
     write_results,
 )
 
@@ -83,26 +83,6 @@ def measure(device: torch.device, dtype: torch.dtype, m: int) -> dict:
     )
 
 
-def plot_bandwidth(path: Path, props, results: dict) -> None:
-    fig, axes = plt.subplots(1, len(DTYPES), figsize=(4.8 * len(DTYPES), 4.2), squeeze=False)
-    for col, (name, _) in enumerate(DTYPES):
-        rows = results[name]
-        xs = [r["m"] for r in rows]
-        ax = axes[0][col]
-        ax.plot(xs, [r["bw_ours"] for r in rows], "o-", label="tinyops.linear")
-        ax.plot(xs, [r["bw_torch"] for r in rows], "s--", label="torch F.linear (cuBLAS)")
-        ax.set_xscale("log", base=2)
-        ax.set_xlabel("M (tokens)")
-        ax.set_ylabel("effective bandwidth (GB/s)")
-        ax.set_title(f"{name}: decode bandwidth")
-        ax.grid(True, which="both", alpha=0.3)
-        ax.legend(loc="upper right")
-    fig.suptitle(f"Linear decode benchmark (N = K = 4096, with bias) on {props.name}")
-    fig.tight_layout()
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda:0")
@@ -111,16 +91,20 @@ def main() -> None:
     props = torch.cuda.get_device_properties(device)
     peak_bw = peak_memory_bandwidth_gbs(props)
     peak_tflops = peak_fp32_tflops(props)
+    peak_by_dtype = {name: dtype_peak_tflops(props, dtype) for name, dtype in DTYPES}
+    peak_labels = {name: dtype_peak_label(dtype) for name, dtype in DTYPES}
 
     results: dict[str, list[dict]] = {}
     for name, dtype in DTYPES:
         results[name] = []
+        peak = peak_by_dtype[name]
         for m in MS:
             r = measure(device, dtype, m)
             results[name].append(r)
             print(
                 f"[decode {name}] M={m:>5,d}  ours={r['t_ours']:.4f} ms "
-                f"({r['bw_ours']:6.1f} GB/s, {r['tf_ours']:6.2f} TFLOPS)  "
+                f"({r['bw_ours']:6.1f} GB/s, {r['tf_ours']:6.2f} TFLOPS = "
+                f"{100.0 * r['tf_ours'] / peak:4.1f}% roof)  "
                 f"torch={r['t_torch']:.4f} ms ({r['bw_torch']:6.1f} GB/s)  "
                 f"speedup={r['speedup']:.2f}x"
             )
@@ -136,9 +120,34 @@ def main() -> None:
         results,
         "m",
         "M",
+        peak_by_dtype=peak_by_dtype,
+        peak_labels=peak_labels,
     )
-    plot_bandwidth(BENCH_DIR / "decode.png", props, results)
-    print(f"wrote {BENCH_DIR / 'decode_results.md'} and {BENCH_DIR / 'decode.png'}")
+    plot_bandwidth(
+        BENCH_DIR / "decode.png",
+        "Linear decode (N = K = 4096, with bias)",
+        props,
+        results,
+        "m",
+        "M (tokens)",
+        "tinyops.linear",
+        "torch F.linear (cuBLAS)",
+    )
+    plot_tflops(
+        BENCH_DIR / "decode_tflops.png",
+        "Linear decode (N = K = 4096, with bias)",
+        props,
+        results,
+        "m",
+        "M (tokens)",
+        "tinyops.linear",
+        "torch F.linear (cuBLAS)",
+        peak_by_dtype=peak_by_dtype,
+    )
+    print(
+        f"wrote {BENCH_DIR / 'decode_results.md'}, {BENCH_DIR / 'decode.png'} "
+        f"and {BENCH_DIR / 'decode_tflops.png'}"
+    )
 
 
 if __name__ == "__main__":

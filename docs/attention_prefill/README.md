@@ -25,11 +25,14 @@ out = tinyops.attention_prefill(
 
 ### fp16 / bf16：Tensor Core 路径（`AttentionPrefillTcKernel`）
 
-- `mma.sync.aligned.m16n8k16.row.col.f32.f16/bf16.f16/bf16.f32`（sm_80+），每个 warp 负责 16 个 query 行；`D ≤ 128` 时使用 8 warps（256 线程，CTA 共 128 个 query 行），`D = 256` 时使用 4 warps（共享内存约 71 KB），`kBK = 64`（`D = 256` 时为 32）。
-- **GQA KV 共享**：同一 KV head 对应的多个 query head 被打包进同一个 CTA（`heads_per_cta = 2^min(v2(group), log2(kWarps))`，如 `Hq=8, Hk=2` 时 4 个 query head × 32 行），K/V tile 只加载一次并被所有 head 复用，同时减少 KV 全局/L2 读取、共享内存写入与 `__syncthreads` 次数。当总行数不足（CTA 数 < 0.75 × SM 数）时自动退回 4-warp 版本以保持并行度。
-- 共享内存：`sQ [kWarps*16][Dpad+8]`、`sK [BK][Dpad+8]`（行主序，padding 消除 bank 冲突；`Dpad = ceil(D/16)*16`，`D = 72` 时补 8 列零使 k-chunk 为 16 的倍数）、`sVt [D][BK+8]`（V 转置存储，使 PV 的 B fragment 可用 32-bit 向量读取）。
-- FA2 寄存器流：QK 的 A fragment 按 k-chunk 加载并复用于所有 n-tile；S 的 m16n8k16 accumulator 布局天然匹配 PV 的 A fragment（行 `group_id` / `group_id+8`，列 `2*tid_in_group`），**P 不落共享内存**，寄存器内 fp32→16-bit 打包后直接送入 PV mma；O accumulator 的按行 rescale（乘 `alpha`）与归一化写回同样直接操作寄存器。
-- online softmax：每个 lane 持有 2 行 × `BK/4` 列的 score，行 max/sum 仅在 4 个同组 lane 内用 2 次 `shfl_xor` 归约，`exp` 每个 score 只算一次。
+- `mma.sync.aligned.m16n8k16.row.col.f32.f16/bf16.f16/bf16.f32`（sm_80+），每个 warp 负责 16 个 query 行，固定 4-warp CTA（128 线程，CTA 共 64 个 query 行）；`kBK = 64`（`D = 256` 时为 32）。
+- **GQA KV 共享**：同一 KV head 对应的多个 query head 被打包进同一个 CTA（`heads_per_cta = 2^min(v2(group), log2(kWarps))`，如 `Hq=8, Hk=2` 时 4 个 query head × 16 行），K/V tile 只加载一次并被所有 head 复用。
+- **Q 常驻寄存器**：`D ≤ 128` 时 Q 的 A fragment 直接从全局内存按 `uint32` 读入寄存器（`qa[kKChunks][4]`），不再占用共享内存；`D = 256` 时保留 `sQ` staging。`D ≤ 128` 的共享内存仅 `2 * kBK * kPad * sizeof(T)`（`D = 128, kBK = 64` 时 34.8 KB），每个 SM 可驻留 2 个 CTA 以隐藏 softmax / mma 阶段延迟。
+- 共享内存：`sK [BK][Dpad+8]`、`sV [BK][Dpad+8]`（均行主序，`kPad = Dpad + 8` 使行步长 16B 对齐并消除 bank 冲突；`Dpad = ceil(D/16)*16`，`D = 72` 时补 8 列零使 k-chunk 为 16 的倍数）；`D = 256` 额外有 `sQ`。
+- **`ldmatrix` fragment 加载**：K 用 `ldmatrix.sync.aligned.m8n8.x4.shared.b16` 一次加载两个 n-tile，V 用 `ldmatrix...x4.trans` / `x2.trans`（作为 PV 的 B 操作数，无需预转置 V；`D = 72` 时 `kDTiles = 9` 为奇数，最后一个 d-tile 用 `x2.trans` 收尾）。
+- FA2 寄存器流：QK 的 A fragment 常驻寄存器并复用于所有 n-tile；S 的 m16n8k16 accumulator 布局天然匹配 PV 的 A fragment（行 `group_id` / `group_id+8`，列 `2*tid_in_group`），**P 不落共享内存**，寄存器内 fp32→16-bit 打包后直接送入 PV mma；O accumulator 的按行 rescale（乘 `alpha`）与归一化写回同样直接操作寄存器。
+- online softmax：每个 lane 持有 2 行 × `BK/4` 列的 score，行 max/sum 仅在 4 个同组 lane 内用 2 次 `shfl_xor` 归约；使用 base-2 指数（`sm_scale` 预乘 `log2(e)`，`ex2.approx.f32`）与无分支 rescale（`msafe = m_new > -inf ? m_new : 0`）；完整 tile（无 causal mask、无越界行）走免 mask 快速路径。
+- **调度**：padded 路径按反序（`gridDim.x - 1 - blockIdx.x`）发射 tile，使 causal 下最重的 tile 优先调度，减少尾部延迟（fp32 SIMT 路径同样使用反序调度）。
 - `D = 256` 时 O accumulator 为 32 个 m16n8k16 tile（每线程 128 个 fp32 寄存器）。
 
 ### fp32：SIMT 路径（`AttentionPrefillKernel`）
@@ -56,27 +59,36 @@ python -m pytest tests/test_attention_prefill.py -q   # 453 passed
 
 脚本：[benchmark_prefill.py](file:///d:/work2027/tinyops/benchmark/attention_prefill/benchmark_prefill.py)，结果：[prefill_results.md](file:///d:/work2027/tinyops/benchmark/attention_prefill/prefill_results.md)、[prefill.png](file:///d:/work2027/tinyops/benchmark/attention_prefill/prefill.png)。
 
-配置：`B = 1, Hq = 8, Hk = 2, D = 128, is_causal = True`，RTX 3080 Ti，对比 `torch.nn.functional.scaled_dot_product_attention(enable_gqa=True)`：
+配置：`B = 1, Hq = 8, Hk = 2, D = 128, is_causal = True`，RTX 3080 Ti，对比 `torch.nn.functional.scaled_dot_product_attention(enable_gqa=True)`。计算屋顶（名义时钟 1695 MHz）：fp32 为 FP32 SIMT FMA 峰值 34.71 TFLOPS；f16/bf16 为 Tensor Core（FP32 累加）峰值 69.42 TFLOPS。
 
 | S | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
 |---:|---|---|---|
-| 512 | 0.129 ms (1.16x) / 0.151 ms | 0.044 ms (0.82x) / 0.036 ms | 0.044 ms (0.83x) / 0.037 ms |
-| 1024 | 0.387 ms (1.10x) / 0.426 ms | 0.112 ms (0.72x) / 0.080 ms | 0.112 ms (0.72x) / 0.081 ms |
-| 2048 | 1.077 ms (1.02x) / 1.103 ms | 0.312 ms (0.60x) / 0.187 ms | 0.312 ms (0.60x) / 0.187 ms |
-| 4096 | 3.838 ms (0.96x) / 3.702 ms | 0.929 ms (0.65x) / 0.608 ms | 0.931 ms (0.65x) / 0.608 ms |
+| 512 | 0.126 ms (1.19x) / 0.150 ms | 0.033 ms (1.07x) / 0.036 ms | 0.034 ms (1.07x) / 0.036 ms |
+| 1024 | 0.364 ms (1.17x) / 0.426 ms | 0.081 ms (1.00x) / 0.081 ms | 0.080 ms (1.00x) / 0.081 ms |
+| 2048 | 1.173 ms (1.09x) / 1.277 ms | 0.187 ms (1.00x) / 0.187 ms | 0.187 ms (1.00x) / 0.187 ms |
+| 4096 | 3.787 ms (0.98x) / 3.712 ms | 0.554 ms (1.09x) / 0.604 ms | 0.554 ms (1.10x) / 0.611 ms |
 
-- **fp32**：与 torch 的 memory-efficient SDPA 持平或略优（4.2–9.0 TFLOPS）。
-- **fp16 / bf16**：Tensor Core 路径达到 12–37 TFLOPS，为 torch FlashAttention 的 0.60–0.83x（GQA KV 共享 + 8-warp CTA 前为 0.50–0.83x，再之前 SIMT 路径仅 0.14–0.41x）。
-- **后续优化方向**：`ldmatrix` 替代标量共享读取、`D = 128` 下降低共享内存占用以提升 occupancy、`D = 256` 启用 8-warp / KV 共享、fp32 路径进一步优化。
+计算吞吐（`prefill_results.md` 含 `%peak` 列）：
+
+| S | f32 TFLOPS (% roof) | f16 TFLOPS (% roof) | bf16 TFLOPS (% roof) |
+|---:|---:|---:|---:|
+| 512 | 4.27 (12.3%) | 16.13 (23.2%) | 16.04 (23.1%) |
+| 1024 | 5.90 (17.0%) | 26.68 (38.4%) | 26.76 (38.5%) |
+| 2048 | 7.33 (21.1%) | 46.03 (66.3%) | 45.95 (66.2%) |
+| 4096 | 9.08 (26.1%) | 62.08 (89.4%) | 62.04 (89.4%) |
+
+- **fp32**：与 torch 的 memory-efficient SDPA 持平或略优（4.3–9.1 TFLOPS，为 FP32 屋顶的 12–26%）。
+- **fp16 / bf16**：Tensor Core 路径达到 16–62 TFLOPS，为 Tensor Core 屋顶（69.42 TFLOPS）的 23–89%（`S = 4096` 已接近屋顶，比 torch FlashAttention 快 ~1.1x；`S = 512` 受小网格并行度限制）；相比优化前（`S = 4096` 0.932 ms / 36.9 TFLOPS / 53% 屋顶）提升约 1.7x。
+- **后续优化方向**：`D = 256` 启用 GQA KV 共享、小 S（低并行度）场景的 split-K / 更小 tile 调优、fp32 路径进一步优化。
 
 ## TODO（后续优化，暂缓）
 
 - [ ] **fp16/bf16 Tensor Core 路径**
-  - [ ] `ldmatrix.x4` 替代标量 `uint32_t` 共享读取（Q/K/V fragment 加载）
-  - [ ] `D = 128` 降低共享内存占用（如 K/V 复用、`kBK = 32` 与 occupancy 折中）以提升 occupancy
-  - [ ] `D = 256` 启用 8-warp + GQA KV 共享（当前仅 4-warp，71 KB shared）
-  - [ ] QK 的 `sm_scale` 预乘到 Q（减少每 score 一次乘法）
-  - [ ] 尾块 causal mask 的跳过（非对角块免 mask 分支）与 `exp2f` 替代 `__expf`
+  - [x] `ldmatrix.x4` 替代标量 `uint32_t` 共享读取（K/V fragment 加载）
+  - [x] `D = 128` 降低共享内存占用（Q 常驻寄存器，4-warp CTA，`D = 128` 时 34.8 KB → 2 CTA/SM）
+  - [ ] `D = 256` 启用 8-warp + GQA KV 共享（当前仅 4-warp，需保留 `sQ` staging）
+  - [x] base-2 softmax（`sm_scale` 预乘 `log2(e)` + `ex2.approx.f32`）、完整 tile 免 mask 快速路径、无分支 rescale
+  - [x] padded 路径反序 tile 调度（最重 tile 先发）
 - [ ] **fp32 SIMT 路径**
   - [ ] 降低共享内存占用、提升 occupancy；向量化 P 写回与 V 读取
   - [ ] 小 S（低并行度）场景的 split-K / 更小 tile 调优

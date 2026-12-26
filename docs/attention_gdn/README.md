@@ -43,7 +43,12 @@ o[t, hv] = scale * (S @ q[t, hk])
   - `ITERS ∈ {1, 2, 4, 8}` 按 `D <= 32 / 64 / 128 / 256` 模板分派，减少小 head_dim 的寄存器占用；
   - 支持 `cu_seqlens`（int32/int64，ragged 时把 token 区间裁剪到 `[0, num_tokens]`）、`state_indices` / `output_state_indices`（int32/int64，inactive 时 lane 0 清零输出并跳过状态读写）、`output_state` 与 `initial_state` 别名（原地更新）；
   - 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步，兼容 CUDA Graph。
-  - 说明：当前 prefill 也走同一递推 kernel（状态常驻寄存器、无全局中间缓冲）；chunked（chunk=64）prefill 作为后续优化项（可进一步提升长序列 prefill 的算力利用率）。
+  - **prefill 预计算路径**：当 `!state_indices` 且（padded `seq_len > 1` 或 ragged）且 `num_tokens >= 64` 时，先由两个轻量 kernel 一次性预计算：
+    - `GdnGatePrecomputeKernel`：按 `(t, hv)` 计算 `alpha = exp(-exp(a_log) * softplus(a + dt_bias))`、`beta = sigmoid(b)`（fp32，共 `num_tokens * HV` 个元素，保持原 `expf`/`log1pf` 公式）；
+    - `GdnQkNormKernel`：按 `(t, hk)` 一个 warp 做 fp32 q/k L2 归一化（lane-strided 布局与主 kernel 一致，归约顺序相同），写出 fp32 `qn / kn`；
+    - `GdnRecurrentPrecomputedKernel`：主循环不再做 softplus/exp 与 L2 归一化，只流式读取 `qn / kn` 与 `alpha / beta` 做 delta-rule rank-1 更新；`head_dim == 128` 时每 lane 负责 4 个连续 key 列，`qn / kn` 读取与状态读写均为 `float4`（`kVec4`）。
+    - 预计算把原先每个 value-row warp 每 token 重复计算的 softplus/exp 与 L2 归一化从主循环中移除，长序列 prefill 提速约 2.2x。
+  - 说明：decode（`seq_len == 1`）仍走单 kernel 融合递推路径（避免额外 launch 开销）；chunked Tensor Core prefill 仍为后续优化项。
 - **CPU 路径**：按 `(batch, hv, t, v_idx)` 标量递推，fp32 计算，状态在局部缓冲中更新后写回。
 
 ## 测试
@@ -68,30 +73,35 @@ o[t, hv] = scale * (S @ q[t, hk])
   - prefill：`batch = 1`，`seq ∈ {16, 64, 256, 1024}`，对比向量化 chunked PyTorch 参考实现（chunk=64，matmul + `solve_triangular`）
   - decode：`seq = 1` + state pool，`batch ∈ {1, 8, 32, 64}`，对比单步 eager PyTorch 递推
 - 指标：每 token 每 head 约 `7 * D^2` FLOPs（decay + `S@k` + 状态更新 + `S@q`）；访存包含输入、输出与 fp32 状态读写
+- 计算屋顶：kernel 为 fp32 SIMT 递推更新（无 Tensor Core），三种 dtype 均按 FP32 FMA 峰值 34.71 TFLOPS 计
 
 ![GDN prefill benchmark](../../benchmark/attention_gdn/benchmark.png)
 
+![GDN prefill TFLOPS](../../benchmark/attention_gdn/benchmark_tflops.png)
+
 ![GDN decode benchmark](../../benchmark/attention_gdn/benchmark_decode.png)
+
+![GDN decode TFLOPS](../../benchmark/attention_gdn/benchmark_decode_tflops.png)
 
 完整数据见 [benchmark_results.md](../../benchmark/attention_gdn/benchmark_results.md) 与 [benchmark_results_decode.md](../../benchmark/attention_gdn/benchmark_results_decode.md)。关键尺寸：
 
 prefill（`seq = 1,024`）：
 
-| dtype | tinyops (ms) | tinyops TFLOPS | torch (ms) | speedup |
+| dtype | tinyops (ms) | tinyops TFLOPS (% roof) | torch (ms) | speedup |
 |---|---:|---:|---:|---:|
-| float32 | 1.5942 | 1.18 | 14.4630 | 9.07x |
-| float16 | 1.4053 | 1.34 | 10.9763 | 7.81x |
-| bfloat16 | 1.4109 | 1.33 | 11.0469 | 7.83x |
+| float32 | 0.7803 | 2.41 (6.9%) | 9.1259 | 11.70x |
+| float16 | 0.6474 | 2.90 (8.4%) | 9.0373 | 13.96x |
+| bfloat16 | 0.6472 | 2.90 (8.4%) | 9.4638 | 14.62x |
 
 decode（`batch = 32`）：
 
-| dtype | tinyops (ms) | tinyops GB/s | torch (ms) | speedup |
-|---|---:|---:|---:|---:|
-| float32 | 0.0909 | 749.8 | 0.4759 | 5.24x |
-| float16 | 0.0889 | 760.6 | 0.5631 | 6.33x |
-| bfloat16 | 0.0889 | 760.9 | 0.5204 | 5.85x |
+| dtype | tinyops (ms) | tinyops GB/s | tinyops TFLOPS (% roof) | torch (ms) | speedup |
+|---|---:|---:|---:|---:|---:|
+| float32 | 0.0910 | 749.1 | 0.65 (1.9%) | 0.4722 | 5.19x |
+| float16 | 0.0890 | 760.0 | 0.66 (1.9%) | 0.5269 | 5.92x |
+| bfloat16 | 0.0890 | 760.2 | 0.66 (1.9%) | 0.5016 | 5.64x |
 
-结论：decode 为状态读写带宽受限，达到 ~760 GB/s（理论峰值 912 GB/s 的 ~83%），比 eager PyTorch 快 4.3–46x；prefill 走同一寄存器常驻状态的递推 kernel，比 chunked PyTorch 组合实现快 7.3–41x，长序列下为顺序递推的算力受限（~1.3 TFLOPS），后续可用 chunked prefill kernel 提升。
+结论：decode 为状态读写带宽受限，达到 ~760 GB/s（理论峰值 912 GB/s 的 ~83%），算力仅 0.66 TFLOPS（屋顶的 1.9%），比 eager PyTorch 快 4.3–35.1x；prefill 经预计算 gates 与归一化 q/k 后（`seq = 1,024` 从 1.59 / 1.40 / 1.41 ms 降至 0.78 / 0.65 / 0.65 ms，约 2.0–2.2x），比 chunked PyTorch 组合实现快 11.7–14.6x；长序列仍受 token 间顺序递推依赖与 warp 归约延迟限制（2.4–2.9 TFLOPS，FP32 屋顶的 7–8%），后续可用 chunked prefill kernel（Tensor Core GEMM 分块）进一步提升算力利用率。
 
 ### 复现
 

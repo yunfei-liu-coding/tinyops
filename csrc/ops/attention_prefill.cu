@@ -159,7 +159,8 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
     k_len = ke - ks;
   } else {
     b = blockIdx.z;
-    q_local_start = static_cast<int64_t>(blockIdx.x) * kBQ;
+    // Heaviest (largest q_local_start) tiles first to reduce causal tail latency.
+    q_local_start = static_cast<int64_t>(gridDim.x - 1 - blockIdx.x) * kBQ;
     q_len = p.seq_q_len;
     k_seq_start = 0;
     k_len = p.seq_k_len;
@@ -622,6 +623,40 @@ struct Mma<__nv_bfloat16> {
   }
 };
 
+__device__ __forceinline__ uint32_t SmemAddress(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+// ldmatrix x4 (non-transposed): loads a 16x16 b16 tile into 4 mma A-fragment
+// registers. Lane l supplies the address of matrix row (l & 15) at column
+// offset ((l >> 4) & 1) * 8 (16B aligned).
+__device__ __forceinline__ void LdMatrixX4(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(SmemAddress(p)));
+}
+
+// ldmatrix x4 transposed: loads two 16x8 tiles of a transposed B operand
+// (V^T for P @ V) into {b0_dt, b1_dt, b0_dt1, b1_dt1}.
+__device__ __forceinline__ void LdMatrixX4Trans(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(SmemAddress(p)));
+}
+
+__device__ __forceinline__ void LdMatrixX2Trans(uint32_t (&r)[2], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+               : "=r"(r[0]), "=r"(r[1])
+               : "r"(SmemAddress(p)));
+}
+
+// Hardware exp2 approximation (MUFU.EX2); exp2(-inf) == 0.
+__device__ __forceinline__ float Exp2Approx(float x) {
+  float r;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
 // FA2-style kernel: kWarps x 16 query rows per CTA (128 rows for 8 warps, 64
 // for 4). Query heads sharing the same KV head are packed into one CTA so the
 // K/V tile is loaded once and reused across all heads (GQA sharing).
@@ -634,13 +669,14 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
   constexpr int kThreads = 32 * kWarps;
   constexpr int kRowsPerCta = kWarps * 16;
   constexpr int kDPad = (kD + 15) / 16 * 16;
-  constexpr int kQPad = kDPad + 8;
-  constexpr int kKPad = kDPad + 8;
-  constexpr int kVPad = kBK + 8;
+  constexpr int kPad = kDPad + 8;  // 16B-aligned row stride for ldmatrix
   constexpr int kNTiles = kBK / 8;
   constexpr int kKChunks = kDPad / 16;
   constexpr int kPVChunks = kBK / 16;
   constexpr int kDTiles = kD / 8;
+  // D <= 128 keeps the Q fragments in registers (frees sQ for 2 CTAs/SM);
+  // D = 256 keeps sQ in shared memory to bound register pressure.
+  constexpr bool kQRegs = (kD <= 128);
 
   // GQA grouping: pack as many query heads sharing one KV head as fits.
   const int heads_per_cta = p.heads_per_cta;
@@ -682,7 +718,9 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
     k_len = ke - ks;
   } else {
     b = blockIdx.z;
-    q_local_start = static_cast<int64_t>(blockIdx.x) * rows_per_head;
+    // Heaviest (largest q_local_start) tiles first: with causal masking they
+    // process the most KV tiles, so launching them first reduces tail latency.
+    q_local_start = static_cast<int64_t>(gridDim.x - 1 - blockIdx.x) * rows_per_head;
     q_len = p.seq_q_len;
     k_seq_start = 0;
     k_len = p.seq_k_len;
@@ -721,9 +759,10 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
   const int num_kv_tiles = static_cast<int>((k_limit + kBK - 1) / kBK);
 
   extern __shared__ char smem_raw[];
+  constexpr int kQElems = kQRegs ? 0 : kRowsPerCta * kPad;
   T* sQ = reinterpret_cast<T*>(smem_raw);
-  T* sK = sQ + kRowsPerCta * kQPad;
-  T* sVt = sK + kBK * kKPad;
+  T* sK = sQ + kQElems;
+  T* sV = sK + kBK * kPad;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -752,8 +791,34 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
     o_row_stride = kD;
   }
 
-  // ---- load Q tile: sQ[row][d] (row = head_local * rows_per_head + seq_row) ----
-  {
+  // ---- Q fragments: registers (kD <= 128) or staged in sQ (kD = 256) ----
+  uint32_t qa[kQRegs ? kKChunks : 1][4];
+  if constexpr (kQRegs) {
+    const int q_row0 = row_base + group_id;
+    const int q_row1 = q_row0 + 8;
+    const int64_t q_pos0_q = q_local_start + q_row0;
+    const int64_t q_pos1_q = q_local_start + q_row1;
+    const T* qrow0 = q_base + static_cast<int64_t>(q_row0) * q_row_stride;
+    const T* qrow1 = q_base + static_cast<int64_t>(q_row1) * q_row_stride;
+#pragma unroll
+    for (int kc = 0; kc < kKChunks; ++kc) {
+      const int c0 = kc * 16 + tid_in_group * 2;
+      const int c1 = c0 + 8;
+      uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+      if (q_pos0_q < q_len) {
+        if (c0 < kD) v0 = *reinterpret_cast<const uint32_t*>(qrow0 + c0);
+        if (c1 < kD) v2 = *reinterpret_cast<const uint32_t*>(qrow0 + c1);
+      }
+      if (q_pos1_q < q_len) {
+        if (c0 < kD) v1 = *reinterpret_cast<const uint32_t*>(qrow1 + c0);
+        if (c1 < kD) v3 = *reinterpret_cast<const uint32_t*>(qrow1 + c1);
+      }
+      qa[kc][0] = v0;
+      qa[kc][1] = v1;
+      qa[kc][2] = v2;
+      qa[kc][3] = v3;
+    }
+  } else {
     constexpr int kChunks = kDPad / 8;
     constexpr int kTasks = kRowsPerCta * kChunks;
     for (int t = tid; t < kTasks; t += kThreads) {
@@ -770,7 +835,7 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
                            : q + ((b * p.Hq + qh) * p.seq_q_len + q_pos) * kD;
         raw = *reinterpret_cast<const uint4*>(src + d0);
       }
-      *reinterpret_cast<uint4*>(&sQ[row * kQPad + d0]) = raw;
+      *reinterpret_cast<uint4*>(&sQ[row * kPad + d0]) = raw;
     }
   }
 
@@ -790,16 +855,16 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
 
   const int q_row0 = row_base + group_id;
   const int q_row1 = q_row0 + 8;
-  const int q_pos0 = static_cast<int>(q_local_start) + q_row0;
-  const int q_pos1 = static_cast<int>(q_local_start) + q_row1;
-  const int srow0 = warp * 16 + group_id;
-  const int srow1 = srow0 + 8;
+  const int warp_q_min = static_cast<int>(q_local_start) + row_base;
+  const int q_pos0 = warp_q_min + group_id;
+  const int q_pos1 = q_pos0 + 8;
+  const float scale_log2 = p.sm_scale * 1.4426950408889634f;
 
   for (int tile = 0; tile < num_kv_tiles; ++tile) {
     const int64_t k_tile_start = static_cast<int64_t>(tile) * kBK;
     __syncthreads();
 
-    // ---- load K tile: sK[kk][d] ----
+    // ---- load K and V tiles (both row-major: sK[kk][d], sV[kk][d]) ----
     {
       constexpr int kChunks = kDPad / 8;
       constexpr int kTasks = kBK * kChunks;
@@ -807,41 +872,14 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
         const int kk = t / kChunks;
         const int d0 = (t % kChunks) * 8;
         const int64_t k_row = k_tile_start + kk;
-        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+        uint4 raw_k = make_uint4(0u, 0u, 0u, 0u);
+        uint4 raw_v = make_uint4(0u, 0u, 0u, 0u);
         if (d0 < kD && k_row < k_limit) {
-          raw = *reinterpret_cast<const uint4*>(k_base + k_row * kv_row_stride + d0);
+          raw_k = *reinterpret_cast<const uint4*>(k_base + k_row * kv_row_stride + d0);
+          raw_v = *reinterpret_cast<const uint4*>(v_base + k_row * kv_row_stride + d0);
         }
-        *reinterpret_cast<uint4*>(&sK[kk * kKPad + d0]) = raw;
-      }
-    }
-    // ---- load V tile transposed: sVt[d][kk] ----
-    {
-      constexpr int kPairs = kBK / 2;
-      constexpr int kChunks = kD / 8;
-      constexpr int kPrPerWarp = kPairs / kWarps;
-      constexpr int kChunkGroups = 32 / kPrPerWarp;
-      const int pr = warp * kPrPerWarp + (lane % kPrPerWarp);
-      const int chunk_local = lane / kPrPerWarp;
-      const int64_t k_row0 = k_tile_start + 2 * pr;
-      const int64_t k_row1 = k_row0 + 1;
-      for (int cb = chunk_local; cb < kChunks; cb += kChunkGroups) {
-        const int d0 = cb * 8;
-        uint4 ra = make_uint4(0u, 0u, 0u, 0u);
-        uint4 rb = make_uint4(0u, 0u, 0u, 0u);
-        if (k_row0 < k_limit) {
-          ra = *reinterpret_cast<const uint4*>(v_base + k_row0 * kv_row_stride + d0);
-        }
-        if (k_row1 < k_limit) {
-          rb = *reinterpret_cast<const uint4*>(v_base + k_row1 * kv_row_stride + d0);
-        }
-        float fa[8];
-        float fb[8];
-        Conv<T>::Unpack8(ra, fa);
-        Conv<T>::Unpack8(rb, fb);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          Conv<T>::PackStore2(&sVt[(d0 + i) * kVPad + 2 * pr], fa[i], fb[i]);
-        }
+        *reinterpret_cast<uint4*>(&sK[kk * kPad + d0]) = raw_k;
+        *reinterpret_cast<uint4*>(&sV[kk * kPad + d0]) = raw_v;
       }
     }
     __syncthreads();
@@ -857,45 +895,66 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
     }
 #pragma unroll
     for (int kc = 0; kc < kKChunks; ++kc) {
-      const int col = kc * 16 + tid_in_group * 2;
       uint32_t a[4];
-      a[0] = *reinterpret_cast<const uint32_t*>(&sQ[srow0 * kQPad + col]);
-      a[1] = *reinterpret_cast<const uint32_t*>(&sQ[srow1 * kQPad + col]);
-      a[2] = *reinterpret_cast<const uint32_t*>(&sQ[srow0 * kQPad + col + 8]);
-      a[3] = *reinterpret_cast<const uint32_t*>(&sQ[srow1 * kQPad + col + 8]);
+      if constexpr (kQRegs) {
+        a[0] = qa[kc][0];
+        a[1] = qa[kc][1];
+        a[2] = qa[kc][2];
+        a[3] = qa[kc][3];
+      } else {
+        LdMatrixX4(a, &sQ[(warp * 16 + (lane & 15)) * kPad + kc * 16 + ((lane >> 4) & 1) * 8]);
+      }
+      const int kcol = kc * 16 + ((lane >> 4) & 1) * 8;
+      const int krow = ((lane >> 3) & 1) * 8 + (lane & 7);
 #pragma unroll
-      for (int nt = 0; nt < kNTiles; ++nt) {
-        const int krow = nt * 8 + group_id;
-        uint32_t b[2];
-        b[0] = *reinterpret_cast<const uint32_t*>(&sK[krow * kKPad + col]);
-        b[1] = *reinterpret_cast<const uint32_t*>(&sK[krow * kKPad + col + 8]);
-        Mma<T>::Run(accS[nt], a, b);
+      for (int nt = 0; nt < kNTiles; nt += 2) {
+        uint32_t kb[4];
+        LdMatrixX4(kb, &sK[(nt * 8 + krow) * kPad + kcol]);
+        const uint32_t b0[2] = {kb[0], kb[2]};
+        const uint32_t b1[2] = {kb[1], kb[3]};
+        Mma<T>::Run(accS[nt], a, b0);
+        Mma<T>::Run(accS[nt + 1], a, b1);
       }
     }
 
-    // ---- mask + online softmax ----
+    // ---- mask + online softmax (base-2 domain, ex2.approx) ----
     float max0 = -INFINITY;
     float max1 = -INFINITY;
     const int causal_off = static_cast<int>(k_len - q_len);
+    const bool full_tile =
+        (k_tile_start + kBK <= k_limit) && (warp_q_min + 16 <= q_len) &&
+        (!p.is_causal || (k_tile_start + kBK - 1 <= warp_q_min + causal_off));
+    if (full_tile) {
 #pragma unroll
-    for (int nt = 0; nt < kNTiles; ++nt) {
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        accS[nt][0] *= scale_log2;
+        accS[nt][1] *= scale_log2;
+        accS[nt][2] *= scale_log2;
+        accS[nt][3] *= scale_log2;
+        max0 = fmaxf(max0, fmaxf(accS[nt][0], accS[nt][1]));
+        max1 = fmaxf(max1, fmaxf(accS[nt][2], accS[nt][3]));
+      }
+    } else {
 #pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int k_pos = static_cast<int>(k_tile_start) + nt * 8 + tid_in_group * 2 + e;
-        bool v0 = (k_pos < k_limit) && (q_pos0 < q_len);
-        if (p.is_causal && k_pos > q_pos0 + causal_off) {
-          v0 = false;
+      for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int k_pos = static_cast<int>(k_tile_start) + nt * 8 + tid_in_group * 2 + e;
+          bool v0 = (k_pos < k_limit) && (q_pos0 < q_len);
+          if (p.is_causal && k_pos > q_pos0 + causal_off) {
+            v0 = false;
+          }
+          bool v1 = (k_pos < k_limit) && (q_pos1 < q_len);
+          if (p.is_causal && k_pos > q_pos1 + causal_off) {
+            v1 = false;
+          }
+          const float s0 = v0 ? accS[nt][e] * scale_log2 : -INFINITY;
+          const float s1 = v1 ? accS[nt][2 + e] * scale_log2 : -INFINITY;
+          accS[nt][e] = s0;
+          accS[nt][2 + e] = s1;
+          max0 = fmaxf(max0, s0);
+          max1 = fmaxf(max1, s1);
         }
-        bool v1 = (k_pos < k_limit) && (q_pos1 < q_len);
-        if (p.is_causal && k_pos > q_pos1 + causal_off) {
-          v1 = false;
-        }
-        const float s0 = v0 ? accS[nt][e] * p.sm_scale : -INFINITY;
-        const float s1 = v1 ? accS[nt][2 + e] * p.sm_scale : -INFINITY;
-        accS[nt][e] = s0;
-        accS[nt][2 + e] = s1;
-        max0 = fmaxf(max0, s0);
-        max1 = fmaxf(max1, s1);
       }
     }
     max0 = fmaxf(max0, __shfl_xor_sync(0xffffffffu, max0, 1));
@@ -904,20 +963,20 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
     max1 = fmaxf(max1, __shfl_xor_sync(0xffffffffu, max1, 2));
     const float m_new0 = fmaxf(m0, max0);
     const float m_new1 = fmaxf(m1, max1);
-    const float alpha0 = (m0 > -INFINITY && m_new0 > -INFINITY) ? __expf(m0 - m_new0) : 0.f;
-    const float alpha1 = (m1 > -INFINITY && m_new1 > -INFINITY) ? __expf(m1 - m_new1) : 0.f;
+    const float msafe0 = (m_new0 > -INFINITY) ? m_new0 : 0.f;
+    const float msafe1 = (m_new1 > -INFINITY) ? m_new1 : 0.f;
+    const float alpha0 = Exp2Approx(m0 - msafe0);
+    const float alpha1 = Exp2Approx(m1 - msafe1);
     float sum0 = 0.f;
     float sum1 = 0.f;
 #pragma unroll
     for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
-        const float s0 = accS[nt][e];
-        const float p0 = (s0 > -INFINITY && m_new0 > -INFINITY) ? __expf(s0 - m_new0) : 0.f;
+        const float p0 = Exp2Approx(accS[nt][e] - msafe0);
         accS[nt][e] = p0;
         sum0 += p0;
-        const float s1 = accS[nt][2 + e];
-        const float p1 = (s1 > -INFINITY && m_new1 > -INFINITY) ? __expf(s1 - m_new1) : 0.f;
+        const float p1 = Exp2Approx(accS[nt][2 + e] - msafe1);
         accS[nt][2 + e] = p1;
         sum1 += p1;
       }
@@ -946,14 +1005,21 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
       a[1] = Mma<T>::Pack2(accS[2 * pc][2], accS[2 * pc][3]);
       a[2] = Mma<T>::Pack2(accS[2 * pc + 1][0], accS[2 * pc + 1][1]);
       a[3] = Mma<T>::Pack2(accS[2 * pc + 1][2], accS[2 * pc + 1][3]);
-      const int kk = pc * 16 + tid_in_group * 2;
+      const int vrow = pc * 16 + (lane & 15);
 #pragma unroll
-      for (int dt = 0; dt < kDTiles; ++dt) {
-        const int d_row = dt * 8 + group_id;
-        uint32_t b[2];
-        b[0] = *reinterpret_cast<const uint32_t*>(&sVt[d_row * kVPad + kk]);
-        b[1] = *reinterpret_cast<const uint32_t*>(&sVt[d_row * kVPad + kk + 8]);
-        Mma<T>::Run(accO[dt], a, b);
+      for (int dt = 0; dt + 1 < kDTiles; dt += 2) {
+        uint32_t vb[4];
+        const int vcol = (dt + ((lane >> 4) & 1)) * 8;
+        LdMatrixX4Trans(vb, &sV[vrow * kPad + vcol]);
+        const uint32_t b0[2] = {vb[0], vb[1]};
+        const uint32_t b1[2] = {vb[2], vb[3]};
+        Mma<T>::Run(accO[dt], a, b0);
+        Mma<T>::Run(accO[dt + 1], a, b1);
+      }
+      if constexpr (kDTiles % 2 == 1) {
+        uint32_t vb[2];
+        LdMatrixX2Trans(vb, &sV[vrow * kPad + (kDTiles - 1) * 8]);
+        Mma<T>::Run(accO[kDTiles - 1], a, vb);
       }
     }
   }
@@ -990,8 +1056,9 @@ void LaunchTcKernel(const T* q, const T* k, const T* v, T* out, AttentionPrefill
   constexpr int kThreads = 32 * kWarps;
   constexpr int kRowsPerCta = kWarps * 16;
   constexpr int kDPad = (kD + 15) / 16 * 16;
-  constexpr int kSmem = (kRowsPerCta * (kDPad + 8) + kBK * (kDPad + 8) + kD * (kBK + 8)) *
-                        static_cast<int>(sizeof(T));
+  constexpr int kPad = kDPad + 8;
+  constexpr int kQElems = (kD <= 128) ? 0 : kRowsPerCta * kPad;
+  constexpr int kSmem = (kQElems + 2 * kBK * kPad) * static_cast<int>(sizeof(T));
   auto kernel = AttentionPrefillTcKernel<T, kD, kBK, kWarps>;
   static bool configured = false;
   if (!configured) {
@@ -1020,23 +1087,11 @@ template <typename T, int kD>
 void LaunchForD(const T* q, const T* k, const T* v, T* out, const AttentionPrefillParams& p,
                 const void* cu_q, const void* cu_k, int64_t q_tokens, cudaStream_t stream) {
   if constexpr (!std::is_same_v<T, float>) {
+    // 4-warp CTAs (64 query rows) with Q in registers and K/V in row-major
+    // shared memory: for D <= 128 the shared footprint is 2 * kBK * kPad
+    // halves (34 KB at D=128, kBK=64), allowing 2 CTAs per SM for latency
+    // hiding across softmax / mma phases.
     constexpr int kBK = (kD == 256) ? 32 : 64;
-    if constexpr (kD != 256) {
-      // 8-warp CTAs (128 query rows) reuse each KV tile across 2x more rows;
-      // fall back to 4-warp CTAs when there are too few CTAs to fill the GPU.
-      static int sms = 0;
-      if (sms == 0) {
-        int dev = 0;
-        TINYOPS_CHECK_CUDA_ERROR(cudaGetDevice(&dev));
-        TINYOPS_CHECK_CUDA_ERROR(
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-      }
-      const int64_t total_rows = (p.is_ragged ? q_tokens : p.seq_q_len) * p.Hq;
-      if (total_rows >= static_cast<int64_t>(sms) * 96) {
-        LaunchTcKernel<T, kD, kBK, 8>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
-        return;
-      }
-    }
     LaunchTcKernel<T, kD, kBK, 4>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
     return;
   }

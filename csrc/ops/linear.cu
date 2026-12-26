@@ -363,6 +363,17 @@ template <typename scalar_t>
 void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias, scalar_t* y,
                       int64_t M, int64_t N, int64_t K, cudaStream_t stream) {
   if constexpr (!std::is_same_v<scalar_t, double>) {
+    // Cached SM count for tile selection (Large 128x128 vs Mid 32x128).
+    static int sm_count = 0;
+    if (sm_count == 0) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) {
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
+      }
+      if (sm_count <= 0) {
+        sm_count = 1;
+      }
+    }
     // Tiny-M decode path: dedicated vectorized GEMV-style kernel.
     constexpr int kTinyM = std::is_same_v<scalar_t, float> ? 8 : 4;
     bool done = false;
@@ -393,8 +404,17 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
                 x, w, y, M, N, K, beta, stream);
           }
         } else {
-          used_cutlass =
-              cutlass_impl::RunGemm<cutlass_impl::GemmF32Large>(x, w, y, M, N, K, beta, stream);
+          // Large 128x128 tiles need enough CTAs to fill the GPU; for small
+          // grids (e.g. patch_embed M=256, N=1152 -> 18 CTAs) fall back to the
+          // 64x64 tile which exposes ~4x more parallelism.
+          const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
+          if (large_blocks * 2 < sm_count) {
+            used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small>(
+                x, w, y, M, N, K, beta, stream);
+          } else {
+            used_cutlass =
+                cutlass_impl::RunGemm<cutlass_impl::GemmF32Large>(x, w, y, M, N, K, beta, stream);
+          }
         }
       } else {
         constexpr int kAlign = 8;
@@ -427,9 +447,19 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
                 typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, d, M, N, K, beta,
                                                                   stream);
           } else {
-            used_cutlass = cutlass_impl::RunGemm<
-                typename cutlass_impl::TensorOpGemm<Element>::Large>(a, b, d, M, N, K, beta,
+            // Large 128x128 tiles need enough CTAs to fill the GPU; for small
+            // grids (e.g. patch_embed M=256, N=1152 -> 18 CTAs) fall back to
+            // the 32x128 tile which exposes ~4x more parallelism.
+            const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
+            if (large_blocks * 2 < sm_count) {
+              used_cutlass = cutlass_impl::RunGemm<
+                  typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, d, M, N, K, beta,
                                                                     stream);
+            } else {
+              used_cutlass = cutlass_impl::RunGemm<
+                  typename cutlass_impl::TensorOpGemm<Element>::Large>(a, b, d, M, N, K, beta,
+                                                                      stream);
+            }
           }
         }
       }

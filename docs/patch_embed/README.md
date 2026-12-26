@@ -20,7 +20,7 @@
 ## 设计思路
 
 - **校验**：dtype / 设备 / contiguous / 维度 / 通道数 / 可整除性 / bias 形状与 dtype；`K == 0` 时直接返回 `bias` 广播或 0。
-- **展平路径**：`x` 与 `weight` 直接 `view` 成 2-D，复用 `tinyops.linear`（CUTLASS Tensor Core / SIMT 后端）。
+- **展平路径**：`x` 与 `weight` 直接 `view` 成 2-D，复用 `tinyops.linear`（CUTLASS Tensor Core / SIMT 后端）；`linear` 在 `M > 128` 时按 128×128 tile 的 CTA 数相对 SM 数选择 tile（`large_blocks * 2 < sm_count` 时回退到 32×128 / 64×64 tile），避免小 batch（如 256 patches → 18 CTA）填充不满 GPU。
 - **2-D 图像路径**：CUDA 上先由 `Im2Col2DKernel`（一个 block 处理一个 patch，按 `(c, kh, kw)` 顺序写出）生成 `(B*H'*W', C*kh*kw)` 的 im2col 缓冲，再调用 `linear` 并 `view` 为 `(B, H'*W', out)`；CPU 上按标量循环构造 im2col 缓冲后调用 `linear`。
 - **CUDA 调度**：`CUDAGuard` + 当前 stream，无 host 同步，兼容 CUDA Graph。
 
@@ -35,17 +35,19 @@
 
 ## Benchmark
 
-脚本：[benchmark/benchmark.py](../../benchmark/patch_embed/benchmark.py)，结果：[benchmark_results.md](../../benchmark/patch_embed/benchmark_results.md)、[benchmark.png](../../benchmark/patch_embed/benchmark.png)。
+脚本：[benchmark/benchmark.py](../../benchmark/patch_embed/benchmark.py)，结果：[benchmark_results.md](../../benchmark/patch_embed/benchmark_results.md)、[benchmark.png](../../benchmark/patch_embed/benchmark.png)、[benchmark_tflops.png](../../benchmark/patch_embed/benchmark_tflops.png)。
 
-配置：展平 patch 路径 `K = 3*2*16*16 = 1536, out = 1152`，RTX 3080 Ti，对比 `torch.nn.functional.linear`（GEMM 本身即 `tinyops.linear`）：
+配置：展平 patch 路径 `K = 3*2*16*16 = 1536, out = 1152`，RTX 3080 Ti，对比 `torch.nn.functional.linear`（GEMM 本身即 `tinyops.linear`）。计算屋顶（名义时钟）：fp32 为 FP32 SIMT 峰值 34.71 TFLOPS；f16/bf16 为 Tensor Core（FP32 累加）峰值 69.42 TFLOPS。
 
 | patches | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
 |---:|---|---|---|
-| 256 | 0.160 ms (0.43x) / 0.069 ms | 0.063 ms (0.31x) / 0.020 ms | 0.063 ms (0.31x) / 0.020 ms |
-| 1024 | 0.186 ms (1.14x) / 0.212 ms | 0.067 ms (1.29x) / 0.086 ms | 0.067 ms (1.64x) / 0.109 ms |
-| 4096 | 0.740 ms (1.04x) / 0.772 ms | 0.227 ms (0.98x) / 0.222 ms | 0.227 ms (0.97x) / 0.219 ms |
+| 256 | 0.097 ms (0.71x) / 0.068 ms | 0.037 ms (0.54x) / 0.020 ms | 0.037 ms (0.53x) / 0.020 ms |
+| 1024 | 0.184 ms (1.17x) / 0.215 ms | 0.068 ms (1.29x) / 0.087 ms | 0.067 ms (1.65x) / 0.110 ms |
+| 4096 | 0.746 ms (1.04x) / 0.778 ms | 0.233 ms (0.96x) / 0.223 ms | 0.229 ms (0.96x) / 0.220 ms |
 
-大 batch 与 torch 持平，小 batch（256 patches）受 GEMM tile 选择影响偏慢；2-D 图像路径另有 im2col 开销（未单独 benchmark）。
+计算吞吐：f32 为 9.38 / 19.65 / 19.43 TFLOPS（FP32 屋顶的 27.0% / 56.6% / 56.0%），f16 为 24.49 / 53.48 / 62.26 TFLOPS（Tensor Core 屋顶的 35.3% / 77.0% / 89.7%），bf16 为 24.48 / 54.18 / 63.41 TFLOPS（35.3% / 78.0% / 91.3%）。
+
+大 batch 下 f16/bf16 已达 Tensor Core 屋顶的 ~90%，与 torch 持平；小 batch（256 patches）改用 32×128 tile 后较之前（0.163 / 0.063 / 0.064 ms，20% 屋顶）提升约 1.7x（仍低于 torch 的小网格 cuBLAS split-K 实现）；2-D 图像路径另有 im2col 开销（未单独 benchmark）。
 
 ### 复现
 
