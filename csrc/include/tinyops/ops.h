@@ -536,6 +536,115 @@ torch::Tensor LinearW8A8(const torch::Tensor& x_q, const torch::Tensor& x_scale,
                          const std::optional<torch::Tensor>& bias,
                          const std::optional<at::ScalarType>& out_dtype);
 
+/*!
+ * \brief Pack int8 / uint8 values in [0, 15] into AWQ int4 order.
+ *
+ * The last dimension K must be a multiple of 8; each group of 8 consecutive
+ * values is packed into one int32 using AWQ's nibble order (output column c
+ * lives in nibble (c & 1) * 4 + (c >> 1)). Only the low 4 bits of each input
+ * value are used.
+ * \param x Contiguous int8 / uint8 tensor (..., K) on CPU or CUDA.
+ * \return A newly allocated int32 tensor (..., K / 8).
+ */
+torch::Tensor PackInt4(const torch::Tensor& x);
+
+/*!
+ * \brief Unpack AWQ int4 nibbles back to int8 values in [0, 15].
+ *
+ * \param packed Contiguous int32 tensor (..., P) on CPU or CUDA.
+ * \return A newly allocated int8 tensor (..., P * 8) in the original order.
+ */
+torch::Tensor UnpackInt4(const torch::Tensor& packed);
+
+/*!
+ * \brief Quantize a 2-D weight (N, K) into the AWQ int4 format.
+ *
+ * Per group g (G input channels) and output channel n, computed in fp32 with
+ * the scale rounded to w's dtype before use:
+ *   asymmetric: scale = max(max - min, 1e-5) / 15, zp = clamp(rint(-min / scale), 0, 15)
+ *   symmetric : scale = max(max(|min|, |max|), 1e-8) / 7, zp = 8
+ *   q = clamp(rint(w / scale) + zp, 0, 15)
+ * \param w Contiguous 2-D (N, K) tensor on CPU or CUDA (float32/float16/bfloat16);
+ *        N % 8 == 0, K % group_size == 0.
+ * \param group_size Number of input channels sharing one scale / zero point.
+ * \param symmetric Use symmetric quantization (zero point fixed at 8).
+ * \return (qweight int32 (K, N/8), scales (K/G, N) with w's dtype, qzeros int32 (K/G, N/8)).
+ */
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> QuantizeAwqWeight(const torch::Tensor& w,
+                                                                          int64_t group_size,
+                                                                          bool symmetric);
+
+/*!
+ * \brief Dequantize AWQ int4 weights: out[k, n] = (q - zp) * scale.
+ *
+ * \param qweight Contiguous int32 (K, N/8) on CPU or CUDA.
+ * \param scales Contiguous (K/G, N) float32/float16/bfloat16, same device; G is
+ *        inferred as K / scales.size(0).
+ * \param qzeros Contiguous int32 (K/G, N/8), same device.
+ * \return A newly allocated (K, N) tensor with scales' dtype.
+ */
+torch::Tensor AwqDequantize(const torch::Tensor& qweight, const torch::Tensor& scales,
+                            const torch::Tensor& qzeros);
+
+/*!
+ * \brief Symmetric per-token per-group int8 activation quantization (W4A8).
+ *
+ * For every row m and group g of G contiguous channels:
+ *   scale[m, g] = max_k |x[m, k]| / 127
+ *   q[m, k]     = clamp(round_half_to_even(x[m, k] / scale[m, g]), -127, 127)
+ * All-zero groups yield scale = 0 and q = 0.
+ * \param x Contiguous 2-D (M, K) tensor on CPU or CUDA (float32/float16/bfloat16);
+ *        K % group_size == 0.
+ * \param group_size Group width (must match the weight's AWQ group size).
+ * \return (q int8 (M, K), scale float32 (M, K / G)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> QuantizePerTokenGroupInt8(const torch::Tensor& x,
+                                                                   int64_t group_size);
+
+/*!
+ * \brief W4A16 AWQ linear: y = x @ dequant(qweight, scales, qzeros)^T + bias.
+ *
+ * \param x Contiguous activation (..., K) on CPU or CUDA; float16 / bfloat16
+ *        use the Tensor Core path, float32 uses a naive reference path.
+ * \param qweight AWQ int4 weights int32 (K, N/8), same device.
+ * \param scales Per-group scales (K/G, N) with x's dtype, same device; G is
+ *        inferred as K / scales.size(0).
+ * \param qzeros AWQ zero points int32 (K/G, N/8), same device.
+ * \param bias Optional 1-D (N,) bias (float32/float16/bfloat16), same device.
+ * \param out_dtype Optional output dtype (float32 default, float16, bfloat16).
+ * \return Output tensor (..., N) with out_dtype.
+ */
+torch::Tensor LinearW4A16(const torch::Tensor& x, const torch::Tensor& qweight,
+                          const torch::Tensor& scales, const torch::Tensor& qzeros,
+                          const std::optional<torch::Tensor>& bias,
+                          const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief W4A8 AWQ linear: y = (x_q @ dequant(qweight, w_scales, w_qzeros)^T) scaled + bias.
+ *
+ * The AWQ int4 weight is unpacked to int8 (q - zp) and multiplied with int8
+ * activations through int8 Tensor Cores (exact int32 accumulation per k-tile).
+ * At each group boundary the int32 accumulator is converted to fp32 and scaled
+ * by w_scale[g, n] * x_scale[m, g or token]; bias is added in fp32 and the
+ * result is rounded once to out_dtype. group_size must be a multiple of 32 for
+ * the Tensor Core path; other group sizes use a naive scalar kernel.
+ *
+ * \param x_q Contiguous int8 (..., K) on CPU or CUDA.
+ * \param x_scale Contiguous float32 (...,) per-token or (..., K/G) per-token
+ *        per-group, same device.
+ * \param qweight AWQ int4 weights int32 (K, N/8), same device.
+ * \param w_scales Contiguous float32 per-group scales (K/G, N), same device.
+ * \param w_qzeros AWQ zero points int32 (K/G, N/8), same device.
+ * \param bias Optional 1-D (N,) bias (float32/float16/bfloat16), same device.
+ * \param out_dtype Optional output dtype (float32 default, float16, bfloat16).
+ * \return Output tensor (..., N) with out_dtype.
+ */
+torch::Tensor LinearW4A8(const torch::Tensor& x_q, const torch::Tensor& x_scale,
+                         const torch::Tensor& qweight, const torch::Tensor& w_scales,
+                         const torch::Tensor& w_qzeros,
+                         const std::optional<torch::Tensor>& bias,
+                         const std::optional<at::ScalarType>& out_dtype);
+
 }  // namespace tinyops
 
 #endif  // TINYOPS_OPS_H_

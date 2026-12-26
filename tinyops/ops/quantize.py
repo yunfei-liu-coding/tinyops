@@ -66,3 +66,28 @@ def dequantize(
     return call_with_stream(
         stream, _ext.get_namespace().dequantize, q, scale, out_dtype
     )
+
+
+def quantize_per_token_group_int8(
+    x: torch.Tensor,
+    group_size: int = 128,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-token per-group int8 quantization (W4A8 activation).
+
+    ``x`` is a contiguous 2-D ``(M, K)`` tensor (float32 / float16 /
+    bfloat16) with ``K % group_size == 0``. For every row ``m`` and group
+    ``g`` of ``group_size`` contiguous channels::
+
+        scale[m, g] = max_k |x[m, k]| / 127
+        q[m, k]     = clamp(round_half_to_even(x[m, k] / scale[m, g]), -127, 127)
+
+    All-zero groups yield ``scale = 0`` and ``q = 0``.
+
+    Returns a tuple ``(q, scale)``: ``q`` is ``int8`` ``(M, K)``, ``scale`` is
+    ``float32`` ``(M, K // group_size)``.
+    """
+    return call_with_stream(
+        stream, _ext.get_namespace().quantize_per_token_group_int8, x, group_size
+    )

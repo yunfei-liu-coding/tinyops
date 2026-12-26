@@ -95,6 +95,22 @@ TORCH_LIBRARY(tinyops, m) {
   // W8A8 int8 linear: y = (x_q @ w_q^T) dequantized per token / per channel
   m.def("linear_w8a8(Tensor x_q, Tensor x_scale, Tensor w_q, Tensor w_scale, "
         "Tensor? bias, ScalarType? out_dtype=None) -> Tensor");
+  // AWQ int4 pack / unpack (AWQ nibble order)
+  m.def("pack_int4(Tensor x) -> Tensor");
+  m.def("unpack_int4(Tensor packed) -> Tensor");
+  // Quantize (N, K) weight into AWQ format: returns (qweight, scales, qzeros)
+  m.def("quantize_awq_weight(Tensor w, int group_size=128, bool symmetric=False) "
+        "-> (Tensor, Tensor, Tensor)");
+  // Dequantize AWQ int4 weights: out[k, n] = (q - zp) * scale
+  m.def("awq_dequantize(Tensor qweight, Tensor scales, Tensor qzeros) -> Tensor");
+  // Symmetric per-token per-group int8 quantization: returns (q int8, scale fp32)
+  m.def("quantize_per_token_group_int8(Tensor x, int group_size=128) -> (Tensor, Tensor)");
+  // W4A16 AWQ linear: y = x @ dequant(qweight, scales, qzeros)^T + bias
+  m.def("linear_w4a16(Tensor x, Tensor qweight, Tensor scales, Tensor qzeros, "
+        "Tensor? bias, ScalarType? out_dtype=None) -> Tensor");
+  // W4A8 AWQ linear: int4 weight unpacked to int8, int8 Tensor Core + group scaling
+  m.def("linear_w4a8(Tensor x_q, Tensor x_scale, Tensor qweight, Tensor w_scales, "
+        "Tensor w_qzeros, Tensor? bias, ScalarType? out_dtype=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
@@ -136,6 +152,13 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("dequantize", &tinyops::Dequantize);
   m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
   m.impl("linear_w8a8", &tinyops::LinearW8A8);
+  m.impl("pack_int4", &tinyops::PackInt4);
+  m.impl("unpack_int4", &tinyops::UnpackInt4);
+  m.impl("quantize_awq_weight", &tinyops::QuantizeAwqWeight);
+  m.impl("awq_dequantize", &tinyops::AwqDequantize);
+  m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
+  m.impl("linear_w4a16", &tinyops::LinearW4A16);
+  m.impl("linear_w4a8", &tinyops::LinearW4A8);
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
@@ -177,4 +200,11 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("dequantize", &tinyops::Dequantize);
   m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
   m.impl("linear_w8a8", &tinyops::LinearW8A8);
+  m.impl("pack_int4", &tinyops::PackInt4);
+  m.impl("unpack_int4", &tinyops::UnpackInt4);
+  m.impl("quantize_awq_weight", &tinyops::QuantizeAwqWeight);
+  m.impl("awq_dequantize", &tinyops::AwqDequantize);
+  m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
+  m.impl("linear_w4a16", &tinyops::LinearW4A16);
+  m.impl("linear_w4a8", &tinyops::LinearW4A8);
 }

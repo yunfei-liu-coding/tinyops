@@ -32,6 +32,13 @@
 | `dequantize` | `dequantize(q, scale, out_dtype=None) -> y` | `y = q * scale`（fp32 计算后单次舍入）；scale 支持 per-row `q.shape[:-1]` 或标量 per-tensor | 输入 int8 + float32，输出 float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/quantize](docs/quantize/README.md) |
 | `silu_and_mul_quant` | `silu_and_mul_quant(gate, up) -> (q, scale)` | 融合 SwiGLU + per-token int8 量化：`q, scale = quantize_per_token(silu_and_mul(gate, up))`（单次 kernel，不物化浮点中间张量） | 输入 float32 / float16 / bfloat16，输出 int8 + float32 | CPU / CUDA | ✅ | [docs/quantize](docs/quantize/README.md) |
 | `linear_w8a8` | `linear_w8a8(x_q, x_scale, w_q, w_scale, bias=None, out_dtype=None) -> y` | W8A8 int8 GEMM：`y = fp32(x_q @ w_q^T) * (x_scale[m] * w_scale[n]) + bias`（int32 精确累加，CUTLASS int8 Tensor Core + 融合反量化/bias） | 输入 int8 + float32 scale，输出 float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/linear_w8a8](docs/linear_w8a8/README.md) |
+| `pack_int4` | `pack_int4(x) -> packed` | AWQ int4 打包：每 8 个连续值（低 4 位）按 AWQ nibble 顺序 `[0,4,1,5,2,6,3,7]` 打包进一个 int32 | 输入 int8 / uint8，输出 int32 | CPU / CUDA | ✅ | [docs/awq](docs/awq/README.md) |
+| `unpack_int4` | `unpack_int4(packed) -> x` | AWQ int4 解包：int32 `(..., P)` → int8 `(..., P*8)`，值域 `[0, 15]` | 输入 int32，输出 int8 | CPU / CUDA | ✅ | [docs/awq](docs/awq/README.md) |
+| `quantize_awq_weight` | `quantize_awq_weight(w, group_size=128, symmetric=False) -> (qweight, scales, qzeros)` | 权重 `(N, K)` 量化为 AWQ int4：非对称 `scale = (max-min)/15, zp = clamp(rint(-min/scale), 0, 15)`（对称 `scale = max(|min|,|max|)/7, zp = 8`），`q = clamp(rint(w/scale)+zp, 0, 15)` | 输入 float32 / float16 / bfloat16，输出 int32 + 同 dtype scales + int32 | CPU / CUDA | ✅ | [docs/awq](docs/awq/README.md) |
+| `awq_dequantize` | `awq_dequantize(qweight, scales, qzeros) -> w` | AWQ int4 反量化：`W[k, n] = (q[k, n] - zp[k/G, n]) * scale[k/G, n]` | 输出 dtype 同 scales（float32 / float16 / bfloat16） | CPU / CUDA | ✅ | [docs/awq](docs/awq/README.md) |
+| `quantize_per_token_group_int8` | `quantize_per_token_group_int8(x, group_size=128) -> (q, scale)` | 对称 per-token per-group int8 量化（W4A8 激活）：`scale[m, g] = max_k |x[m, k]| / 127`，`q = clamp(round_half_to_even(x/scale), -127, 127)` | 输入 2-D float32 / float16 / bfloat16，输出 int8 + float32 | CPU / CUDA | ✅ | [docs/awq](docs/awq/README.md) |
+| `linear_w4a16` | `linear_w4a16(x, qweight, scales, qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A16 GEMM：权重在 kernel 内反量化（先舍入到 x dtype）后走 `mma.m16n8k16` Tensor Core（fp32 累加）+ bias；decode 走 3 缓冲流水线 + split-K | 输入 float16 / bfloat16（float32 走朴素参考路径），输出 float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/linear_w4a16](docs/linear_w4a16/README.md) |
+| `linear_w4a8` | `linear_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A8 GEMM：int4 权重解包为 int8 `q - zp` 走 `mma.m16n8k32` int8 Tensor Core（组内 int32 精确累加），每组结束转 fp32 乘 `w_scale * x_scale`（per-token 或 per-group）+ bias；支持 split-K | 输入 int8 + float32 scale（`w_scales` 必须 float32），输出 float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/linear_w4a8](docs/linear_w4a8/README.md) |
 | `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal / non-causal attention prefill（padded / ragged，`head_dim ∈ {32,64,72,128,256}`，online softmax，fp32 累加） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/attention_prefill](docs/attention_prefill/README.md) |
 | `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None) -> out` | paged KV cache GQA decode attention（`(num_blocks, Hk, block_size, D)` + `block_table` / `seq_lens`，FlashDecoding split-K，fp32 累加） | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/attention_decode](docs/attention_decode/README.md) |
 | `patch_embed` | `patch_embed(x, weight, bias=None) -> y` | 视觉 patch embedding：无重叠 Conv3d/Conv2d（kernel = stride）→ patch 展平 + GEMM + bias；支持 2-D 图像 im2col | float32 / float16 / bfloat16 | CPU / CUDA | ✅ | [docs/patch_embed](docs/patch_embed/README.md) |
@@ -79,6 +86,9 @@
 - `cu_seqlens_from_grid`：`grid_thw (num_images, 3)`（int32/int64，每行 `(t, h, w)`）→ int32 `(sum(t)+1,)` 每帧边界（`[0, h0*w0, ...]`，同 phyai `get_vision_cu_seqlens`）；输出长度依赖数据，CUDA 输入一次 host 同步（控制路径 helper）。
 - `quantize_per_token` / `quantize_per_channel` / `dequantize` / `silu_and_mul_quant`（W8A8 int8）：对称 per-row 量化（`scale = max_abs / 127`，`q = clamp(round_half_to_even(x / scale), -127, 127)`，全零行 `scale = 0, q = 0`）；CUDA 每 block 256 线程处理一行、两趟算法（`BlockReduceMax` → 量化），对齐时 128-bit 向量化读取并打包 `uint32` / `uint2` 写回 int8；`silu_and_mul_quant` 保持 `silu_and_mul` 的舍入边界并避免物化浮点中间张量；`dequantize` 支持 per-row（`q.shape[:-1]`）与标量 per-tensor scale，`out_dtype` 默认 float32、可选 float16/bfloat16。`quantize_per_channel` 要求 2-D `(N, K)` 权重。
 - `linear_w8a8`：W8A8 int8 线性层，`x_q (..., K)` int8 + `x_scale (...,)` fp32（per-token）+ `w_q (N, K)` int8 + `w_scale (N,)` fp32（per-channel）+ 可选 `bias (N,)`（fp32/fp16/bf16），int32 精确累加后 fp32 下乘 `x_scale[m] * w_scale[n]` 并加 bias，单次舍入到 `out_dtype`（默认 float32，可选 float16/bfloat16）；CUDA 在 `K % 16 == 0`、`N % 16 == 0` 且 16B 对齐时用 CUTLASS int8 Tensor Core（`mma.sync.m16n8k32`，`128x128x64` Large / `64x128x64` Small tile，`LinearCombinationClamp<int32_t>` 输出 int32 中间结果），随后 `DequantBiasKernel` 向量化融合反量化 + bias；奇数/非对齐 shape 回退到朴素 int32 累加 kernel（单 kernel 融合）；`K == 0` 输出 bias 广播或 0。
+- `pack_int4` / `unpack_int4` / `quantize_awq_weight` / `awq_dequantize` / `quantize_per_token_group_int8`（AWQ 格式层）：AWQ 打包顺序为每 8 个连续输出通道打包进一个 int32、输出列 `c` 位于 nibble `(c & 1) * 4 + (c >> 1)`（移位顺序 `[0,4,1,5,2,6,3,7]`）；`quantize_awq_weight` 非对称 `scale = max(max-min, 1e-5)/15, zp = clamp(rint(-min/scale), 0, 15)` / 对称 `scale = max(|min|,|max|, 1e-8)/7, zp = 8`，scale 先舍入到 `w.dtype` 再算 `zp` 与 `q`；`awq_dequantize` 输出 `(K, N)` dtype 同 scales；`quantize_per_token_group_int8` 为 W4A8 激活量化（per-token per-group 对称 int8，`scale = max_abs / 127`，全零组 `scale=0, q=0`）。公共头 `csrc/include/tinyops/awq.h` 提供 AWQ nibble 辅助、`MmaF16` / `MmaInt8` / `LdMatrixX4` / `LdMatrixX2` 与 epilogue 辅助。
+- `linear_w4a16`：AWQ W4A16 线性层，`x (..., K)` fp16/bf16（fp32 走朴素参考 kernel）+ AWQ `qweight (K, N/8)` / `scales (K/G, N)`（dtype 同 x）/ `qzeros (K/G, N/8)` + 可选 `bias (N,)`；CUDA 手写 Tensor Core kernel（`BN=64, BK=32`，4 warps，`BM=16` decode / `BM=64` prefill），每 k-tile 把 int4 权重反量化（先舍入到 x dtype）直写 padded shared memory（行步长 20 字，`ldmatrix` 无 bank conflict）后走 `mma.sync.m16n8k16`（fp32 累加），bias 在 epilogue 加、单次舍入到 `out_dtype`；decode 路径用 3 缓冲 smem + 2 tile 寄存器预取流水线，网格较小时 split-K（≤8 路，fp32 partial + reduce kernel）；`G % 32 != 0` 或奇数 K 走通用路径。
+- `linear_w4a8`：AWQ W4A8 线性层，`x_q (..., K)` int8 + `x_scale` fp32（per-token `(...,)` 或 per-token per-group `(..., K/G)`）+ AWQ `qweight (K, N/8)` / `w_scales (K/G, N)`（必须 fp32）/ `w_qzeros (K/G, N/8)` + 可选 `bias (N,)`；CUDA 手写 int8 Tensor Core kernel（`BN=64, BK=32`，`BM=16`/`BM=64`），每 k-tile 把 AWQ int4 解包为 int8 `q - zp` 直写 padded smem（行步长 12 字）后走 `mma.sync.m16n8k32`（组内 int32 精确累加），每组结束 flush 到 fp32：`facc += fp32(iacc) * (w_scale[g,n] * x_scale[m,g or token])`，bias 一次舍入到 `out_dtype`；`G % 32 == 0` 走 Tensor Core 路径（支持按整组 split-K），否则走朴素标量 kernel。
 
 更多算子规划（pi0.5 实现优先级、`hpc-ops` / `phyai` 参考算子清单）见 [docs/roadmap.md](docs/roadmap.md)。
 
@@ -185,6 +195,15 @@ x_deq = tinyops.dequantize(x_q, x_scale, out_dtype=torch.bfloat16)  # 反量化
 gate = torch.randn(128, 4096, device="cuda", dtype=torch.bfloat16)
 up = torch.randn(128, 4096, device="cuda", dtype=torch.bfloat16)
 act_q, act_scale = tinyops.silu_and_mul_quant(gate, up)  # SwiGLU + per-token int8 量化
+
+# AWQ int4 权重：量化 / 反量化 / W4A16 GEMM / W4A8 GEMM
+qw, awq_scales, qzeros = tinyops.quantize_awq_weight(weight, group_size=128)  # int4 AWQ
+w_deq = tinyops.awq_dequantize(qw, awq_scales, qzeros)                        # (4096, 4096) bf16
+y_w4a16 = tinyops.linear_w4a16(x, qw, awq_scales, qzeros, bias, out_dtype=torch.bfloat16)
+xq_g, xs_g = tinyops.quantize_per_token_group_int8(x, 128)  # int8 (128, 4096) + fp32 (128, 32)
+y_w4a8 = tinyops.linear_w4a8(
+    xq_g, xs_g, qw, awq_scales.float(), qzeros, bias, out_dtype=torch.bfloat16
+)
 
 # GQA attention prefill（padded / ragged，causal）
 q = torch.randn(1, 8, 1024, 128, device="cuda", dtype=torch.bfloat16)
@@ -355,7 +374,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 python -m pytest -q
 ```
 
-当前共 3831 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + quantize 146 + silu_and_mul_quant 62 + linear_w8a8 56 + stream 参数 39），覆盖：
+当前共 4179 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + quantize 146 + silu_and_mul_quant 62 + linear_w8a8 56 + awq 140 + linear_w4a16 121 + linear_w4a8 87 + stream 参数 39），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -392,6 +411,8 @@ tinyops/
 │   ├── attention_gdn/
 │   ├── linear/
 │   ├── linear_w8a8/
+│   ├── linear_w4a16/
+│   ├── linear_w4a8/
 │   ├── quantize/
 │   ├── attention_prefill/
 │   ├── attention_decode/
@@ -431,6 +452,9 @@ tinyops/
     ├── attention_gdn/
     ├── linear/
     ├── linear_w8a8/
+    ├── linear_w4a16/
+    ├── linear_w4a8/
+    ├── awq/
     ├── quantize/
     ├── attention_prefill/
     ├── attention_decode/
