@@ -57,7 +57,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 | Attention（causal GQA prefill/decode、视觉 varlen） | — | ❌ 需 Attention 算子族 |
 | GatedRMSNorm | `rmsnorm_silu_mul` | ✅ 已实现：`rmsnorm(x, weight, eps) * silu(gate)`（fp32 归约/门控后 cast） |
 | GDN q/k L2 normalize | `l2_norm` | ✅ 已实现（per-head 最后一维 L2 归一化，`eps=1e-6`，fp32 归约） |
-| GDN 前置 causal conv | — | ❌ 需 `causal_conv`（depthwise causal conv1d，`kernel=4`，SiLU，输出 split q/k/v） |
+| GDN 前置 causal conv | `causal_conv` | ✅ 已实现（depthwise 因果 Conv1d，`kernel=4`，激活 + 3 路 split q/k/v，padded `(B,S,C)`） |
 | Full attention 输出门控 | — | ❌ 需 `sigmoid_gate_mul`：`y = x * sigmoid(gate)` |
 | Gated residual | — | ❌ 需 `addcmul` / `gated_residual`：`residual + out * gate` |
 | GDN 核心 | — | ❌ 需 `attention_gdn`：prefill chunked delta rule + decode recurrent（state pool/indices） |
@@ -76,7 +76,7 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 4. ✅ `apply_rope` 已扩展：支持 `rotary_dim < head_dim` 的 partial rotary（Qwen3.5，`rotary_dim = cos.size(-1)`），并兼容 3-D M-RoPE 预计算 cos/sin。
 5. ✅ `rmsnorm_silu_mul`（已实现，GatedRMSNorm：`rmsnorm(x, weight, eps) * silu(gate)`）——Qwen3.5 GDN 输出。
 6. ✅ `l2_norm`（已实现，per-head L2 normalize，`eps=1e-6`）——Qwen3.5 GDN q/k。
-7. `causal_conv`（depthwise causal conv1d，`kernel=4`，SiLU，split q/k/v）——Qwen3.5 GDN 前置。
+7. ✅ `causal_conv`（已实现，depthwise causal conv1d，`kernel=4`，激活 + split q/k/v，padded `(B,S,C)`；ragged/decode 状态路径留待 P1 GDN 核心）——Qwen3.5 GDN 前置。
 8. `sigmoid_gate_mul`（`y = x * sigmoid(gate)`）——Qwen3.5 full attention 输出门控。
 9. `gated_residual` / `addcmul`（`residual + out * gate`）——残差与门控融合。
 

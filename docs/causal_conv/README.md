@@ -1,0 +1,79 @@
+# Causal Conv 算子
+
+## 算子定义
+
+token-major 布局下的 depthwise 因果 Conv1d + 激活 + 3 路切分（Qwen3.5 GDN 前置 conv）：
+
+```
+out[b, t, c] = act( sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l, c] )
+```
+
+其中 `t - l < 0` 的位置按 0 处理（左 padding `K - 1`，输出截断到 `seq`），等价于：
+
+```python
+y = F.conv1d(x.transpose(1, 2), weight, padding=K - 1, groups=C)[:, :, :S].transpose(1, 2)
+y = act(y)
+q, k, v = torch.split(y, split_sizes, dim=-1)
+```
+
+- 支持 dtype：`float32`、`float16`、`bfloat16`
+- 支持设备：CPU、CUDA
+- 输入 `x`：contiguous `(batch, seq, channels)`
+- 输入 `weight`：contiguous depthwise 权重 `(channels, 1, kernel)`（与 `nn.Conv1d(groups=channels, bias=False)` 布局一致）
+- 输入 `split_sizes`：长度为 3 的非负整数 `(key_dim, key_dim, value_dim)`，和为 `channels`
+- 输入 `activation`：`silu`（默认）/ `gelu` / `gelu_tanh`
+- 输出：3 个新分配的 contiguous 张量，shape 分别为 `(batch, seq, split_sizes[i])`，dtype / device 与 `x` 相同
+- 精度：卷积累加与激活在 fp32 下计算，最后一次性舍入回输入 dtype
+
+## 接口
+
+- C++/CUDA 实现：[csrc/ops/causal_conv.cu](../../csrc/ops/causal_conv.cu)
+- 共享激活函数头文件：[csrc/include/tinyops/activation.h](../../csrc/include/tinyops/activation.h)（`ActFloat<kAct>`）
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation) -> Tensor[]`
+- Python 封装：[tinyops/ops/causal_conv.py](../../tinyops/ops/causal_conv.py)，对外暴露 `tinyops.causal_conv(x, weight, split_sizes, activation="silu") -> (q, k, v)`
+
+## 设计思路
+
+- **校验**：`x` 为 3-D `(B, S, C)` 且 `C > 0`；`weight` 为 3-D `(C, 1, K)`、`K > 0`、通道数与 `x` 一致、groups 维为 1；`x` / `weight` 同设备、同 dtype、均 contiguous；`split_sizes` 长度为 3、非负且和为 `C`；`activation ∈ {silu, gelu, gelu_tanh}`；`B * S == 0` 时直接返回空输出。
+- **CUDA Kernel**：一个 block 处理一个 `(batch, token)` 行（grid-stride 覆盖 `B * S`，上限 65535），线程在 channel 维上 stride：
+  - 每个 `(row, c)` 沿时间维累加 `K` 个 tap（`x_row[c - l * C]`，连续 channel 线程合并访存），在 fp32 下累加后应用激活；
+  - 根据 channel 所属 split 区间直接写入对应输出张量的连续位置（3 个输出均为 contiguous，下游可直接 reshape/GEMM）；
+  - block 大小按 `channels` 自适应 `{32, 64, 128, 256}`；使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步，兼容 CUDA Graph。
+  - 当前为标量 channel 路径（权重布局 `(C, 1, K)` 使相邻 channel 的权重间隔为 `K`），后续可按 channel 向量化优化。
+- **CPU 路径**：按 `(b, t, c, l)` 标量累加，fp32 计算激活后写回对应输出 split。
+
+## 测试
+
+[tests/test_causal_conv.py](../../tests/test_causal_conv.py) 覆盖（共 148 个用例）：
+
+- `2 device × 3 dtype × 3 activation × 5 组 (x_shape, split_sizes, kernel)`，与 `F.conv1d + act + split` 的 fp32 参考实现对比，校验 3 个输出均 contiguous 且输入未被修改
+- 默认 activation 为 `silu`、`kernel ∈ {1, 2, 3, 4, 7}` 各尺寸
+- 因果性验证：扰动未来 token 不影响历史位置输出
+- 空 batch / 空 seq、零宽 split、非连续 `x` / `weight`、各类非法输入（维度、通道数、groups、kernel=0、split 长度/负值/求和不匹配、非法 activation、dtype/device 不一致）
+- `torch.ops.tinyops.causal_conv` 命名空间直调
+- CUDA Graph capture / 多次 replay、非默认 CUDA stream
+
+## Benchmark
+
+- 设备：`NVIDIA GeForce RTX 3080 Ti`（80 SM，12 GB）
+- dtype：`float32` / `float16` / `bfloat16`
+- 形状：`x=(1, seq, 8192)`，`weight=(8192, 1, 4)`，`split=(2048, 2048, 4096)`，`seq ∈ {1, 16, 64, 256, 1024, 4096}`，与 PyTorch `conv1d + silu + split` 组合实现对比
+- 指标：访存量 `2 * numel * elem_size + channels * kernel * elem_size`（读 x/weight、写 out），算力按 `2*K + 4 = 12 FLOPs/elem` 估算
+
+![Causal Conv benchmark](benchmark.png)
+
+完整数据见 [benchmark_results.md](benchmark_results.md)，关键尺寸（`seq=4,096, channels=8192`）：
+
+| dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
+|---|---:|---:|---:|---:|---:|
+| float32 | 0.3514 | 764.3 | 1.4674 | 183.0 | 4.18x |
+| float16 | 0.2917 | 460.4 | 0.5924 | 226.7 | 2.03x |
+| bfloat16 | 0.2931 | 458.1 | 1.1238 | 119.5 | 3.83x |
+
+结论：融合后 fp32 达到 ~764 GB/s，比 PyTorch `conv1d + silu + split` 组合实现快 4.2x；fp16/bf16 快 2.0–3.8x（当前为标量 channel 路径，后续可按 channel 向量化提升低精度带宽）。
+
+### 复现
+
+```bash
+python docs/causal_conv/benchmark.py
+```

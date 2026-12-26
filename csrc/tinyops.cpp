@@ -23,6 +23,8 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("rmsnorm_silu_mul(Tensor x, Tensor gate, Tensor weight, float eps) -> Tensor");
   // L2 normalization over the last dim: y = x * rsqrt(sum(x^2) + eps)
   m.def("l2_norm(Tensor x, float eps) -> Tensor");
+  // Depthwise causal Conv1d + activation + 3-way split: returns (q, k, v)
+  m.def("causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation) -> Tensor[]");
   // RMSNorm over the last dim: y = x * rsqrt(mean(x^2) + eps) * weight
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
   // Gemma RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1 + weight)
@@ -44,6 +46,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
   m.impl("l2_norm", &tinyops::L2Norm);
+  m.impl("causal_conv", &tinyops::CausalConv);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);
@@ -60,6 +63,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
   m.impl("l2_norm", &tinyops::L2Norm);
+  m.impl("causal_conv", &tinyops::CausalConv);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
   m.impl("layernorm", &tinyops::LayerNorm);

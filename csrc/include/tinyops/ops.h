@@ -7,6 +7,7 @@
 
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include <torch/types.h>
 
@@ -82,6 +83,20 @@ torch::Tensor RmsNormSiluMul(const torch::Tensor& x, const torch::Tensor& gate,
  * \return A newly allocated tensor with the same shape, dtype and device as x.
  */
 torch::Tensor L2Norm(const torch::Tensor& x, double eps);
+
+/*!
+ * \brief Depthwise causal Conv1d on token-major (B, S, C) inputs, fused with an
+ * activation and split into 3 contiguous outputs (q / k / v):
+ *   out[b, t, c] = act(sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l, c])
+ * \param x Contiguous tensor (B, S, C) on CPU or CUDA (float32/float16/bfloat16).
+ * \param weight Contiguous depthwise weight (C, 1, K), same dtype and device as x.
+ * \param split_sizes Three non-negative widths (key_dim, key_dim, value_dim) summing to C.
+ * \param activation Activation name ("silu", "gelu" or "gelu_tanh").
+ * \return Three newly allocated contiguous tensors of shapes (B, S, s_i).
+ */
+std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tensor& weight,
+                                      const std::vector<int64_t>& split_sizes,
+                                      const std::string& activation);
 
 /*!
  * \brief RMSNorm over the last dimension: y = x * rsqrt(mean(x^2) + eps) * weight.
