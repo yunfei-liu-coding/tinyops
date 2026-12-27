@@ -48,12 +48,17 @@ o[t, hv] = scale * (S @ q[t, hk])
     - `GdnQkNormKernel`：按 `(t, hk)` 一个 warp 做 fp32 q/k L2 归一化（lane-strided 布局与主 kernel 一致，归约顺序相同），写出 fp32 `qn / kn`；
     - `GdnRecurrentPrecomputedKernel`：主循环不再做 softplus/exp 与 L2 归一化，只流式读取 `qn / kn` 与 `alpha / beta` 做 delta-rule rank-1 更新；`head_dim == 128` 时每 lane 负责 4 个连续 key 列，`qn / kn` 读取与状态读写均为 `float4`（`kVec4`）。
     - 预计算把原先每个 value-row warp 每 token 重复计算的 softplus/exp 与 L2 归一化从主循环中移除，长序列 prefill 提速约 2.2x。
-  - 说明：decode（`seq_len == 1`）仍走单 kernel 融合递推路径（避免额外 launch 开销）；chunked Tensor Core prefill 仍为后续优化项。
+  - **chunked prefill 路径（opt-in，`TINYOPS_GDN_CHUNKED_PREFILL=1`）**：precompute 条件满足且 `head_dim <= 128` 时，可通过环境变量启用 `LaunchGdnChunked`：先发 `GdnQkNormKernel`（4 warps/block）完成 q/k L2 归一化，再由 `GdnChunkedPrefillKernel` 按 `(batch, hv, v_tile)` 一个 block（256 threads，`VT = 32` value 行）处理整条序列：
+    - chunk 大小 `C = 32`；动态 shared 采用 padding stride（`Dp = D+1`、`Cp = C+1`、`VTp = VT+1`）消除 bank conflict，存放当前 chunk 的 `K/Q/W`（`C*Dp`）、`L/G` 与 `E/GE`（`C*Cp`）、`Uhat`（`C*VTp`）、`B`（`VT*Cp`）以及本 tile 的状态 `S`（`VT*Dp`）和 `gcum/gamma/beta/decay`（`4*C`）；`D=128` 时约 83.5 KB，超过 48 KB 时设置 `cudaFuncAttributeMaxDynamicSharedMemorySize`；
+    - 状态 tile 常驻 shared，按 chunk 顺序执行：加载 K/Q → 计算 `gcum_i = sum_{l<=i} g_l`、`gamma_i = exp(gcum_i)`、`beta_i = sigmoid(b_i)`、`decay_j = exp(gcum_last - gcum_j)` → 构造 strict-lower `L[i,j] = beta_i * (k_i·k_j)` 与 `E[i,j] = exp(gcum_i - gcum_j)` → 每线程独立求解下三角方程 `(I + L) W = beta * K` 与 `(I + L) Uhat = beta * V`（后者 RHS 为 `beta_i * v_i`，不乘 gamma；同一 d/vt 跨行无同步依赖）→ 计算 causal `G[i,j] = q_i·k_j` 并将 `E` 覆盖为 `G*E` → 计算 `B[vt,j] = S[vt,:]·W[j,:]` → 输出 `o_i = scale * (gamma_i*(S q_i - sum_{j<=i} G[i,j] B[vt,j]) + sum_{j<=i} (G*E)[i,j] Uhat_j)` → 更新状态 `S_new[vt,k] = gamma_last*S[vt,k] + sum_j (decay_j*Uhat[j,vt] - gamma_last*B[vt,j]) * K[j,k]`；
+    - 指数只出现 `exp(gcum_i - gcum_j)`（`i >= j`，非正指数）保证数值稳定；`B` / 输出 / 状态更新循环做 4-way ILP 展开；支持 padded / ragged、`initial_state` / `output_state`；
+    - 注意：当前 chunked 路径为 fp32 SIMT 实现，每个 `(batch, hv)` 的 chunk 递推仍有串行依赖且共享内存占用较大（`D=128` 时仅 1 block/SM），实测慢于默认的 `GdnRecurrentPrecomputedKernel`（`seq=1024` 约 2.8 ms vs 0.78 ms），因此默认保持预计算递推路径，chunked 路径仅作为 opt-in 实验实现，后续需接入 Tensor Core matmul 才能体现分块优势。
+  - 说明：decode（`seq_len == 1`）仍走单 kernel 融合递推路径（避免额外 launch 开销）。
 - **CPU 路径**：按 `(batch, hv, t, v_idx)` 标量递推，fp32 计算，状态在局部缓冲中更新后写回。
 
 ## 测试
 
-[tests/test_attention_gdn.py](../../tests/test_attention_gdn.py) 覆盖（共 104 个用例）：
+[tests/test_attention_gdn.py](../../tests/test_attention_gdn.py) 覆盖（共 107 个用例）：
 
 - `2 device × 3 dtype × 5 组 padded 配置`（含 GQA `H=2, HV=4`、`S=1/33/65`、`D=4/8/16/32`、初始状态 + 独立 `output_state`），与 fp32 递推参考实现对比输出与最终状态，并校验 `initial_state` 未被修改
 - `2 device × 3 dtype × 3 组 ragged 配置`（含空序列 `[1, 0, 4]`、跨 chunk 长度 `[64, 3, 17]`）
@@ -64,6 +69,7 @@ o[t, hv] = scale * (S @ q[t, hk])
 - 非法输入校验（维度、head 数、`head_dim > 256`、dtype、设备、contiguous、`a / b / a_log / dt_bias` shape、`cu_seqlens`、状态 shape / dtype / 行数、state pool 约束）
 - `torch.ops.tinyops.attention_gdn` 命名空间直调
 - CUDA Graph capture / 多次 replay（padded prefill、decode state pool）、非默认 CUDA stream
+- chunked prefill opt-in（`TINYOPS_GDN_CHUNKED_PREFILL=1`，`head_dim ∈ {32, 64, 128}`）与默认预计算递推路径、fp32 参考实现输出/状态一致
 
 ## Benchmark
 
@@ -89,9 +95,9 @@ prefill（`seq = 1,024`）：
 
 | dtype | tinyops (ms) | tinyops TFLOPS (% roof) | torch (ms) | speedup |
 |---|---:|---:|---:|---:|
-| float32 | 0.7803 | 2.41 (6.9%) | 9.1259 | 11.70x |
-| float16 | 0.6474 | 2.90 (8.4%) | 9.0373 | 13.96x |
-| bfloat16 | 0.6472 | 2.90 (8.4%) | 9.4638 | 14.62x |
+| float32 | 0.7825 | 2.40 (6.9%) | 11.3818 | 14.54x |
+| float16 | 0.6449 | 2.91 (8.4%) | 10.7725 | 16.70x |
+| bfloat16 | 0.6447 | 2.91 (8.4%) | 9.9374 | 15.41x |
 
 decode（`batch = 32`）：
 

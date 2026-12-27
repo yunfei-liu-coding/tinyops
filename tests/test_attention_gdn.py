@@ -797,3 +797,38 @@ def test_attention_gdn_non_default_stream(dtype):
     )
     torch.testing.assert_close(out.cpu(), ref_out, **TOL[dtype])
     torch.testing.assert_close(output_state.cpu(), ref_state, **STATE_TOL)
+
+
+@requires_cuda
+@pytest.mark.parametrize("head_dim", [32, 64, 128])
+def test_attention_gdn_chunked_prefill_opt_in(monkeypatch, head_dim):
+    device = torch.device("cuda:0")
+    batch, seq, num_heads, num_v_heads = 1, 96, 2, 4
+    q, k, v, a, b, a_log, dt_bias = _make_inputs(
+        (batch, seq), num_heads, num_v_heads, head_dim, torch.float32, device
+    )
+    initial_state = (
+        torch.randn(batch, num_v_heads, head_dim, head_dim, device=device) * 0.05
+    )
+    state_default = torch.empty_like(initial_state)
+    out_default, _ = tinyops.attention_gdn(
+        q, k, v, a, b, a_log, dt_bias,
+        initial_state=initial_state,
+        output_state=state_default,
+    )
+    monkeypatch.setenv("TINYOPS_GDN_CHUNKED_PREFILL", "1")
+    state_chunked = torch.empty_like(initial_state)
+    out_chunked, _ = tinyops.attention_gdn(
+        q, k, v, a, b, a_log, dt_bias,
+        initial_state=initial_state,
+        output_state=state_chunked,
+    )
+    ref_out, ref_state = _gdn_reference(
+        q, k, v, a, b, a_log, dt_bias,
+        scale=1.0 / math.sqrt(head_dim),
+        initial_state=initial_state,
+    )
+    torch.testing.assert_close(out_chunked.cpu(), ref_out, **TOL[torch.float32])
+    torch.testing.assert_close(state_chunked.cpu(), ref_state, **STATE_TOL)
+    torch.testing.assert_close(out_chunked, out_default, **TOL[torch.float32])
+    torch.testing.assert_close(state_chunked, state_default, **STATE_TOL)

@@ -931,6 +931,103 @@ def _case_fused_sampler(device):
     return run
 
 
+def _case_fused_add_rmsnorm(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        r = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        w = torch.randn(32, device=device, dtype=torch.bfloat16)
+        return tinyops.fused_add_rmsnorm(x, r, w, stream=stream)
+    return run
+
+
+def _case_fused_qk_norm_rope(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(4, 2, 32, device=device, dtype=torch.bfloat16)
+        k = torch.randn(4, 1, 32, device=device, dtype=torch.bfloat16)
+        qw = torch.randn(32, device=device, dtype=torch.bfloat16)
+        kw = torch.randn(32, device=device, dtype=torch.bfloat16)
+        cs = torch.randn(16, 32, device=device)
+        pos = torch.arange(4, device=device, dtype=torch.int64)
+        return tinyops.fused_qk_norm_rope(q, k, qw, kw, cs, pos, stream=stream)
+    return run
+
+
+def _case_softmax(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.softmax(x, stream=stream)
+    return run
+
+
+def _case_log_softmax(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.log_softmax(x, stream=stream)
+    return run
+
+
+def _case_argmax(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.argmax(x, stream=stream)
+    return run
+
+
+def _case_top_k(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.top_k(x, 5, stream=stream)
+    return run
+
+
+def _case_top_k_renorm_probs(device):
+    def run(stream):
+        torch.manual_seed(0)
+        p = torch.softmax(torch.randn(4, 32, device=device), dim=-1)
+        return tinyops.top_k_renorm_probs(p, 5, stream=stream)
+    return run
+
+
+def _case_top_p_renorm_probs(device):
+    def run(stream):
+        torch.manual_seed(0)
+        p = torch.softmax(torch.randn(4, 32, device=device), dim=-1)
+        return tinyops.top_p_renorm_probs(p, 0.7, stream=stream)
+    return run
+
+
+def _case_min_p_renorm_prob(device):
+    def run(stream):
+        torch.manual_seed(0)
+        p = torch.softmax(torch.randn(4, 32, device=device), dim=-1)
+        return tinyops.min_p_renorm_prob(p, 0.2, stream=stream)
+    return run
+
+
+def _case_sampling_from_probs(device):
+    def run(stream):
+        torch.manual_seed(0)
+        p = torch.softmax(torch.randn(4, 32, device=device), dim=-1)
+        u = torch.tensor([0.1, 0.4, 0.6, 0.9], device=device, dtype=torch.float32)
+        return tinyops.sampling_from_probs(p, u, stream=stream)
+    return run
+
+
+def _case_sampling_from_logits(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        u = torch.tensor([0.1, 0.4, 0.6, 0.9], device=device, dtype=torch.float32)
+        return tinyops.sampling_from_logits(x, u, 0.8, stream=stream)
+    return run
+
+
 CASES = {
     "adarmsnorm": _case_adarmsnorm,
     "apply_rope": _case_apply_rope,
@@ -1018,6 +1115,17 @@ CASES = {
     "rope_norm_store_kv": _case_rope_norm_store_kv,
     "fused_qkvzba_split_reshape_cat": _case_fused_qkvzba_split_reshape_cat,
     "fused_sampler": _case_fused_sampler,
+    "fused_add_rmsnorm": _case_fused_add_rmsnorm,
+    "fused_qk_norm_rope": _case_fused_qk_norm_rope,
+    "softmax": _case_softmax,
+    "log_softmax": _case_log_softmax,
+    "argmax": _case_argmax,
+    "top_k": _case_top_k,
+    "top_k_renorm_probs": _case_top_k_renorm_probs,
+    "top_p_renorm_probs": _case_top_p_renorm_probs,
+    "min_p_renorm_prob": _case_min_p_renorm_prob,
+    "sampling_from_probs": _case_sampling_from_probs,
+    "sampling_from_logits": _case_sampling_from_logits,
 }
 
 

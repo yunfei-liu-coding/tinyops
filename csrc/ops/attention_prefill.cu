@@ -1060,12 +1060,10 @@ void LaunchTcKernel(const T* q, const T* k, const T* v, T* out, AttentionPrefill
   constexpr int kQElems = (kD <= 128) ? 0 : kRowsPerCta * kPad;
   constexpr int kSmem = (kQElems + 2 * kBK * kPad) * static_cast<int>(sizeof(T));
   auto kernel = AttentionPrefillTcKernel<T, kD, kBK, kWarps>;
-  static bool configured = false;
-  if (!configured) {
-    TINYOPS_CHECK_CUDA_ERROR(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    configured = true;
-  }
+  // The opt-in dynamic shared memory limit is per device; set it on every
+  // launch so layers split across multiple GPUs all get the large smem budget.
+  TINYOPS_CHECK_CUDA_ERROR(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
   int heads_per_cta = 1;
   while (heads_per_cta * 2 <= kWarps && p.group % (heads_per_cta * 2) == 0) {
     heads_per_cta *= 2;
@@ -1106,12 +1104,8 @@ void LaunchForD(const T* q, const T* k, const T* v, T* out, const AttentionPrefi
       kBK * kPPad * static_cast<int>(sizeof(float));
 
   auto kernel = AttentionPrefillKernel<T, kD, kBQ, kBK>;
-  static bool configured = false;
-  if (!configured) {
-    TINYOPS_CHECK_CUDA_ERROR(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    configured = true;
-  }
+  TINYOPS_CHECK_CUDA_ERROR(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
   const int64_t grid_x = p.is_ragged ? (CeilDiv(q_tokens, kBQ) + p.num_batches)
                                      : CeilDiv(p.seq_q_len, kBQ);
   const int64_t grid_z = p.is_ragged ? 1 : p.num_batches;

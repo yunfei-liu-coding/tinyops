@@ -29,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include "tinyops/activation.h"
+#include "tinyops/awq.h"
 #include "tinyops/common.h"
 #include "tinyops/ops.h"
 
@@ -387,6 +388,309 @@ __global__ void FusedExpertsDownNaiveKernel(
   }
 }
 
+// ---------------------------------------------------------------------------
+// CUDA: Tensor Core variants (float16 / bfloat16, block_m in {16, 32, 64})
+// ---------------------------------------------------------------------------
+template <typename T, int BM>
+__global__ void FusedExpertsGateUpTcKernel(
+    const T* __restrict__ hidden, const T* __restrict__ w13,
+    const void* __restrict__ sorted_ids, bool ids64, const void* __restrict__ expert_ids,
+    bool eids64, const void* __restrict__ num_rows_ptr, bool nr64, T* __restrict__ act,
+    int64_t num_tokens, int64_t K, int64_t I, int64_t E, int64_t topk, int64_t P) {
+  constexpr int kBN = 64;
+  constexpr int kBK = 32;
+  constexpr int kWords = kBK / 2;
+  constexpr int kStride = 20;
+  constexpr int kThreads = 128;
+  constexpr int kWarpsM = BM / 16;
+  constexpr int kWarpsN = 4 / kWarpsM;
+  constexpr int kNTiles = kBN / kWarpsN / 8;
+  constexpr int kAIter = (BM * kWords) / kThreads;
+  constexpr int kBIter = (kBN * kWords) / kThreads;
+
+  __shared__ __align__(16) uint32_t sA[BM * kStride];
+  __shared__ __align__(16) uint32_t sBg[kBN * kStride];
+  __shared__ __align__(16) uint32_t sBu[kBN * kStride];
+  __shared__ int64_t s_token[BM];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tid_in_group = lane & 3;
+  const int warp_m = warp / kWarpsN;
+  const int warp_n = warp % kWarpsN;
+
+  const int64_t block = static_cast<int64_t>(blockIdx.y);
+  const int64_t r_base = block * BM;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kBN;
+  const int64_t e = ReadIndex(expert_ids, block, eids64);
+  const int64_t nr = num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : P;
+  const int64_t limit = nr < P ? nr : P;
+
+  if (e < 0 || e >= E || r_base >= limit) {
+    const int64_t rows = (P - r_base < BM) ? (P - r_base) : BM;
+    const int64_t cols = (I - n0 < kBN) ? (I - n0) : kBN;
+    if (rows > 0 && cols > 0) {
+      for (int64_t idx = tid; idx < rows * cols; idx += kThreads) {
+        act[(r_base + idx / cols) * I + n0 + (idx % cols)] = static_cast<T>(0);
+      }
+    }
+    return;
+  }
+
+  if (tid < BM) {
+    const int64_t gr = r_base + tid;
+    int64_t tok = -1;
+    if (gr < limit) {
+      const int64_t id = ReadIndex(sorted_ids, gr, ids64);
+      if (id >= 0 && id < num_tokens * topk) {
+        tok = id / topk;
+      }
+    }
+    s_token[tid] = tok;
+  }
+  __syncthreads();
+
+  const T* w13_e = w13 + e * (2 * I) * K;
+  const bool k_even = (K & 1) == 0;
+  const int row_a = warp_m * 16 + (lane & 15);
+  const int col_a = (lane >> 4) * 4;
+  const int row_b = warp_n * kNTiles * 8 + (lane & 7);
+  const int col_b = (lane & 8) ? 4 : 0;
+
+  float acc_g[kNTiles][4];
+  float acc_u[kNTiles][4];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc_g[nt][i] = 0.0f;
+      acc_u[nt][i] = 0.0f;
+    }
+  }
+
+  for (int64_t k0 = 0; k0 < K; k0 += kBK) {
+#pragma unroll
+    for (int it = 0; it < kAIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx / kWords;
+      const int cw = idx % kWords;
+      const int64_t tok = s_token[r];
+      const int64_t gk = k0 + cw * 2;
+      uint32_t word = 0u;
+      if (tok >= 0 && gk < K) {
+        if (k_even) {
+          word = *reinterpret_cast<const uint32_t*>(hidden + tok * K + gk);
+        } else {
+          word = LoadPairU16<T>(hidden + tok * K + gk, K - gk);
+        }
+      }
+      sA[r * kStride + cw] = word;
+    }
+#pragma unroll
+    for (int it = 0; it < kBIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int c = idx / kWords;
+      const int cw = idx % kWords;
+      const int64_t gn = n0 + c;
+      const int64_t gk = k0 + cw * 2;
+      uint32_t wg = 0u;
+      uint32_t wu = 0u;
+      if (gn < I && gk < K) {
+        if (k_even) {
+          wg = *reinterpret_cast<const uint32_t*>(w13_e + gn * K + gk);
+          wu = *reinterpret_cast<const uint32_t*>(w13_e + (I + gn) * K + gk);
+        } else {
+          wg = LoadPairU16<T>(w13_e + gn * K + gk, K - gk);
+          wu = LoadPairU16<T>(w13_e + (I + gn) * K + gk, K - gk);
+        }
+      }
+      sBg[c * kStride + cw] = wg;
+      sBu[c * kStride + cw] = wu;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      uint32_t a[4];
+      LdMatrixX4(a, &sA[row_a * kStride + ks * 8 + col_a]);
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        uint32_t bg[2];
+        uint32_t bu[2];
+        const int b_row = row_b + nt * 8;
+        LdMatrixX2(bg, &sBg[b_row * kStride + ks * 8 + col_b]);
+        LdMatrixX2(bu, &sBu[b_row * kStride + ks * 8 + col_b]);
+        MmaF16<T>::Run(acc_g[nt], a, bg);
+        MmaF16<T>::Run(acc_u[nt], a, bu);
+      }
+    }
+    __syncthreads();
+  }
+
+  const int64_t row_base = r_base + warp_m * 16;
+  const int64_t col_base = n0 + warp_n * kNTiles * 8;
+  const int64_t r0 = row_base + group_id;
+  const int64_t r1 = r0 + 8;
+
+  auto emit = [&](int64_t gr, int64_t col, float gacc, float uacc) {
+    if (gr >= P || col >= I) {
+      return;
+    }
+    T val = static_cast<T>(0);
+    if (gr < limit) {
+      const float g = RoundToDtype<T>(gacc);
+      const float u = RoundToDtype<T>(uacc);
+      const float activated = RoundToDtype<T>(SiluFloat(g));
+      val = static_cast<T>(activated * u);
+    }
+    act[gr * I + col] = val;
+  };
+
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+    emit(r0, col, acc_g[nt][0], acc_u[nt][0]);
+    emit(r0, col + 1, acc_g[nt][1], acc_u[nt][1]);
+    emit(r1, col, acc_g[nt][2], acc_u[nt][2]);
+    emit(r1, col + 1, acc_g[nt][3], acc_u[nt][3]);
+  }
+}
+
+template <typename T, int BM>
+__global__ void FusedExpertsDownTcKernel(
+    const T* __restrict__ act, const T* __restrict__ w2, const void* __restrict__ sorted_ids,
+    bool ids64, const void* __restrict__ expert_ids, bool eids64,
+    const void* __restrict__ num_rows_ptr, bool nr64, const float* __restrict__ topk_weights,
+    float* __restrict__ acc_out, int64_t num_tokens, int64_t H, int64_t I, int64_t E, int64_t topk,
+    int64_t P) {
+  constexpr int kBN = 64;
+  constexpr int kBK = 32;
+  constexpr int kWords = kBK / 2;
+  constexpr int kStride = 20;
+  constexpr int kThreads = 128;
+  constexpr int kWarpsM = BM / 16;
+  constexpr int kWarpsN = 4 / kWarpsM;
+  constexpr int kNTiles = kBN / kWarpsN / 8;
+  constexpr int kAIter = (BM * kWords) / kThreads;
+  constexpr int kBIter = (kBN * kWords) / kThreads;
+
+  __shared__ __align__(16) uint32_t sA[BM * kStride];
+  __shared__ __align__(16) uint32_t sB[kBN * kStride];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tid_in_group = lane & 3;
+  const int warp_m = warp / kWarpsN;
+  const int warp_n = warp % kWarpsN;
+
+  const int64_t block = static_cast<int64_t>(blockIdx.y);
+  const int64_t r_base = block * BM;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kBN;
+  const int64_t e = ReadIndex(expert_ids, block, eids64);
+  const int64_t nr = num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : P;
+  const int64_t limit = nr < P ? nr : P;
+  if (e < 0 || e >= E || r_base >= limit) {
+    return;
+  }
+
+  const T* w2_e = w2 + e * H * I;
+  const bool i_even = (I & 1) == 0;
+  const int row_a = warp_m * 16 + (lane & 15);
+  const int col_a = (lane >> 4) * 4;
+  const int row_b = warp_n * kNTiles * 8 + (lane & 7);
+  const int col_b = (lane & 8) ? 4 : 0;
+
+  float acc[kNTiles][4];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc[nt][i] = 0.0f;
+    }
+  }
+
+  for (int64_t k0 = 0; k0 < I; k0 += kBK) {
+#pragma unroll
+    for (int it = 0; it < kAIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx / kWords;
+      const int cw = idx % kWords;
+      const int64_t gr = r_base + r;
+      const int64_t gk = k0 + cw * 2;
+      uint32_t word = 0u;
+      if (gr < limit && gk < I) {
+        if (i_even) {
+          word = *reinterpret_cast<const uint32_t*>(act + gr * I + gk);
+        } else {
+          word = LoadPairU16<T>(act + gr * I + gk, I - gk);
+        }
+      }
+      sA[r * kStride + cw] = word;
+    }
+#pragma unroll
+    for (int it = 0; it < kBIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int c = idx / kWords;
+      const int cw = idx % kWords;
+      const int64_t gn = n0 + c;
+      const int64_t gk = k0 + cw * 2;
+      uint32_t word = 0u;
+      if (gn < H && gk < I) {
+        if (i_even) {
+          word = *reinterpret_cast<const uint32_t*>(w2_e + gn * I + gk);
+        } else {
+          word = LoadPairU16<T>(w2_e + gn * I + gk, I - gk);
+        }
+      }
+      sB[c * kStride + cw] = word;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      uint32_t a[4];
+      LdMatrixX4(a, &sA[row_a * kStride + ks * 8 + col_a]);
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        uint32_t b[2];
+        LdMatrixX2(b, &sB[(row_b + nt * 8) * kStride + ks * 8 + col_b]);
+        MmaF16<T>::Run(acc[nt], a, b);
+      }
+    }
+    __syncthreads();
+  }
+
+  const int64_t row_base = r_base + warp_m * 16;
+  const int64_t col_base = n0 + warp_n * kNTiles * 8;
+  const int64_t r0 = row_base + group_id;
+  const int64_t r1 = r0 + 8;
+
+  auto scatter = [&](int64_t gr, int64_t col, float acc_val) {
+    if (gr >= limit || col >= H) {
+      return;
+    }
+    const int64_t id = ReadIndex(sorted_ids, gr, ids64);
+    if (id < 0 || id >= num_tokens * topk) {
+      return;
+    }
+    const int64_t token = id / topk;
+    const float w = topk_weights[id];
+    const float d = RoundToDtype<T>(acc_val);
+    atomicAdd(&acc_out[token * H + col], w * d);
+  };
+
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+    scatter(r0, col, acc[nt][0]);
+    scatter(r0, col + 1, acc[nt][1]);
+    scatter(r1, col, acc[nt][2]);
+    scatter(r1, col + 1, acc[nt][3]);
+  }
+}
+
 template <typename T>
 __global__ void FusedExpertsCastKernel(const float* __restrict__ acc, T* __restrict__ out,
                                        int64_t total) {
@@ -454,6 +758,27 @@ void LaunchFusedExpertsGateUp(const T* hidden, const T* w13, const void* sorted_
                               bool nr64, T* act, int64_t num_tokens, int64_t K, int64_t I,
                               int64_t E, int64_t topk, int64_t P, int64_t num_blocks,
                               int64_t block_m, cudaStream_t stream) {
+  if constexpr (std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
+    if ((block_m == 16 || block_m == 32 || block_m == 64) && num_blocks <= 65535 &&
+        CeilDiv(I, 64) <= 65535) {
+      const dim3 grid(static_cast<unsigned int>(CeilDiv(I, 64)),
+                      static_cast<unsigned int>(num_blocks));
+      if (block_m == 16) {
+        FusedExpertsGateUpTcKernel<T, 16><<<grid, 128, 0, stream>>>(
+            hidden, w13, sorted_ids, ids64, expert_ids, eids64, num_rows_ptr, nr64, act, num_tokens,
+            K, I, E, topk, P);
+      } else if (block_m == 32) {
+        FusedExpertsGateUpTcKernel<T, 32><<<grid, 128, 0, stream>>>(
+            hidden, w13, sorted_ids, ids64, expert_ids, eids64, num_rows_ptr, nr64, act, num_tokens,
+            K, I, E, topk, P);
+      } else {
+        FusedExpertsGateUpTcKernel<T, 64><<<grid, 128, 0, stream>>>(
+            hidden, w13, sorted_ids, ids64, expert_ids, eids64, num_rows_ptr, nr64, act, num_tokens,
+            K, I, E, topk, P);
+      }
+      return;
+    }
+  }
   if (block_m == 8 || block_m == 16 || block_m == 32 || block_m == 64) {
     if (num_blocks <= 65535 && CeilDiv(I, 64) <= 65535) {
       const dim3 grid(static_cast<unsigned int>(CeilDiv(I, 64)),
@@ -490,6 +815,27 @@ void LaunchFusedExpertsDown(const T* act, const T* w2, const void* sorted_ids, b
                             bool nr64, const float* topk_weights, float* acc_out,
                             int64_t num_tokens, int64_t H, int64_t I, int64_t E, int64_t topk,
                             int64_t P, int64_t num_blocks, int64_t block_m, cudaStream_t stream) {
+  if constexpr (std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
+    if ((block_m == 16 || block_m == 32 || block_m == 64) && num_blocks <= 65535 &&
+        CeilDiv(H, 64) <= 65535) {
+      const dim3 grid(static_cast<unsigned int>(CeilDiv(H, 64)),
+                      static_cast<unsigned int>(num_blocks));
+      if (block_m == 16) {
+        FusedExpertsDownTcKernel<T, 16><<<grid, 128, 0, stream>>>(
+            act, w2, sorted_ids, ids64, expert_ids, eids64, num_rows_ptr, nr64, topk_weights,
+            acc_out, num_tokens, H, I, E, topk, P);
+      } else if (block_m == 32) {
+        FusedExpertsDownTcKernel<T, 32><<<grid, 128, 0, stream>>>(
+            act, w2, sorted_ids, ids64, expert_ids, eids64, num_rows_ptr, nr64, topk_weights,
+            acc_out, num_tokens, H, I, E, topk, P);
+      } else {
+        FusedExpertsDownTcKernel<T, 64><<<grid, 128, 0, stream>>>(
+            act, w2, sorted_ids, ids64, expert_ids, eids64, num_rows_ptr, nr64, topk_weights,
+            acc_out, num_tokens, H, I, E, topk, P);
+      }
+      return;
+    }
+  }
   if (block_m == 8 || block_m == 16 || block_m == 32 || block_m == 64) {
     if (num_blocks <= 65535 && CeilDiv(H, 64) <= 65535) {
       const dim3 grid(static_cast<unsigned int>(CeilDiv(H, 64)),

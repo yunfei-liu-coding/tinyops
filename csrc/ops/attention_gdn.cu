@@ -17,6 +17,7 @@
  */
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <optional>
 #include <type_traits>
@@ -35,6 +36,8 @@ namespace {
 
 constexpr int kWarpsPerBlock = 8;
 constexpr int kWarpSize = 32;
+constexpr int kChunkSize = 32;
+constexpr int kChunkThreads = 256;
 
 struct GdnMeta {
   int64_t batch;
@@ -502,6 +505,373 @@ __global__ void GdnRecurrentPrecomputedKernel(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Chunked prefill kernel (WY representation, chunk = kChunkSize)
+//
+// Within a chunk, with inclusive decay gcum_i = sum_{l<=i} g_l, gamma_i =
+// exp(gcum_i) and strict lower L[i,j] = beta_i * (k_i . k_j), the gated delta
+// rule is rewritten as two triangular solves
+//   (I + L) W = beta * K
+//   Uhat_i = beta_i * v_i - sum_{j<i} L[i,j] exp(gcum_i - gcum_j) Uhat_j
+// and the chunk output / state update become dense matrix products:
+//   B[v,j] = sum_k S[v,k] W[j,k]
+//   o_i    = scale * (gamma_i * (S q_i - sum_{j<=i} (q_i . k_j) B[:,j])
+//                     + sum_{j<=i} (q_i . k_j) exp(gcum_i - gcum_j) Uhat_j)
+//   S_new  = gamma_last * S
+//            + sum_j (exp(gcum_last - gcum_j) Uhat_j - gamma_last B[:,j]) k_j^T
+// Only exp(non-positive) ratios appear, so the formulation stays stable when
+// the decay is strong. One block handles one (batch, value head); the state
+// lives in a fp32 workspace (read/written once per chunk) and shared memory
+// holds the chunk K/Q/W/Uhat tiles plus the small C x C matrices.
+// ---------------------------------------------------------------------------
+template <typename T>
+__global__ void GdnChunkedPrefillKernel(
+    const float* __restrict__ qn, const float* __restrict__ kn, const T* __restrict__ v,
+    const T* __restrict__ a_ptr, const T* __restrict__ b_ptr, const float* __restrict__ a_log,
+    const void* __restrict__ dt_bias, const float* __restrict__ initial_state,
+    float* __restrict__ output_state, T* __restrict__ out, float* __restrict__ state_work,
+    const void* __restrict__ cu_seqlens, GdnMeta meta) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int64_t hv = static_cast<int64_t>(blockIdx.x) % meta.num_v_heads;
+  const int64_t batch = static_cast<int64_t>(blockIdx.x) / meta.num_v_heads;
+  const int64_t D = meta.head_dim;
+  const int64_t HV = meta.num_v_heads;
+  const int64_t H = meta.num_k_heads;
+  const int64_t hk = hv / meta.group_size;
+  constexpr int C = kChunkSize;
+  constexpr int VT = 32;
+  const int Di = static_cast<int>(D);
+  const int Dp = Di + 1;
+  const int Cp = C + 1;
+  constexpr int VTp = VT + 1;
+  const int v_base = static_cast<int>(blockIdx.y) * VT;
+  const int v_count = (Di - v_base) < VT ? (Di - v_base) : VT;
+
+  extern __shared__ float smem[];
+  float* Ks = smem;                 // [C][Dp]
+  float* Qs = Ks + C * Dp;          // [C][Dp]
+  float* Ws = Qs + C * Dp;          // [C][Dp]
+  float* Ls = Ws + C * Dp;          // [C][Cp]  strict-lower L, then G
+  float* Es = Ls + C * Cp;          // [C][Cp]  exp(g_i - g_j), then G * exp(g_i - g_j)
+  float* Us = Es + C * Cp;          // [C][VTp] Uhat for this value tile
+  float* Bs = Us + C * VTp;         // [VT][Cp]
+  float* Ss = Bs + VT * Cp;         // [VT][Dp] state rows for this value tile
+  float* gcum_s = Ss + VT * Dp;     // [C]
+  float* gamma_s = gcum_s + C;      // [C]
+  float* beta_s = gamma_s + C;      // [C]
+  float* decay_s = beta_s + C;      // [C] exp(g_last - g_j)
+
+  const float* init_base = initial_state + (batch * HV + hv) * D * D;
+  for (int idx = tid; idx < v_count * Di; idx += kChunkThreads) {
+    const int vt = idx / Di;
+    const int kk = idx % Di;
+    const int vi = v_base + vt;
+    Ss[vt * Dp + kk] = meta.has_initial_state ? init_base[vi * Di + kk] : 0.0f;
+  }
+
+  int64_t seq_start;
+  int64_t seq_end;
+  if (meta.has_cu_seqlens) {
+    seq_start = LoadIndex(cu_seqlens, batch, meta.cu_is_i64);
+    seq_end = LoadIndex(cu_seqlens, batch + 1, meta.cu_is_i64);
+  } else {
+    seq_start = batch * meta.seq_len;
+    seq_end = seq_start + meta.seq_len;
+  }
+  seq_start = seq_start < 0 ? 0 : seq_start;
+  seq_end = seq_end > meta.num_tokens ? meta.num_tokens : seq_end;
+  seq_end = seq_end < seq_start ? seq_start : seq_end;
+
+  const float neg_exp_a = -expf(a_log[hv]);
+  const float dt_bias_val = LoadScalarF32(dt_bias, hv, meta.dt_bias_code);
+
+  for (int64_t chunk_start = seq_start; chunk_start < seq_end; chunk_start += C) {
+    const int n = static_cast<int>(
+        (seq_end - chunk_start) < C ? (seq_end - chunk_start) : C);
+
+    for (int idx = tid; idx < n * Di; idx += kChunkThreads) {
+      const int i = idx / Di;
+      const int d = idx % Di;
+      const int64_t t = chunk_start + i;
+      const int64_t base = (t * H + hk) * D + d;
+      Ks[i * Dp + d] = kn[base];
+      Qs[i * Dp + d] = qn[base];
+    }
+    if (tid == 0) {
+      float gsum = 0.0f;
+      for (int i = 0; i < n; ++i) {
+        const int64_t t = chunk_start + i;
+        const int64_t gv = t * HV + hv;
+        const float av = static_cast<float>(a_ptr[gv]);
+        const float bv = static_cast<float>(b_ptr[gv]);
+        gsum += neg_exp_a * GdnSoftplus(av + dt_bias_val);
+        gcum_s[i] = gsum;
+        gamma_s[i] = expf(gsum);
+        beta_s[i] = 1.0f / (1.0f + expf(-bv));
+      }
+      const float g_last = gcum_s[n - 1];
+      for (int j = 0; j < n; ++j) {
+        decay_s[j] = expf(g_last - gcum_s[j]);
+      }
+    }
+    __syncthreads();
+
+    // Strict-lower L[i,j] = beta_i * (k_i . k_j) and decay E[i,j].
+    for (int base = tid; base < n * n; base += 4 * kChunkThreads) {
+      int ii[4], jj[4];
+      bool valid[4];
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int idx = base + t * kChunkThreads;
+        valid[t] = idx < n * n;
+        if (valid[t]) {
+          ii[t] = idx / n;
+          jj[t] = idx % n;
+        }
+      }
+      for (int d = 0; d < Di; ++d) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          if (valid[t] && jj[t] < ii[t]) {
+            acc[t] += Ks[ii[t] * Dp + d] * Ks[jj[t] * Dp + d];
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        if (!valid[t]) {
+          continue;
+        }
+        const int i = ii[t];
+        const int j = jj[t];
+        float l = 0.0f;
+        float e = 0.0f;
+        if (j < i) {
+          l = beta_s[i] * acc[t];
+          e = expf(gcum_s[i] - gcum_s[j]);
+        } else if (j == i) {
+          e = 1.0f;
+        }
+        Ls[i * Cp + j] = l;
+        Es[i * Cp + j] = e;
+      }
+    }
+    __syncthreads();
+
+    // Solve (I + L) W = beta * K for the full key dim and
+    // (I + L) Uhat = beta * V for this value tile. Each dimension is an
+    // independent triangular recurrence, so one thread owns one d/vt across
+    // all rows with no synchronization inside the i loop.
+    if (tid < Di) {
+      const int d = tid;
+      for (int i = 0; i < n; ++i) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int j = 0;
+        for (; j + 3 < i; j += 4) {
+          s0 += Ls[i * Cp + j] * Ws[j * Dp + d];
+          s1 += Ls[i * Cp + j + 1] * Ws[(j + 1) * Dp + d];
+          s2 += Ls[i * Cp + j + 2] * Ws[(j + 2) * Dp + d];
+          s3 += Ls[i * Cp + j + 3] * Ws[(j + 3) * Dp + d];
+        }
+        for (; j < i; ++j) {
+          s0 += Ls[i * Cp + j] * Ws[j * Dp + d];
+        }
+        Ws[i * Dp + d] = beta_s[i] * Ks[i * Dp + d] - ((s0 + s1) + (s2 + s3));
+      }
+    } else if (tid < Di + VT) {
+      const int vt = tid - Di;
+      if (vt < v_count) {
+        const int vi = v_base + vt;
+        for (int i = 0; i < n; ++i) {
+          const int64_t gv = (chunk_start + i) * HV + hv;
+          float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+          int j = 0;
+          for (; j + 3 < i; j += 4) {
+            s0 += Ls[i * Cp + j] * Es[i * Cp + j] * Us[j * VTp + vt];
+            s1 += Ls[i * Cp + j + 1] * Es[i * Cp + j + 1] * Us[(j + 1) * VTp + vt];
+            s2 += Ls[i * Cp + j + 2] * Es[i * Cp + j + 2] * Us[(j + 2) * VTp + vt];
+            s3 += Ls[i * Cp + j + 3] * Es[i * Cp + j + 3] * Us[(j + 3) * VTp + vt];
+          }
+          for (; j < i; ++j) {
+            s0 += Ls[i * Cp + j] * Es[i * Cp + j] * Us[j * VTp + vt];
+          }
+          const float rhs = beta_s[i] * static_cast<float>(v[gv * D + vi]);
+          Us[i * VTp + vt] = rhs - ((s0 + s1) + (s2 + s3));
+        }
+      }
+    }
+    __syncthreads();
+
+    // G[i,j] = q_i . k_j (j <= i); overwrite Es with G * E.
+    for (int base = tid; base < n * n; base += 4 * kChunkThreads) {
+      int ii[4], jj[4];
+      bool valid[4];
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int idx = base + t * kChunkThreads;
+        valid[t] = idx < n * n;
+        if (valid[t]) {
+          ii[t] = idx / n;
+          jj[t] = idx % n;
+        }
+      }
+      for (int d = 0; d < Di; ++d) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          if (valid[t] && jj[t] <= ii[t]) {
+            acc[t] += Qs[ii[t] * Dp + d] * Ks[jj[t] * Dp + d];
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        if (!valid[t]) {
+          continue;
+        }
+        const int i = ii[t];
+        const int j = jj[t];
+        if (j <= i) {
+          Ls[i * Cp + j] = acc[t];
+          Es[i * Cp + j] = acc[t] * Es[i * Cp + j];
+        } else {
+          Ls[i * Cp + j] = 0.0f;
+          Es[i * Cp + j] = 0.0f;
+        }
+      }
+    }
+
+    // B[vt,j] = S[vt,:] . W[j,:] (4 outputs per thread, 4-way ILP).
+    for (int base = tid; base < n * v_count; base += 4 * kChunkThreads) {
+      int jv[4], vtv[4];
+      bool valid[4];
+      float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int idx = base + t * kChunkThreads;
+        valid[t] = idx < n * v_count;
+        if (valid[t]) {
+          jv[t] = idx / v_count;
+          vtv[t] = idx % v_count;
+        }
+      }
+      for (int k = 0; k < Di; ++k) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          if (valid[t]) {
+            acc[t] += Ss[vtv[t] * Dp + k] * Ws[jv[t] * Dp + k];
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        if (valid[t]) {
+          Bs[vtv[t] * Cp + jv[t]] = acc[t];
+        }
+      }
+    }
+    __syncthreads();
+
+    // Output for this value tile.
+    for (int base = tid; base < n * v_count; base += 4 * kChunkThreads) {
+      int iv[4], vtv[4];
+      bool valid[4];
+      float dotq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float sub[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float add[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      int max_i = 0;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int idx = base + t * kChunkThreads;
+        valid[t] = idx < n * v_count;
+        if (valid[t]) {
+          iv[t] = idx / v_count;
+          vtv[t] = idx % v_count;
+          if (iv[t] > max_i) {
+            max_i = iv[t];
+          }
+        }
+      }
+      for (int k = 0; k < Di; ++k) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          if (valid[t]) {
+            dotq[t] += Ss[vtv[t] * Dp + k] * Qs[iv[t] * Dp + k];
+          }
+        }
+      }
+      for (int j = 0; j <= max_i; ++j) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          if (valid[t] && j <= iv[t]) {
+            const int i = iv[t];
+            const int vt = vtv[t];
+            sub[t] += Ls[i * Cp + j] * Bs[vt * Cp + j];
+            add[t] += Es[i * Cp + j] * Us[j * VTp + vt];
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        if (valid[t]) {
+          const int i = iv[t];
+          const int vt = vtv[t];
+          const float val = meta.scale * (gamma_s[i] * (dotq[t] - sub[t]) + add[t]);
+          const int64_t tt = chunk_start + i;
+          out[(tt * HV + hv) * D + v_base + vt] = static_cast<T>(val);
+        }
+      }
+    }
+    __syncthreads();
+
+    // Update the value-tile rows of the recurrent state.
+    const float gamma_last = gamma_s[n - 1];
+    for (int base = tid; base < v_count * Di; base += 4 * kChunkThreads) {
+      int vtv[4], kkv[4];
+      bool valid[4];
+      float val[4];
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int idx = base + t * kChunkThreads;
+        valid[t] = idx < v_count * Di;
+        if (valid[t]) {
+          vtv[t] = idx / Di;
+          kkv[t] = idx % Di;
+          val[t] = gamma_last * Ss[vtv[t] * Dp + kkv[t]];
+        }
+      }
+      for (int j = 0; j < n; ++j) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          if (valid[t]) {
+            const int vt = vtv[t];
+            const float coef = Us[j * VTp + vt] * decay_s[j] - gamma_last * Bs[vt * Cp + j];
+            val[t] += coef * Ks[j * Dp + kkv[t]];
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        if (valid[t]) {
+          Ss[vtv[t] * Dp + kkv[t]] = val[t];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (meta.has_output_state) {
+    float* dst = output_state + (batch * HV + hv) * D * D;
+    for (int idx = tid; idx < v_count * Di; idx += kChunkThreads) {
+      const int vt = idx / Di;
+      const int kk = idx % Di;
+      const int vi = v_base + vt;
+      dst[vi * Di + kk] = Ss[vt * Dp + kk];
+    }
+  }
+}
+
 template <typename scalar_t, int ITERS>
 void LaunchGdnKernel(const scalar_t* q, const scalar_t* k, const scalar_t* v,
                      const scalar_t* a_ptr, const scalar_t* b_ptr, const float* a_log,
@@ -541,17 +911,69 @@ void LaunchGdnPrecomputed(const scalar_t* q, const scalar_t* k, const scalar_t* 
           output_state_indices, meta);
 }
 
+template <typename scalar_t, int ITERS>
+void LaunchGdnChunked(const scalar_t* q, const scalar_t* k, const scalar_t* v,
+                      const scalar_t* a_ptr, const scalar_t* b_ptr, const float* a_log,
+                      const void* dt_bias, const float* initial_state, float* output_state,
+                      scalar_t* out, const void* cu_seqlens, float* state_work, float* qn,
+                      float* kn, const GdnMeta& meta, cudaStream_t stream) {
+  constexpr int kNormWarps = 4;
+  const int64_t norm_rows = meta.num_tokens * meta.num_k_heads;
+  GdnQkNormKernel<scalar_t, ITERS>
+      <<<static_cast<unsigned int>(CeilDiv(norm_rows, kNormWarps)), kNormWarps * kWarpSize, 0,
+         stream>>>(q, k, meta.num_tokens, meta.num_k_heads, meta.head_dim, meta.l2norm_eps,
+                   meta.use_qk_l2norm, qn, kn);
+  constexpr int kVT = 32;
+  const int64_t D = meta.head_dim;
+  const int64_t Dp = D + 1;
+  const int64_t Cp = kChunkSize + 1;
+  const int64_t VTp = kVT + 1;
+  const int64_t smem_floats =
+      3 * kChunkSize * Dp + 2 * kChunkSize * Cp + kChunkSize * VTp + kVT * Cp + kVT * Dp +
+      4 * kChunkSize;
+  const int64_t smem_bytes = smem_floats * static_cast<int64_t>(sizeof(float));
+  if (smem_bytes > 48 * 1024) {
+    cudaFuncSetAttribute(GdnChunkedPrefillKernel<scalar_t>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(smem_bytes));
+  }
+  const dim3 grid(static_cast<unsigned int>(meta.batch * meta.num_v_heads),
+                  static_cast<unsigned int>(CeilDiv(D, kVT)));
+  GdnChunkedPrefillKernel<scalar_t>
+      <<<grid, kChunkThreads, static_cast<size_t>(smem_bytes), stream>>>(
+          qn, kn, v, a_ptr, b_ptr, a_log, dt_bias, initial_state, output_state, out, state_work,
+          cu_seqlens, meta);
+}
+
 template <typename scalar_t>
 void DispatchGdnCuda(const scalar_t* q, const scalar_t* k, const scalar_t* v,
                      const scalar_t* a_ptr, const scalar_t* b_ptr, const float* a_log,
                      const void* dt_bias, const float* initial_state, float* output_state,
                      scalar_t* out, const void* cu_seqlens, const void* state_indices,
                      const void* output_state_indices, const GdnMeta& meta, float* qn,
-                     float* kn, float* alpha, float* beta, cudaStream_t stream) {
+                     float* kn, float* alpha, float* beta, float* state_work,
+                     cudaStream_t stream) {
   if constexpr (!std::is_same_v<scalar_t, double>) {
     const int64_t D = meta.head_dim;
     const bool precompute = qn != nullptr;
-    if (precompute && D == 128) {
+    const bool use_chunked =
+        precompute && state_work != nullptr && D <= 128 &&
+        std::getenv("TINYOPS_GDN_CHUNKED_PREFILL") != nullptr;
+    if (use_chunked) {
+      if (D <= kWarpSize) {
+        LaunchGdnChunked<scalar_t, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias, initial_state,
+                                      output_state, out, cu_seqlens, state_work, qn, kn, meta,
+                                      stream);
+      } else if (D <= 2 * kWarpSize) {
+        LaunchGdnChunked<scalar_t, 2>(q, k, v, a_ptr, b_ptr, a_log, dt_bias, initial_state,
+                                      output_state, out, cu_seqlens, state_work, qn, kn, meta,
+                                      stream);
+      } else {
+        LaunchGdnChunked<scalar_t, 4>(q, k, v, a_ptr, b_ptr, a_log, dt_bias, initial_state,
+                                      output_state, out, cu_seqlens, state_work, qn, kn, meta,
+                                      stream);
+      }
+    } else if (precompute && D == 128) {
       LaunchGdnPrecomputed<scalar_t, 4, true, 1>(q, k, v, a_ptr, b_ptr, a_log, dt_bias,
                                                  initial_state, output_state, out, cu_seqlens,
                                                  state_indices, output_state_indices, meta, qn, kn,
@@ -926,11 +1348,12 @@ std::vector<torch::Tensor> AttentionGdn(
     const bool use_precompute = !meta.has_state_indices &&
                                 (meta.seq_len > 1 || meta.has_cu_seqlens) &&
                                 meta.num_tokens >= 64;
-    torch::Tensor qn_t, kn_t, alpha_t, beta_t;
+    torch::Tensor qn_t, kn_t, alpha_t, beta_t, state_work_t;
     float* qn_ptr = nullptr;
     float* kn_ptr = nullptr;
     float* alpha_ptr = nullptr;
     float* beta_ptr = nullptr;
+    float* state_work_ptr = nullptr;
     if (use_precompute) {
       auto f32_opts = at::TensorOptions().dtype(at::kFloat).device(q.device());
       qn_t = torch::empty({num_tokens, num_k_heads, head_dim}, f32_opts);
@@ -941,6 +1364,10 @@ std::vector<torch::Tensor> AttentionGdn(
       kn_ptr = kn_t.data_ptr<float>();
       alpha_ptr = alpha_t.data_ptr<float>();
       beta_ptr = beta_t.data_ptr<float>();
+      if (head_dim <= 128 && std::getenv("TINYOPS_GDN_CHUNKED_PREFILL") != nullptr) {
+        state_work_t = torch::empty({batch, num_v_heads, head_dim, head_dim}, f32_opts);
+        state_work_ptr = state_work_t.data_ptr<float>();
+      }
     }
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, q.scalar_type(), "attention_gdn_cuda", [&] {
@@ -949,7 +1376,8 @@ std::vector<torch::Tensor> AttentionGdn(
                 q.data_ptr<scalar_t>(), k.data_ptr<scalar_t>(), v.data_ptr<scalar_t>(),
                 a.data_ptr<scalar_t>(), b.data_ptr<scalar_t>(), a_log.data_ptr<float>(),
                 dt_bias.data_ptr(), initial_ptr, output_ptr, out.data_ptr<scalar_t>(), cu_ptr,
-                idx_ptr, oidx_ptr, meta, qn_ptr, kn_ptr, alpha_ptr, beta_ptr, stream);
+                idx_ptr, oidx_ptr, meta, qn_ptr, kn_ptr, alpha_ptr, beta_ptr, state_work_ptr,
+                stream);
           }
         });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());

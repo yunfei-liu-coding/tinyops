@@ -9,7 +9,7 @@
 ```bash
 pip install ninja pytest            # 依赖：CUDA 版 PyTorch + 匹配的 CUDA Toolkit
 python -c "import tinyops"          # 首次导入自动用 ninja 增量编译扩展（产物在 build/）
-python -m pytest -q                 # 运行全部测试（7359 个用例）
+python -m pytest -q                 # 运行全部测试（7586 个用例）
 ```
 
 ```python
@@ -90,14 +90,14 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `shared_expert_gate` | `shared_expert_gate(x, weight, out) -> y` | 共享专家 sigmoid 门控 `out * sigmoid(x @ weight)` | [docs/shared_expert_gate](docs/shared_expert_gate/README.md) |
 | `moe_align_block_size` | `moe_align_block_size(topk_ids, num_experts, block_size=16) -> (sorted_token_ids, expert_ids, num_tokens_post_pad)` | MoE 按 expert 分块对齐（vLLM/flashinfer 布局） | [docs/moe_align_block_size](docs/moe_align_block_size/README.md) |
 | `moe_permute` | `moe_permute(x, sorted_token_ids, topk) -> permuted` | 按 expert 重排 token 行（padding 置零，任意 dtype） | [docs/moe_permute](docs/moe_permute/README.md) |
-| `grouped_gemm` | `grouped_gemm(x, weight, expert_ids, block_m, bias=None, num_rows=None) -> y` | 分组 expert GEMM（分块 SIMT kernel，支持 padding block 跳过） | [docs/grouped_gemm](docs/grouped_gemm/README.md) |
+| `grouped_gemm` | `grouped_gemm(x, weight, expert_ids, block_m, bias=None, num_rows=None) -> y` | 分组 expert GEMM（fp16/bf16 Tensor Core 路径 + fp32 SIMT，支持 padding block 跳过） | [docs/grouped_gemm](docs/grouped_gemm/README.md) |
 | `grouped_gemm_w8a8` | `grouped_gemm_w8a8(x_q, x_scale, w_q, w_scale, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 W8A8 分组 expert GEMM（int8 Tensor Core + 融合反量化/bias） | [docs/grouped_gemm_w8a8](docs/grouped_gemm_w8a8/README.md) |
 | `grouped_gemm_w4a8` | `grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 AWQ W4A8 分组 expert GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/grouped_gemm_w4a8](docs/grouped_gemm_w4a8/README.md) |
 | `moe_fused_gate` | `moe_fused_gate(scores, topk, bias=None, scoring_func="softmax", normalize=True, routed_scaling_factor=1.0, num_expert_group=1, topk_group=1) -> (weights, ids)` | 融合 MoE router 门控（softmax/sigmoid/sqrtsoftplus + correction bias + 分组 top-k + 重归一化/缩放） | [docs/moe_fused_gate](docs/moe_fused_gate/README.md) |
 | `router_gemv` | `router_gemv(x, weight) -> logits` | 小 M router logits GEMV（`y = x @ weight^T`，float32 输出，decode 路由） | [docs/router_gemv](docs/router_gemv/README.md) |
 | `moe_permute_quant` | `moe_permute_quant(x, sorted_token_ids, topk, group_size=0) -> (q, scale)` | 融合 expert token 重排 + 对称 int8 量化（per-token / per-token-group） | [docs/moe_permute_quant](docs/moe_permute_quant/README.md) |
 | `grouped_gemm_w4a16` | `grouped_gemm_w4a16(x, qweight, scales, qzeros, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 分组 AWQ W4A16 expert GEMM（int4 实时反量化 + fp16/bf16 Tensor Core） | [docs/grouped_gemm_w4a16](docs/grouped_gemm_w4a16/README.md) |
-| `fused_experts` | `fused_experts(hidden, w13, w2, topk_weights, topk_ids, block_m=64) -> out` | 融合 MoE experts 前向（gather + gate_up GEMM + silu_and_mul + down GEMM + top-k 加权归约） | [docs/fused_experts](docs/fused_experts/README.md) |
+| `fused_experts` | `fused_experts(hidden, w13, w2, topk_weights, topk_ids, block_m=64) -> out` | 融合 MoE experts 前向（gather + gate_up GEMM + silu_and_mul + down GEMM + top-k 加权归约；fp16/bf16 Tensor Core 路径） | [docs/fused_experts](docs/fused_experts/README.md) |
 | `qsa_index_q_norm_rope_store` | `qsa_index_q_norm_rope_store(qk, positions, cos_sin_cache, axis_map, weight, cache_loc, key_state_buffer, rope_position_buffer, num_q_heads, rotary_dim, eps=1e-6, is_neox_style=True, q_heads_padded=None, out_dtype=None) -> q_out` | QSA indexer Q：GemmaRMSNorm + M-RoPE + raw K/位置写入（可选 fp8 输出） | [docs/qsa](docs/qsa/README.md) |
 | `qsa_index_k_compress_store` | `qsa_index_k_compress_store(key_state_buffer, group_locs, rope_position_buffer, cos_sin_cache, axis_map, weight, write_locs, compressed_k_buffer, compress_ratio, rotary_dim, eps=1e-6, is_neox_style=True) -> None` | QSA indexer K：组均值压缩 + GemmaRMSNorm + M-RoPE 写入 | [docs/qsa](docs/qsa/README.md) |
 | `qsa_mqa_logits` | `qsa_mqa_logits(q, k, row_starts, row_ends, score_scale=-1.0) -> logits` | QSA MQA 打分（`sum_h relu(q·k) * scale`，varlen 行范围） | [docs/qsa](docs/qsa/README.md) |
@@ -121,6 +121,17 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `rope_norm_store_kv` | `rope_norm_store_kv(q, k, v, cos, sin, k_cache, v_cache, block_ids, offsets, q_weight=None, k_weight=None, eps=1e-6, qk_norm_policy=0, k_scale=1.0, v_scale=1.0) -> (q_out, k_out)` | RoPE + 可选 QK RMSNorm + paged KV cache 写入（支持 fp8 cache） | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
 | `fused_qkvzba_split_reshape_cat` | `fused_qkvzba_split_reshape_cat(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v) -> (mixed_qkv, z, b, a)` | GDN `in_proj` 交错布局切分/reshape/cat | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
 | `fused_sampler` | `fused_sampler(logits, penalty_mask=None, repetition_penalty=0.0, temperature=1.0, topk=0, topp=0.0, gumbel_noise=None, seed=0) -> ids` | 融合采样（repetition penalty → temperature → top-k → top-p → Gumbel-max / argmax） | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
+| `fused_add_rmsnorm` | `fused_add_rmsnorm(x, residual, weight, eps=1e-6) -> (normed, residual_out)` | 融合残差相加 + RMSNorm（fp32 未舍入和做 norm，residual 舍入回 dtype） | [docs/fused_norm](docs/fused_norm/README.md) |
+| `fused_qk_norm_rope` | `fused_qk_norm_rope(q, k, q_weight, k_weight, cos_sin_cache, positions, eps=1e-6, is_neox_style=True, rotary_dim=None) -> (q_out, k_out)` | Q/K per-head RMSNorm + RoPE（NeoX / GPT-J，支持 partial rotary） | [docs/fused_norm](docs/fused_norm/README.md) |
+| `softmax` | `softmax(x) -> probs` | 行 softmax（最后一维，fp32 输出） | [docs/sampling](docs/sampling/README.md) |
+| `log_softmax` | `log_softmax(x) -> log_probs` | 行 log-softmax（fp32 输出） | [docs/sampling](docs/sampling/README.md) |
+| `argmax` | `argmax(x) -> indices` | 行 argmax（int32，并列取小索引） | [docs/sampling](docs/sampling/README.md) |
+| `top_k` | `top_k(x, k) -> (values, indices)` | 行 top-k（降序，fp32 值 + int32 索引） | [docs/sampling](docs/sampling/README.md) |
+| `top_k_renorm_probs` | `top_k_renorm_probs(probs, topk) -> probs` | top-k 截断并重归一化概率 | [docs/sampling](docs/sampling/README.md) |
+| `top_p_renorm_probs` | `top_p_renorm_probs(probs, topp) -> probs` | top-p（nucleus）截断并重归一化概率 | [docs/sampling](docs/sampling/README.md) |
+| `min_p_renorm_prob` | `min_p_renorm_prob(probs, min_p) -> probs` | min-p 截断并重归一化概率 | [docs/sampling](docs/sampling/README.md) |
+| `sampling_from_probs` | `sampling_from_probs(probs, uniform_samples) -> ids` | 确定性逆 CDF 概率采样（int32 `(rows, 1)`） | [docs/sampling](docs/sampling/README.md) |
+| `sampling_from_logits` | `sampling_from_logits(logits, uniform_samples, temperature=1.0) -> ids` | temperature softmax + 逆 CDF 采样（`temperature <= 0` 为 argmax） | [docs/sampling](docs/sampling/README.md) |
 | `moe_sum_reduce` | `moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens) -> out` | top-k 加权 unpermute 归约回 token 顺序 | [docs/moe_sum_reduce](docs/moe_sum_reduce/README.md) |
 | `moe_topk_sum` | `moe_topk_sum(x, weights) -> out` | 沿 top-k 维加权求和 | [docs/moe_topk_sum](docs/moe_topk_sum/README.md) |
 | `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal/non-causal attention prefill（padded/ragged） | [docs/attention_prefill](docs/attention_prefill/README.md) |
@@ -154,7 +165,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 python -m pytest -q
 ```
 
-共 7359 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
+共 7586 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
 
 ## 目录结构
 

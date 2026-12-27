@@ -21,6 +21,7 @@ from .fp8 import (
     per_token_group_quant_fp8,
 )
 from .fused_hc_head import fused_hc_head
+from .fused_norm import fused_add_rmsnorm, fused_qk_norm_rope
 from .fused_qwen4 import (
     fused_hc_mix,
     fused_qk_gemma_rmsnorm_rope_gate,
@@ -91,6 +92,17 @@ from .quantize import (
     quantize_per_token,
     quantize_per_token_group_int8,
 )
+from .sampling import (
+    argmax,
+    log_softmax,
+    min_p_renorm_prob,
+    sampling_from_logits,
+    sampling_from_probs,
+    softmax,
+    top_k,
+    top_k_renorm_probs,
+    top_p_renorm_probs,
+)
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
 from .rmsnorm_silu_mul_quant import rmsnorm_silu_mul_quant
@@ -123,6 +135,8 @@ __all__ = [
     "mxfp8_group_quant",
     "per_token_group_quant_fp8",
     "fused_hc_head",
+    "fused_add_rmsnorm",
+    "fused_qk_norm_rope",
     "fused_hc_mix",
     "fused_qk_gemma_rmsnorm_rope_gate",
     "fused_qkvzba_split_reshape_cat",
@@ -191,6 +205,15 @@ __all__ = [
     "quantize_per_channel",
     "quantize_per_token",
     "quantize_per_token_group_int8",
+    "softmax",
+    "log_softmax",
+    "argmax",
+    "top_k",
+    "top_k_renorm_probs",
+    "top_p_renorm_probs",
+    "min_p_renorm_prob",
+    "sampling_from_probs",
+    "sampling_from_logits",
     "rmsnorm",
     "rmsnorm_silu_mul",
     "rmsnorm_silu_mul_quant",

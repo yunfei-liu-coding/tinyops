@@ -26,6 +26,7 @@
 
 #include <ATen/Dispatch.h>
 
+#include "tinyops/awq.h"
 #include "tinyops/common.h"
 #include "tinyops/ops.h"
 #include "tinyops/row_norm.h"
@@ -710,12 +711,193 @@ __global__ void GroupedGemmRowKernel(const scalar_t* __restrict__ x,
   y[r * N + n] = static_cast<scalar_t>(acc);
 }
 
+// Tensor Core path for float16 / bfloat16: mma.sync.m16n8k16 with fp32
+// accumulation. Rows are grouped in blocks of BM (16/32/64) aligned to expert
+// boundaries, matching the SIMT tiled kernel's layout; each warp computes a
+// 16 x (kNTiles * 8) output tile from padded shared-memory K tiles.
+template <typename T, int BM>
+__global__ void GroupedGemmTcKernel(const T* __restrict__ x, const T* __restrict__ w,
+                                    const T* __restrict__ bias, T* __restrict__ y, int64_t M,
+                                    int64_t N, int64_t K, int64_t E,
+                                    const void* __restrict__ expert_ids, bool ids64,
+                                    const void* __restrict__ num_rows_ptr, bool nr64) {
+  constexpr int kBN = 64;
+  constexpr int kBK = 32;
+  constexpr int kWords = kBK / 2;
+  constexpr int kStride = 20;
+  constexpr int kThreads = 128;
+  constexpr int kWarpsM = BM / 16;
+  constexpr int kWarpsN = 4 / kWarpsM;
+  constexpr int kNTiles = kBN / kWarpsN / 8;
+  constexpr int kAIter = (BM * kWords) / kThreads;
+  constexpr int kBIter = (kBN * kWords) / kThreads;
+  constexpr int kBiasCode = std::is_same_v<T, at::Half> ? 1 : 2;
+
+  __shared__ __align__(16) uint32_t sA[BM * kStride];
+  __shared__ __align__(16) uint32_t sB[kBN * kStride];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tid_in_group = lane & 3;
+  const int warp_m = warp / kWarpsN;
+  const int warp_n = warp % kWarpsN;
+
+  const int64_t block = static_cast<int64_t>(blockIdx.x);
+  const int64_t n0 = static_cast<int64_t>(blockIdx.y) * kBN;
+  const int64_t m0 = block * BM;
+  const int64_t nr = num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : M;
+  const int64_t limit = nr < M ? nr : M;
+  const int64_t e = ReadIndex(expert_ids, block, ids64);
+
+  if (e < 0 || e >= E || m0 >= limit) {
+    const int64_t rows = (M - m0 < BM) ? (M - m0) : BM;
+    if (rows > 0) {
+      for (int64_t idx = tid; idx < rows * N; idx += kThreads) {
+        y[(m0 + idx / N) * N + (idx % N)] = static_cast<T>(0);
+      }
+    }
+    return;
+  }
+
+  const T* w_e = w + e * N * K;
+  const bool k_even = (K & 1) == 0;
+  const int row_a = warp_m * 16 + (lane & 15);
+  const int col_a = (lane >> 4) * 4;
+  const int row_b = warp_n * kNTiles * 8 + (lane & 7);
+  const int col_b = (lane & 8) ? 4 : 0;
+
+  float acc[kNTiles][4];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc[nt][i] = 0.0f;
+    }
+  }
+
+  for (int64_t k0 = 0; k0 < K; k0 += kBK) {
+#pragma unroll
+    for (int it = 0; it < kAIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx / kWords;
+      const int cw = idx % kWords;
+      const int64_t gr = m0 + r;
+      const int64_t gk = k0 + cw * 2;
+      uint32_t word = 0u;
+      if (gr < limit && gk < K) {
+        if (k_even) {
+          word = *reinterpret_cast<const uint32_t*>(x + gr * K + gk);
+        } else {
+          word = LoadPairU16<T>(x + gr * K + gk, K - gk);
+        }
+      }
+      sA[r * kStride + cw] = word;
+    }
+#pragma unroll
+    for (int it = 0; it < kBIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int c = idx / kWords;
+      const int cw = idx % kWords;
+      const int64_t gn = n0 + c;
+      const int64_t gk = k0 + cw * 2;
+      uint32_t word = 0u;
+      if (gn < N && gk < K) {
+        if (k_even) {
+          word = *reinterpret_cast<const uint32_t*>(w_e + gn * K + gk);
+        } else {
+          word = LoadPairU16<T>(w_e + gn * K + gk, K - gk);
+        }
+      }
+      sB[c * kStride + cw] = word;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      uint32_t a[4];
+      LdMatrixX4(a, &sA[row_a * kStride + ks * 8 + col_a]);
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        uint32_t b[2];
+        LdMatrixX2(b, &sB[(row_b + nt * 8) * kStride + ks * 8 + col_b]);
+        MmaF16<T>::Run(acc[nt], a, b);
+      }
+    }
+    __syncthreads();
+  }
+
+  const int64_t row_base = m0 + warp_m * 16;
+  const int64_t col_base = n0 + warp_n * kNTiles * 8;
+  const int64_t r0 = row_base + group_id;
+  const int64_t r1 = r0 + 8;
+
+  auto store_row = [&](int64_t gr, int64_t col, float v0, float v1, bool has1) {
+    if (gr >= M) {
+      return;
+    }
+    T* p = y + gr * N + col;
+    if (has1 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+      StoreOut2<T>(p, v0, v1);
+    } else {
+      p[0] = static_cast<T>(v0);
+      if (has1) {
+        p[1] = static_cast<T>(v1);
+      }
+    }
+  };
+
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+    if (col >= N) {
+      continue;
+    }
+    const bool has1 = col + 1 < N;
+    float b0 = 0.0f;
+    float b1 = 0.0f;
+    if (bias != nullptr) {
+      b0 = LoadBias1(bias, e * N + col, kBiasCode);
+      if (has1) {
+        b1 = LoadBias1(bias, e * N + col + 1, kBiasCode);
+      }
+    }
+    if (r0 < limit) {
+      store_row(r0, col, acc[nt][0] + b0, acc[nt][1] + b1, has1);
+    } else {
+      store_row(r0, col, 0.0f, 0.0f, has1);
+    }
+    if (r1 < limit) {
+      store_row(r1, col, acc[nt][2] + b0, acc[nt][3] + b1, has1);
+    } else {
+      store_row(r1, col, 0.0f, 0.0f, has1);
+    }
+  }
+}
+
 template <typename scalar_t>
 void LaunchGroupedGemmCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias, scalar_t* y,
                            int64_t M, int64_t N, int64_t K, int64_t E, int64_t block_m,
                            const void* expert_ids, bool ids64, const void* num_rows_ptr,
                            bool nr64, cudaStream_t stream) {
   const int64_t num_blocks = CeilDiv(M, block_m);
+  if constexpr (std::is_same_v<scalar_t, at::Half> || std::is_same_v<scalar_t, at::BFloat16>) {
+    if ((block_m == 16 || block_m == 32 || block_m == 64) && CeilDiv(N, 64) <= 65535) {
+      const dim3 grid(static_cast<unsigned int>(num_blocks),
+                      static_cast<unsigned int>(CeilDiv(N, 64)));
+      if (block_m == 16) {
+        GroupedGemmTcKernel<scalar_t, 16><<<grid, 128, 0, stream>>>(
+            x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+      } else if (block_m == 32) {
+        GroupedGemmTcKernel<scalar_t, 32><<<grid, 128, 0, stream>>>(
+            x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+      } else {
+        GroupedGemmTcKernel<scalar_t, 64><<<grid, 128, 0, stream>>>(
+            x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+      }
+      return;
+    }
+  }
   if (block_m == 8 || block_m == 16 || block_m == 32 || block_m == 64) {
     const dim3 grid(static_cast<unsigned int>(num_blocks),
                     static_cast<unsigned int>(CeilDiv(N, 64)));

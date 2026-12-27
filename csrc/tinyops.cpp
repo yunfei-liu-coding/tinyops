@@ -6,6 +6,12 @@
 
 #include "tinyops/ops.h"
 
+namespace {
+// Schema adapter: the registered schema takes a single tensor while the
+// internal implementation also carries the log_softmax flag.
+torch::Tensor SoftmaxOp(const torch::Tensor& x) { return tinyops::Softmax(x, false); }
+}  // namespace
+
 TORCH_LIBRARY(tinyops, m) {
   // SiLU (swish) activation: y = x * sigmoid(x) = x / (1 + exp(-x))
   m.def("silu(Tensor x) -> Tensor");
@@ -202,6 +208,23 @@ TORCH_LIBRARY(tinyops, m) {
   // Fused MoE experts forward: permute + gate_up + silu_and_mul + down + weighted sum
   m.def("fused_experts(Tensor hidden, Tensor w13, Tensor w2, Tensor topk_weights, "
         "Tensor topk_ids, int block_m=64) -> Tensor");
+  // Fused residual add + RMSNorm / QK RMSNorm + RoPE
+  m.def("fused_add_rmsnorm(Tensor x, Tensor residual, Tensor weight, float eps=1e-6) "
+        "-> (Tensor, Tensor)");
+  m.def("fused_qk_norm_rope(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, "
+        "Tensor cos_sin_cache, Tensor positions, float eps=1e-6, bool is_neox_style=True, "
+        "int rotary_dim=0) -> (Tensor, Tensor)");
+  // Logits post-processing and sampling pipeline
+  m.def("softmax(Tensor x) -> Tensor");
+  m.def("log_softmax(Tensor x) -> Tensor");
+  m.def("argmax(Tensor x) -> Tensor");
+  m.def("top_k(Tensor x, int k) -> (Tensor, Tensor)");
+  m.def("top_k_renorm_probs(Tensor probs, int topk) -> Tensor");
+  m.def("top_p_renorm_probs(Tensor probs, float topp) -> Tensor");
+  m.def("min_p_renorm_prob(Tensor probs, float min_p) -> Tensor");
+  m.def("sampling_from_probs(Tensor probs, Tensor uniform_samples) -> Tensor");
+  m.def("sampling_from_logits(Tensor logits, Tensor uniform_samples, float temperature=1.0) "
+        "-> Tensor");
   // QSA indexer Q prep: GemmaRMSNorm + M-RoPE + raw-K / position store
   m.def("qsa_index_q_norm_rope_store(Tensor qk, Tensor positions, Tensor cos_sin_cache, "
         "Tensor axis_map, Tensor weight, Tensor cache_loc, Tensor key_state_buffer, "
@@ -344,6 +367,17 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("moe_permute_quant", &tinyops::MoePermuteQuant);
   m.impl("grouped_gemm_w4a16", &tinyops::GroupedGemmW4A16);
   m.impl("fused_experts", &tinyops::FusedExperts);
+  m.impl("fused_add_rmsnorm", &tinyops::FusedAddRmsnorm);
+  m.impl("fused_qk_norm_rope", &tinyops::FusedQkNormRope);
+  m.impl("softmax", &SoftmaxOp);
+  m.impl("log_softmax", &tinyops::LogSoftmax);
+  m.impl("argmax", &tinyops::Argmax);
+  m.impl("top_k", &tinyops::TopK);
+  m.impl("top_k_renorm_probs", &tinyops::TopKRenormProbs);
+  m.impl("top_p_renorm_probs", &tinyops::TopPRenormProbs);
+  m.impl("min_p_renorm_prob", &tinyops::MinPRenormProb);
+  m.impl("sampling_from_probs", &tinyops::SamplingFromProbs);
+  m.impl("sampling_from_logits", &tinyops::SamplingFromLogits);
   m.impl("qsa_index_q_norm_rope_store", &tinyops::QsaIndexQNormRopeStore);
   m.impl("qsa_index_k_compress_store", &tinyops::QsaIndexKCompressStore);
   m.impl("qsa_mqa_logits", &tinyops::QsaMqaLogits);
@@ -447,6 +481,17 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("moe_permute_quant", &tinyops::MoePermuteQuant);
   m.impl("grouped_gemm_w4a16", &tinyops::GroupedGemmW4A16);
   m.impl("fused_experts", &tinyops::FusedExperts);
+  m.impl("fused_add_rmsnorm", &tinyops::FusedAddRmsnorm);
+  m.impl("fused_qk_norm_rope", &tinyops::FusedQkNormRope);
+  m.impl("softmax", &SoftmaxOp);
+  m.impl("log_softmax", &tinyops::LogSoftmax);
+  m.impl("argmax", &tinyops::Argmax);
+  m.impl("top_k", &tinyops::TopK);
+  m.impl("top_k_renorm_probs", &tinyops::TopKRenormProbs);
+  m.impl("top_p_renorm_probs", &tinyops::TopPRenormProbs);
+  m.impl("min_p_renorm_prob", &tinyops::MinPRenormProb);
+  m.impl("sampling_from_probs", &tinyops::SamplingFromProbs);
+  m.impl("sampling_from_logits", &tinyops::SamplingFromLogits);
   m.impl("qsa_index_q_norm_rope_store", &tinyops::QsaIndexQNormRopeStore);
   m.impl("qsa_index_k_compress_store", &tinyops::QsaIndexKCompressStore);
   m.impl("qsa_mqa_logits", &tinyops::QsaMqaLogits);

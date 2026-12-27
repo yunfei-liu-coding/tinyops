@@ -1530,6 +1530,86 @@ torch::Tensor FusedSampler(const torch::Tensor& logits,
                            double topp, const std::optional<torch::Tensor>& gumbel_noise,
                            int64_t seed);
 
+/*!
+ * \brief Fused residual add + RMSNorm.
+ * s = float(x) + float(residual); residual_out = cast_T(s);
+ * normed = cast_T(s * rsqrt(mean(s^2) + eps) * weight).
+ * x/residual: same shape (..., D) contiguous f32/f16/bf16 (also double);
+ * weight: (D,) with the same dtype. Returns (normed, residual_out).
+ */
+std::tuple<torch::Tensor, torch::Tensor> FusedAddRmsnorm(const torch::Tensor& x,
+                                                         const torch::Tensor& residual,
+                                                         const torch::Tensor& weight,
+                                                         double eps);
+
+/*!
+ * \brief Fused QK RMSNorm + RoPE.
+ * n = cast_T(x * rsqrt(mean(x^2) + eps) * weight) (no 1+w shift),
+ * out = RoPE(n, cos_sin_cache[positions]) on the first rotary_dim channels.
+ * q: (T, Hq, D), k: (T, Hk, D), q_weight/k_weight: (D,), cos_sin_cache: fp32
+ * (cap, rotary_dim) layout [cos(rot/2) | sin(rot/2)], positions: (T,) int32/
+ * int64, rotary_dim even <= D. Returns (q_out, k_out).
+ */
+std::tuple<torch::Tensor, torch::Tensor> FusedQkNormRope(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight, const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& positions, double eps, bool is_neox_style, int64_t rotary_dim);
+
+/*!
+ * \brief Row-wise softmax / log_softmax over the last dimension.
+ * x: (..., V) contiguous f32/f16/bf16/f64. Returns fp32 (..., V).
+ */
+torch::Tensor Softmax(const torch::Tensor& x, bool log_softmax);
+torch::Tensor LogSoftmax(const torch::Tensor& x);
+
+/*!
+ * \brief Row-wise argmax over the last dimension.
+ * x: (..., V) contiguous f32/f16/bf16/f64. Returns int32 (rows,) with the
+ * smallest index on ties.
+ */
+torch::Tensor Argmax(const torch::Tensor& x);
+
+/*!
+ * \brief Row-wise top-k over the last dimension (descending, ties smaller index).
+ * Returns (values fp32 (rows, k), indices int32 (rows, k)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> TopK(const torch::Tensor& x, int64_t k);
+
+/*!
+ * \brief Keep the top-k probabilities per row, zero the rest and renormalize.
+ * probs: (..., V) contiguous f32/f16/bf16/f64. Output has probs' dtype/shape.
+ * topk >= V copies probs unchanged.
+ */
+torch::Tensor TopKRenormProbs(const torch::Tensor& probs, int64_t topk);
+
+/*!
+ * \brief Top-p (nucleus) renorm: keep the shortest descending prefix whose
+ * cumulative probability reaches topp, zero the rest, renormalize.
+ * topp <= 0 or topp >= 1 copies probs unchanged.
+ */
+torch::Tensor TopPRenormProbs(const torch::Tensor& probs, double topp);
+
+/*!
+ * \brief Min-p renorm: keep p >= min_p * max(p), zero the rest, renormalize.
+ * min_p <= 0 copies probs unchanged.
+ */
+torch::Tensor MinPRenormProb(const torch::Tensor& probs, double min_p);
+
+/*!
+ * \brief Inverse-CDF sampling from per-row probabilities.
+ * probs: (..., V) contiguous; uniform_samples: contiguous fp32 with one value
+ * per row (numel == rows). Returns int32 (rows, 1).
+ */
+torch::Tensor SamplingFromProbs(const torch::Tensor& probs, const torch::Tensor& uniform_samples);
+
+/*!
+ * \brief Temperature-scaled softmax + inverse-CDF sampling from logits.
+ * temperature <= 0 selects deterministic argmax. uniform_samples: contiguous
+ * fp32 with one value per row. Returns int32 (rows, 1).
+ */
+torch::Tensor SamplingFromLogits(const torch::Tensor& logits,
+                                 const torch::Tensor& uniform_samples, double temperature);
+
 }  // namespace tinyops
 
 #endif  // TINYOPS_OPS_H_

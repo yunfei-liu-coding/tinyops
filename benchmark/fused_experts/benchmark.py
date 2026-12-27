@@ -30,6 +30,7 @@ from _bench_common import (  # noqa: E402
     bench_ms,
     peak_fp32_tflops,
     peak_memory_bandwidth_gbs,
+    peak_tensor_tflops,
     plot_tflops,
     write_results,
 )
@@ -124,8 +125,17 @@ def main() -> None:
     props = torch.cuda.get_device_properties(device)
     peak_bw = peak_memory_bandwidth_gbs(props)
     peak_tflops = peak_fp32_tflops(props)
-    peak_by_dtype = {name: peak_tflops for name, _ in DTYPES}
-    peak_labels = {name: "FP32 SIMT FMA (fused_experts SIMT path)" for name, _ in DTYPES}
+    tc_tflops = peak_tensor_tflops(props)
+    peak_by_dtype = {
+        "float32": peak_tflops,
+        "float16": tc_tflops,
+        "bfloat16": tc_tflops,
+    }
+    peak_labels = {
+        "float32": "FP32 SIMT FMA (fused_experts SIMT path)",
+        "float16": "Tensor Core fp16/bf16 with FP32 accumulate",
+        "bfloat16": "Tensor Core fp16/bf16 with FP32 accumulate",
+    }
 
     results = {}
     for name, dtype in DTYPES:
@@ -142,7 +152,7 @@ def main() -> None:
 
     write_results(
         BENCH_DIR / "benchmark_results.md",
-        "fused_experts (H=2560, I=1024, experts=64, topk=8, block_m=64, SIMT fp32 accumulate)",
+        "fused_experts (H=2560, I=1024, experts=64, topk=8, block_m=64; f16/bf16 Tensor Core, f32 SIMT)",
         props,
         peak_bw,
         peak_tflops,

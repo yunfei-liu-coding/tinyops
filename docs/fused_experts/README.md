@@ -56,9 +56,12 @@ out = tinyops.fused_experts(
   3. `FusedExpertsDownTiledKernel`：`act @ w2^T`（fp32 累加）后，epilogue 按 `sorted_ids[r]` 反查 `token = id // topk`、取 `topk_weights[id]`，将 `w * round_T(down)` 以 `atomicAdd` 累加到零初始化的 fp32 `acc (T, H)`，**不物化 `(P, H)` down 与单独归约 kernel**；
   4. `FusedExpertsCastKernel`：fp32 `acc` 单次舍入写出 `out`。
   5. 中间 `act` 复用同一 `(P, I)` 缓冲（有效 block 写入，无效 block 由 down kernel 跳过）。
-- **Tiled 路径**：`block_m ∈ {8, 16, 32, 64}` 且 block 数 / tile 数在 grid 限制内时使用上述共享内存 4×4 寄存器分块 SIMT kernel（线程数 `BM * 4`）；其它 `block_m` 使用 per-row 回退 kernel（gate_up 每行每 256 列一个线程块，down 每行每 256 输出通道一个线程块）。
+- **Tensor Core 路径**（`float16` / `bfloat16` 且 `block_m ∈ {16, 32, 64}`，block 数 / tile 数在 grid 限制内）：
+  - `FusedExpertsGateUpTcKernel<T, BM>`：与 `grouped_gemm` 相同的 `mma.sync.m16n8k16` 分块（`BM × BN=64 × BK=32`，128 threads，`kWarpsM = BM/16`，`kWarpsN = 4 / kWarpsM`，`kNTiles = BN / kWarpsN / 8`），通过 shared `s_token[BM]` 直接从 `hidden` gather 行（padding / sentinel 为 0），同时加载 gate / up 两块权重 tile 并维护两组 `float` 累加器；epilogue 按与 SIMT 路径相同的舍入边界执行 `g = round_T(acc_g)`、`u = round_T(acc_u)`、`act = round_T(round_T(silu(g)) * u)`，直接写 `act (P, I)`；
+  - `FusedExpertsDownTcKernel<T, BM>`：`act @ w2^T` 用相同 Tensor Core 分块，epilogue 对每个有效行 `gr < limit` 反查 `token = sorted_ids[gr] / topk` 与 `w = topk_weights[id]`，将 `w * round_T(acc)` 以 `atomicAdd` 累加到 fp32 `acc (T, H)`；无效 / 越界行清零或跳过；
+  - 其余 dtype（float32）或 `block_m`（如 8、5）回退原 4×4 寄存器分块 SIMT kernel（线程数 `BM * 4`）与 per-row 回退 kernel。
 - **CPU**：逐 token、逐 top-k 槽位按相同舍入边界计算（double 累加后舍入到 fp32 再舍入到 dtype），并在 CPU 上校验 `topk_ids` 范围。
-- 当前浮点路径为 SIMT fp32 累加（未启用 Tensor Core）；融合收益主要来自省去 `xp` / gate_up / down 中间张量与 3 次 kernel launch，compute-bound 大 batch 下加速约 1.1–1.4x，后续可把 tiled SIMT 替换为 `mma.sync` Tensor Core 路径。
+- 融合收益来自省去 `xp` / gate_up / down 中间张量与 3 次 kernel launch；fp16/bf16 在 Tensor Core 路径下吞吐显著高于 SIMT fp32 路径，float32 仍走 SIMT。
 
 ## 测试
 
@@ -75,11 +78,12 @@ out = tinyops.fused_experts(
 
 | dtype | tokens=1 | tokens=32 | tokens=128 | tokens=512 |
 |---|---:|---:|---:|---:|
-| float32 | 1.39x | 1.21x | 1.19x | 1.17x |
-| float16 | 1.20x | 1.13x | 1.12x | 1.14x |
-| bfloat16 | 1.23x | 1.13x | 1.13x | 1.13x |
+| float32 | 1.39x | 1.20x | 1.20x | 1.17x |
+| float16 | 7.19x | 1.72x | 1.88x | 1.65x |
+| bfloat16 | 7.27x | 1.73x | 1.87x | 1.65x |
 
-decode（tokens=1）0.86–0.96 ms vs 基线 1.04–1.34 ms（1.2–1.4x）；大 tokens 下约 11 TFLOPS（SIMT fp32 路径，约 FP32 FMA 屋顶 34.7 TFLOPS 的 32%），相比分步 pipeline 稳定 1.12–1.21x。
+- float32（SIMT 路径）：decode 0.96 ms，tokens=128 6.11 ms（10.54 TFLOPS，FP32 FMA 屋顶的 30%），大 tokens 约 10.3–10.8 TFLOPS，相比分步 pipeline 1.17–1.39x；
+- float16 / bfloat16（Tensor Core 路径）：decode 0.37–0.37 ms（21.5–21.7 TFLOPS），tokens=32 2.32 ms（27.8 TFLOPS，Tensor Core 屋顶的 40%），tokens=128 2.43 ms（26.5 TFLOPS，38%），tokens=512 3.83 ms（25.8 TFLOPS，37%），相比分步 pipeline 1.65–7.27x。
 
 复现：
 
