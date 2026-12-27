@@ -56,7 +56,12 @@ def _nvcc_supported_archs() -> set[str] | None:
             continue
         try:
             result = subprocess.run(
-                [str(nvcc), "--list-gpu-arch"], capture_output=True, text=True, timeout=60
+                [str(nvcc), "--list-gpu-arch"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
             )
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -113,6 +118,8 @@ def _find_compatible_vsdevcmd() -> str | None:
             [str(vswhere), "-all", "-prerelease", "-products", "*", "-format", "json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         installs = json.loads(result.stdout)
