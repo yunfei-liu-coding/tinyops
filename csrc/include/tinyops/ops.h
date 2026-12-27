@@ -102,7 +102,8 @@ torch::Tensor L2Norm(const torch::Tensor& x, double eps);
 /*!
  * \brief Depthwise causal Conv1d on token-major inputs, fused with an
  * activation and split into 3 contiguous outputs (q / k / v):
- *   out[b, t, c] = act(sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l, c])
+ *   out[b, t, c] = act(sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l*d, c])
+ * where d = dilation (dilation = 1 is the standard causal conv).
  *
  * Padded prefill: x (B, S, C) -> three (B, S, s_i) tensors.
  * Ragged prefill (cu_seqlens given): x (T, C) with int32/int64 cu_seqlens (B + 1,);
@@ -114,33 +115,37 @@ torch::Tensor L2Norm(const torch::Tensor& x, double eps);
  * \param split_sizes Three non-negative widths (key_dim, key_dim, value_dim) summing to C.
  * \param activation Activation name ("silu", "gelu" or "gelu_tanh").
  * \param cu_seqlens Optional int32/int64 (B + 1,) ragged token offsets.
+ * \param dilation Positive dilation factor (default 1).
  * \return Three newly allocated contiguous tensors of shapes (B, S, s_i) or (T, s_i).
  */
 std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tensor& weight,
                                       const std::vector<int64_t>& split_sizes,
                                       const std::string& activation,
-                                      const std::optional<torch::Tensor>& cu_seqlens);
+                                      const std::optional<torch::Tensor>& cu_seqlens,
+                                      int64_t dilation = 1);
 
 /*!
  * \brief Incremental single-token causal Conv1d decode with an in-place conv state.
  *
- * For each batch row b (state slot s = state_indices[b] or b):
- *   out[b, c] = act(sum_{j=0}^{K-2} weight[c, 0, j] * conv_state[s, c, j]
+ * For each batch row b (state slot s = state_indices[b] or b), with
+ * state_len = (K - 1) * dilation and d = dilation:
+ *   out[b, c] = act(sum_{j=0}^{K-2} weight[c, 0, j] * conv_state[s, c, j * d]
  *                   + weight[c, 0, K-1] * x[b, c])
- *   conv_state[s, c, 0..K-3] = conv_state[s, c, 1..K-2]
- *   conv_state[s, c, K-2] = x[b, c]
- * The state holds the last K - 1 inputs per channel in chronological order
+ *   conv_state[s, c, 0..state_len-2] = conv_state[s, c, 1..state_len-1]
+ *   conv_state[s, c, state_len-1] = x[b, c]
+ * The state holds the last (K - 1) * d inputs per channel in chronological order
  * (oldest first), so feeding a sequence token by token from a zero state matches
- * the full causal_conv prefill output. state_indices maps batch rows to state
- * pool slots (CUDA Graph compatible; values must be in [0, num_slots)).
+ * the full dilated causal_conv prefill output. state_indices maps batch rows to
+ * state pool slots (CUDA Graph compatible; values must be in [0, num_slots)).
  * \param x Contiguous (B, C) or (B, 1, C) tensor on CPU or CUDA
  *        (float32/float16/bfloat16).
- * \param conv_state Contiguous (num_slots, C, K - 1) tensor, same dtype/device as x,
- *        updated in place.
+ * \param conv_state Contiguous (num_slots, C, (K - 1) * dilation) tensor, same
+ *        dtype/device as x, updated in place.
  * \param weight Contiguous depthwise weight (C, 1, K), same dtype and device as x.
  * \param split_sizes Three non-negative widths summing to C.
  * \param activation Activation name ("silu", "gelu" or "gelu_tanh").
  * \param state_indices Optional int32/int64 (B,) state pool indices.
+ * \param dilation Positive dilation factor (default 1).
  * \return Three newly allocated contiguous tensors of shapes (B, s_i) or (B, 1, s_i).
  */
 std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
@@ -148,7 +153,8 @@ std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
                                             const torch::Tensor& weight,
                                             const std::vector<int64_t>& split_sizes,
                                             const std::string& activation,
-                                            const std::optional<torch::Tensor>& state_indices);
+                                            const std::optional<torch::Tensor>& state_indices,
+                                            int64_t dilation = 1);
 
 /*!
  * \brief Sigmoid output gating: y = x * sigmoid(gate).
@@ -196,6 +202,196 @@ torch::Tensor RmsNorm(const torch::Tensor& x, const torch::Tensor& weight, doubl
  * \return A newly allocated tensor with the same shape, dtype and device as x.
  */
 torch::Tensor GemmaRmsNorm(const torch::Tensor& x, const torch::Tensor& weight, double eps);
+
+/*!
+ * \brief Grouped Gemma RMSNorm: the last dimension H is split into groups of
+ * ``group_size`` elements and variance is computed per (token, group) chunk:
+ *   y[..., i] = x[..., i] * rsqrt(mean_{j in group(i)}(x[..., j]^2) + eps)
+ *               * (1 + weight[i])
+ * With ``group_size == H`` this reduces to ``gemma_rmsnorm``. Used by Qwen4 mHC
+ * (``hc * hidden`` split into ``hc`` groups of ``hidden``) and PLE.
+ * \param x Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA, shape (..., H).
+ * \param weight Contiguous 1-D tensor of shape (H,), same dtype and device as x.
+ * \param group_size Elements per variance group; must be > 0 and divide H.
+ * \param eps Small constant added to the mean of squares before rsqrt.
+ * \return A newly allocated tensor with the same shape, dtype and device as x.
+ */
+torch::Tensor GroupedGemmaRmsNorm(const torch::Tensor& x, const torch::Tensor& weight,
+                                  int64_t group_size, double eps);
+
+/*!
+ * \brief Qwen4 mHC low-rank mix:
+ *   a = (x @ w_down^T) / hc; t = cast(silu(a)); g = sigmoid(t @ w_up^T);
+ *   y = mean_hc(g * x.reshape(..., hc, hs))
+ * with K = hc * hs (e.g. hc=4 streams of hidden=2560), w_down (L, K), w_up (K, L).
+ * The intermediate ``t`` is rounded to x's dtype before the up GEMM (matching
+ * sglang's fused_hc_mix); the final result is rounded once to x's dtype.
+ * \param x Contiguous tensor (..., K) on CPU or CUDA (float32/float16/bfloat16).
+ * \param w_down Contiguous (L, K) tensor, same dtype and device as x.
+ * \param w_up Contiguous (K, L) tensor, same dtype and device as x.
+ * \param hc Number of hyper-connection streams (>= 1, must divide K).
+ * \return A newly allocated (..., K / hc) tensor with x's dtype and device.
+ */
+torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
+                    const torch::Tensor& w_up, int64_t hc);
+
+/*!
+ * \brief mHC gated-residual combine (Qwen4):
+ *   g[..., c] = 2 * sigmoid(normed_residual @ inject_weight[c]^T / hc)
+ *   out[..., c*hs + i] = residual[..., c*hs + i] + g[..., c] * block_output[..., i]
+ * with fp32 accumulation and a single rounding to residual's dtype (matches
+ * sglang's ``GatedResidual._combine_compute`` / ``hc_combine``).
+ * \param block_output Contiguous tensor (..., hs) on CPU or CUDA (float32/float16/bfloat16).
+ * \param residual Contiguous tensor (..., hc * hs), same dtype and device as block_output.
+ * \param normed_residual Contiguous tensor with the same shape/dtype/device as residual.
+ * \param inject_weight Contiguous (hc, hc * hs) tensor, same dtype and device as residual.
+ * \param hc Number of hyper-connection streams (>= 1, must divide residual's last dim).
+ * \return A newly allocated tensor with the same shape, dtype and device as residual.
+ */
+torch::Tensor HcCombine(const torch::Tensor& block_output, const torch::Tensor& residual,
+                        const torch::Tensor& normed_residual, const torch::Tensor& inject_weight,
+                        int64_t hc);
+
+/*!
+ * \brief Fused mHC combine + per-branch GemmaRMSNorm (group_size = hs):
+ *   combined   = hc_combine(block_output, residual, normed_residual, inject_weight, hc)
+ *   normalized = grouped_gemma_rmsnorm(combined, norm_weight, hs, eps)
+ * The RMSNorm reads the combined residual rounded to residual's dtype (matching
+ * sglang's ``hc_combine_norm`` / ``hc_combine_apply_norm``).
+ * \param block_output Contiguous tensor (..., hs) on CPU or CUDA (float32/float16/bfloat16).
+ * \param residual Contiguous tensor (..., hc * hs), same dtype and device as block_output.
+ * \param normed_residual Contiguous tensor with the same shape/dtype/device as residual.
+ * \param inject_weight Contiguous (hc, hc * hs) tensor, same dtype and device as residual.
+ * \param norm_weight Contiguous 1-D tensor (hc * hs,), same dtype and device as residual.
+ * \param hc Number of hyper-connection streams (>= 1, must divide residual's last dim).
+ * \param eps Small constant added to the per-branch mean of squares before rsqrt.
+ * \return A tuple (combined, normalized), each with residual's shape, dtype and device.
+ */
+std::tuple<torch::Tensor, torch::Tensor> HcCombineNorm(
+    const torch::Tensor& block_output, const torch::Tensor& residual,
+    const torch::Tensor& normed_residual, const torch::Tensor& inject_weight,
+    const torch::Tensor& norm_weight, int64_t hc, double eps);
+
+/*!
+ * \brief Fused mHC head: RMSNorm + Linear + sigmoid gate + weighted stream sum
+ * (DeepSeek V4 / Ernie 5.5 ``hc_head``, matches sglang's ``fused_hc_head``):
+ *   mean_sq   = mean(x^2) over hc * hs
+ *   rsqrt     = rsqrt(mean_sq + norm_eps)   (eps_outside_sqrt: 1 / (sqrt(mean_sq) + norm_eps))
+ *   pre[c]    = sigmoid((x . hc_fn[c]) * rsqrt * hc_scale + hc_base[c]) + hc_eps
+ *   y[..., d] = sum_c pre[c] * x[..., c, d]
+ * All math is fp32; y is rounded once to x's dtype.
+ * \param x Contiguous tensor (..., hc, hs) on CPU or CUDA (float32/float16/bfloat16).
+ * \param hc_fn Contiguous float32 (hc, hc * hs) tensor on the same device as x.
+ * \param hc_scale Contiguous float32 tensor holding exactly 1 value, same device as x.
+ * \param hc_base Contiguous float32 (hc,) tensor, same device as x.
+ * \param norm_eps Small constant added to the mean of squares before rsqrt (>= 0).
+ * \param hc_eps Constant added after the sigmoid gate.
+ * \param eps_outside_sqrt When true, normalize by 1 / (sqrt(mean_sq) + norm_eps).
+ * \return A newly allocated tensor of shape (..., hs) with x's dtype and device.
+ */
+torch::Tensor FusedHcHead(const torch::Tensor& x, const torch::Tensor& hc_fn,
+                          const torch::Tensor& hc_scale, const torch::Tensor& hc_base,
+                          double norm_eps, double hc_eps, bool eps_outside_sqrt);
+
+/*!
+ * \brief Qwen4 PLE n-gram hash: 3-token context window -> 16 int64 embedding ids.
+ *
+ * For each context row (t0, t1, t2) (oldest -> newest):
+ *   p1 = (t1 == eos_token_id) ? eos_token_id : t1
+ *   p2 = (t0 == eos_token_id || t1 == eos_token_id) ? eos_token_id : t0
+ *   mixed2 = (t2 * multipliers[0]) ^ (p1 * multipliers[1])   # 2-gram, heads 0..7
+ *   mixed3 = mixed2 ^ (p2 * multipliers[2])                  # 3-gram, heads 8..15
+ *   id[h]  = torch.remainder(mixed, vocab_sizes[h]) + offsets[h]
+ * with 64-bit two's-complement wrapping for the products and xor (matching
+ * sglang's fused_qwen4_ngram_hash / Qwen4ExpNGramEmbedding._hash_contexts).
+ * \param contexts Contiguous int64 (tokens, 3) tensor on CPU or CUDA.
+ * \param multipliers Contiguous int64 (3,) tensor on the same device.
+ * \param vocab_sizes Contiguous int64 (16,) tensor on the same device; every value
+ *        must be > 0 (validated on CPU; CUDA does not sync to check).
+ * \param offsets Contiguous int64 (16,) tensor on the same device.
+ * \param eos_token_id End-of-sequence token id used to mask history positions.
+ * \return A newly allocated int64 (tokens, 16) tensor on contexts' device.
+ */
+torch::Tensor Qwen4NgramHash(const torch::Tensor& contexts, const torch::Tensor& multipliers,
+                             const torch::Tensor& vocab_sizes, const torch::Tensor& offsets,
+                             int64_t eos_token_id);
+
+/*!
+ * \brief Qwen4 PLE gated value: out[t, c, h] = gate_activation(gate[t, c, 0]) * value[t, h].
+ *
+ * gate: (tokens, hc, 1), value: (tokens, hidden), out: (tokens, hc, hidden);
+ * intermediate rounding boundaries match sglang's qwen4_gate.py (bf16 there,
+ * input dtype here; magnitude is not rounded in gate_value).
+ */
+torch::Tensor Qwen4GateValue(const torch::Tensor& gate, const torch::Tensor& value);
+
+/*!
+ * \brief Qwen4 PLE gated value with a hidden-dim dot-product gate:
+ *   product = round(key * query), gate = round(sum_h product) * hidden^-0.5,
+ *   out[t, c, h] = gate_activation(gate) * value[t, h].
+ *
+ * key/query: (tokens, hc, hidden), value: (tokens, hidden), out: (tokens, hc, hidden).
+ * Every intermediate result (including max(|gate|, 1e-6)) is rounded to the
+ * input dtype, matching sglang's qwen4_gate_reduce kernel.
+ */
+torch::Tensor Qwen4GateReduce(const torch::Tensor& key, const torch::Tensor& query,
+                              const torch::Tensor& value);
+
+/*!
+ * \brief Qwen4 PLE n-gram embedding gather + scale + flatten.
+ *
+ * weight: contiguous (num_rows, head_dim), ids: contiguous int32/int64 with
+ * last dim = heads, out shape = ids.shape[:-1] + (heads * head_dim,).
+ * Ids outside [vocab_start, vocab_end) (this rank's TP shard) produce zero
+ * rows; in-range ids read weight[id - vocab_start] * weight_scale.
+ */
+torch::Tensor NgramEmbeddingGather(const torch::Tensor& weight, const torch::Tensor& ids,
+                                   int64_t vocab_start, int64_t vocab_end, double weight_scale);
+
+/*!
+ * \brief Qwen4 PLE short-conv state preparation:
+ *   conv_input (B, C, state_len + 1) = [state[state_indices[b]], x[b]]
+ * and advance real slots (slot != 0) in place: state[slot] = conv_input[..., 1:].
+ */
+torch::Tensor ShortConvState(const torch::Tensor& state, const torch::Tensor& state_indices,
+                             const torch::Tensor& x);
+
+/*!
+ * \brief Qwen4 PLE packed varlen dilated depthwise causal conv with state pool.
+ *
+ * x: (T, C), weight: (C, 1, K), state: (num_slots, C, state_len) with
+ * state_len = (K - 1) * dilation in [1, 16]. Reads state[state_indices[req]]
+ * as history, applies activation (after rounding the conv result to x dtype)
+ * and writes back the last state_len inputs of every non-empty request into
+ * state[state_indices[req]] (slot 0 is never written). Optional track_indices
+ * / track_offsets write the same windows (at track_offsets) into radix slots.
+ */
+torch::Tensor ShortConvVarlen(const torch::Tensor& x, const torch::Tensor& weight,
+                              const torch::Tensor& state, const torch::Tensor& state_indices,
+                              const torch::Tensor& query_start_loc, const torch::Tensor& req_indices,
+                              const torch::Tensor& token_offsets, int64_t dilation,
+                              const std::string& activation,
+                              const std::optional<torch::Tensor>& track_indices,
+                              const std::optional<torch::Tensor>& track_offsets);
+
+/*!
+ * \brief Qwen4 PLE MTP draft verification conv.
+ *
+ * x/residual: (B * width, C), weight: (C, 1, K), state: (num_slots, C, state_len)
+ * with state_len = (K - 1) * dilation in [0, 16], valid: (B * width,) bool.
+ * Computes conv over [state, x] per request and step, rounds the conv result to
+ * x dtype, applies activation, rounds again, adds residual and zeroes invalid
+ * tokens. Optionally writes per-step state windows (cache_row, step, C,
+ * state_len) into intermediate (rows, width, C, state_len), zeroed for invalid
+ * steps; intermediate_state_indices selects the cache row per request.
+ * The main state is not modified.
+ */
+torch::Tensor ShortConvVerify(const torch::Tensor& x, const torch::Tensor& residual,
+                              const torch::Tensor& weight, const torch::Tensor& state,
+                              const torch::Tensor& state_indices, const torch::Tensor& valid,
+                              int64_t width, int64_t dilation, const std::string& activation,
+                              const std::optional<torch::Tensor>& intermediate,
+                              const std::optional<torch::Tensor>& intermediate_state_indices);
 
 /*!
  * \brief Fused residual add + Gemma RMSNorm:
@@ -926,6 +1122,413 @@ torch::Tensor GroupedGemmW4A8(const torch::Tensor& x_q, const torch::Tensor& x_s
                               int64_t block_m, const std::optional<torch::Tensor>& bias,
                               const std::optional<torch::Tensor>& num_rows,
                               const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Fused MoE router gate (sglang ``moe_fused_gate`` subset):
+ * scoring + optional correction bias (ranking only) + grouped routing + top-k +
+ * optional renormalization / scaling.
+ *
+ * For every row (leading dims of scores flattened):
+ *   activated = softmax(fp32(scores)) | sigmoid(fp32(scores)) | sqrt(softplus(fp32(scores)))
+ *   rank      = activated + bias (bias is only used for ranking, not for weights)
+ *   grouped routing (num_expert_group > 1): per-group score = sum of the top-2
+ *   rank values, keep the topk_group groups (ties -> lower group id), drop the
+ *   other groups' experts before the top-k;
+ *   (weights, ids) = top-k of rank (ties -> lower expert id), weight =
+ *   activated[expert]; when normalize is true divide the selected weights by
+ *   their sum (sum <= 0 leaves them at 0), then multiply by routed_scaling_factor.
+ * \param scores Contiguous (..., E) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param topk Number of selected experts, 1 <= topk <= E.
+ * \param bias Optional contiguous (E,) correction bias (float32/float16/bfloat16),
+ *        same device as scores.
+ * \param scoring_func "softmax" (default), "sigmoid" or "sqrtsoftplus".
+ * \param normalize Renormalize the selected weights to sum to 1 (default true).
+ * \param routed_scaling_factor Multiplied into the output weights (default 1.0).
+ * \param num_expert_group Number of expert groups (>= 1, default 1).
+ * \param topk_group Number of kept groups (1 <= topk_group <= num_expert_group).
+ * \return (weights float32, ids int32), each scores.shape[:-1] + (topk,).
+ */
+std::tuple<torch::Tensor, torch::Tensor> MoeFusedGate(
+    const torch::Tensor& scores, int64_t topk, const std::optional<torch::Tensor>& bias,
+    const std::string& scoring_func, bool normalize, double routed_scaling_factor,
+    int64_t num_expert_group, int64_t topk_group);
+
+/*!
+ * \brief Small-M router logits GEMV: y = x @ weight^T with fp32 output.
+ *
+ * One block per output channel computes up to 8 token rows' dot products while
+ * reading the weight row once (vectorized 128-bit loads for aligned shapes).
+ * \param x Contiguous (..., K) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param weight Contiguous (N, K) tensor, same dtype/device as x.
+ * \return A newly allocated (..., N) float32 tensor on x's device.
+ */
+torch::Tensor RouterGemv(const torch::Tensor& x, const torch::Tensor& weight);
+
+/*!
+ * \brief Fused expert token permutation + symmetric int8 quantization.
+ *
+ * Gathers token rows by ``sorted_token_ids // topk`` (padding / negative ids
+ * produce zero rows) and quantizes each gathered row in the same kernel, either
+ * per token (group_size == 0) or per token per group (group_size > 0):
+ *   scale = max_abs / 127, q = clamp(round_half_to_even(x / scale), -127, 127)
+ * with q = 0 and scale = 0 for padding rows and all-zero groups.
+ * \param x Contiguous 2-D (T, H) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param sorted_token_ids Contiguous int32/int64 1-D (P,) tensor on the same device.
+ * \param topk Top-k per token (>= 1).
+ * \param group_size 0 for per-token quantization, else a positive divisor of H.
+ * \return (q int8 (P, H), scale float32 (P,) or (P, H / group_size)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> MoePermuteQuant(const torch::Tensor& x,
+                                                         const torch::Tensor& sorted_token_ids,
+                                                         int64_t topk, int64_t group_size);
+
+/*!
+ * \brief Grouped AWQ W4A16 expert GEMM over block-aligned rows.
+ *
+ * Block b (rows [b * block_m, (b + 1) * block_m)) uses expert expert_ids[b]:
+ *   W_e[n, k] = round_to_x_dtype((q[e, k, n] - zp[e, k/G, n]) * scale[e, k/G, n])
+ *   y[r, n]   = sum_k x[r, k] * W_e[n, k] + bias[e, n]
+ * float16 / bfloat16 activations use Tensor Core mma.sync.m16n8k16 for block_m
+ * in {16, 32, 64}; float32 and other block sizes use a naive scalar kernel.
+ * Blocks with expert id < 0 / >= E, blocks starting at or after num_rows and
+ * rows at/after num_rows are zero-filled (without bias).
+ * \param x Contiguous (M, K) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param qweight Contiguous int32 AWQ weights (E, K, N/8), same device.
+ * \param scales Contiguous (E, K/G, N) per-group scales with x's dtype.
+ * \param qzeros Contiguous int32 AWQ zero points (E, K/G, N/8).
+ * \param expert_ids Contiguous int32/int64 (ceil(M / block_m),) on the same device.
+ * \param block_m Rows per block (>= 1).
+ * \param bias Optional contiguous (E, N) float32/float16/bfloat16 tensor.
+ * \param num_rows Optional scalar int32/int64 tensor on the same device, read on device.
+ * \param out_dtype Optional output dtype (float32 default; float16/bfloat16 allowed).
+ * \return A newly allocated (M, N) tensor with out_dtype.
+ */
+torch::Tensor GroupedGemmW4A16(const torch::Tensor& x, const torch::Tensor& qweight,
+                               const torch::Tensor& scales, const torch::Tensor& qzeros,
+                               const torch::Tensor& expert_ids, int64_t block_m,
+                               const std::optional<torch::Tensor>& bias,
+                               const std::optional<torch::Tensor>& num_rows,
+                               const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Fused MoE experts forward: permute + gate_up GEMM + silu_and_mul +
+ * down GEMM + top-k weighted unpermute-sum.
+ *
+ * Equivalent to
+ *   align_block_size -> permute -> grouped_gemm(w13) -> silu_and_mul ->
+ *   grouped_gemm(w2) -> sum_reduce
+ * with the same intermediate rounding boundaries (gate_up rounded to hidden's
+ * dtype, silu_and_mul rounded, down rounded, fp32 weighted accumulation and a
+ * single final rounding), fusing the token gather into the gate_up kernel and
+ * the weighted scatter into the down kernel epilogue.
+ * \param hidden Contiguous (T, H) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param w13 Contiguous (E, 2 * I, H) tensor, same dtype/device as hidden;
+ *        first I rows are the gate projection, next I rows the up projection.
+ * \param w2 Contiguous (E, H, I) tensor, same dtype/device as hidden.
+ * \param topk_weights Contiguous float32 (T, K) router weights.
+ * \param topk_ids Contiguous int32/int64 (T, K) expert ids in [0, E).
+ * \param block_m Rows per grouped-GEMM block (>= 1, default 64).
+ * \return A newly allocated (T, H) tensor with hidden's dtype and device.
+ */
+torch::Tensor FusedExperts(const torch::Tensor& hidden, const torch::Tensor& w13,
+                           const torch::Tensor& w2, const torch::Tensor& topk_weights,
+                           const torch::Tensor& topk_ids, int64_t block_m);
+
+// ---------------------------------------------------------------------------
+// Qwen4-35B-A3B QSA (Qwen Sparse Attention) operators
+// ---------------------------------------------------------------------------
+
+/*!
+ * \brief Fused indexer Q prep: GemmaRMSNorm + M-RoPE per query head, raw-K store,
+ * RoPE-position store (mirrors sglang qsa_index_q_norm_rope_store).
+ *
+ * qk is (tokens, (num_q_heads + 1) * head_dim); head rows [0, num_q_heads) are
+ * normed (y = x * rsqrt(mean(x^2) + eps) * (1 + weight)) and rotated with
+ * per-axis M-RoPE (NeoX rotate-half when is_neox_style, GPT-J otherwise), heads
+ * >= num_q_heads are zero-filled, head num_q_heads is stored verbatim into
+ * key_state_buffer[cache_loc] and positions are written into
+ * rope_position_buffer[cache_loc, 0:3].
+ * \param qk Contiguous (T, (num_q_heads + 1) * D) f32/f16/bf16 tensor on CPU/CUDA.
+ * \param positions int32/int64 (T,) or (num_axes, T) with num_axes in {1, 3}.
+ * \param cos_sin_cache Contiguous fp32 (capacity, rotary_dim) cache ([cos, sin] halves).
+ * \param axis_map Contiguous int32/int64 (rotary_dim / 2,) position axis per pair.
+ * \param weight Contiguous (D,) Gemma norm weight (kernel adds +1).
+ * \param cache_loc Contiguous int32/int64 (T,) slot indices.
+ * \param key_state_buffer Contiguous (slots, D) tensor, same dtype as qk (written).
+ * \param rope_position_buffer Contiguous int64 (slots, 3) tensor (written).
+ * \param num_q_heads Number of index query heads.
+ * \param rotary_dim Rotated prefix width (even, <= D).
+ * \param eps RMSNorm epsilon.
+ * \param is_neox_style NeoX (true) or GPT-J (false) RoPE pairing.
+ * \param q_heads_padded Output head count (>= num_q_heads; defaults to num_q_heads).
+ * \param out_dtype Output dtype (default qk.dtype; float8_e4m3fn allowed).
+ * \return Newly allocated (T, q_heads_padded, D) tensor.
+ */
+torch::Tensor QsaIndexQNormRopeStore(
+    const torch::Tensor& qk, const torch::Tensor& positions, const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& axis_map, const torch::Tensor& weight, const torch::Tensor& cache_loc,
+    const torch::Tensor& key_state_buffer, const torch::Tensor& rope_position_buffer,
+    int64_t num_q_heads, int64_t rotary_dim, double eps, bool is_neox_style,
+    const std::optional<int64_t>& q_heads_padded, const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Fused compressed-K prep: fp32 group mean -> GemmaRMSNorm -> M-RoPE ->
+ * compressed cache store (mirrors sglang qsa_index_k_compress_store).
+ *
+ * \param key_state_buffer Contiguous (slots, D) f32/f16/bf16 raw-K buffer.
+ * \param group_locs Contiguous int32/int64 (groups, compress_ratio) state slots;
+ *        column 0 is the group start (its RoPE position rotates the group).
+ * \param rope_position_buffer Contiguous int64 (slots, 3) per-slot positions.
+ * \param cos_sin_cache Contiguous fp32 (capacity, rotary_dim).
+ * \param axis_map Contiguous int32/int64 (rotary_dim / 2,).
+ * \param weight Contiguous (D,) Gemma norm weight.
+ * \param write_locs Contiguous int32/int64 (groups,) compressed-cache slots.
+ * \param compressed_k_buffer Contiguous (compressed_slots, D) output buffer
+ *        (f32/f16/bf16 matching key_state_buffer, or float8_e4m3fn), written in place.
+ */
+void QsaIndexKCompressStore(
+    const torch::Tensor& key_state_buffer, const torch::Tensor& group_locs,
+    const torch::Tensor& rope_position_buffer, const torch::Tensor& cos_sin_cache,
+    const torch::Tensor& axis_map, const torch::Tensor& weight, const torch::Tensor& write_locs,
+    const torch::Tensor& compressed_k_buffer, int64_t compress_ratio, int64_t rotary_dim,
+    double eps, bool is_neox_style);
+
+/*!
+ * \brief QSA MQA indexer logits over packed variable-length rows:
+ *   logits[r, n] = sum_h relu(q[r, h, :] . k[n, 0, :]) / scale
+ * for row_starts[r] <= n < row_ends[r], -inf elsewhere.
+ * q and k may be f32/f16/bf16/float8_e4m3fn (independently). score_scale <= 0
+ * selects 1 / sqrt(head_dim).
+ * \return fp32 (rows, keys) tensor.
+ */
+torch::Tensor QsaMqaLogits(const torch::Tensor& q, const torch::Tensor& k,
+                           const torch::Tensor& row_starts, const torch::Tensor& row_ends,
+                           double score_scale);
+
+/*!
+ * \brief Request-relative QSA MQA logits: out[r, j] scores key row_starts[r] + j
+ * for j < row_ends[r] - row_starts[r], -inf elsewhere. Output (rows, width) fp32.
+ */
+torch::Tensor QsaMqaLogitsRelative(const torch::Tensor& q, const torch::Tensor& k,
+                                   const torch::Tensor& row_starts, const torch::Tensor& row_ends,
+                                   int64_t width, double score_scale);
+
+/*!
+ * \brief Paged QSA MQA decode logits.
+ * k_cache: (num_pages, page_size, 1, D); page_table: (batch, max_pages);
+ * context_lens: (batch,); output: fp32 (batch, max_model_len) with -inf past
+ * each row's context length (and past page_table coverage).
+ */
+torch::Tensor QsaMqaLogitsDecode(const torch::Tensor& q, const torch::Tensor& k_cache,
+                                 const torch::Tensor& page_table, const torch::Tensor& context_lens,
+                                 int64_t max_model_len, double score_scale);
+
+/*!
+ * \brief Row-wise top-k over logits[r, row_starts[r]:row_ends[r]].
+ * Returns int32 (rows, topk) indices relative to row_starts[r], sorted by score
+ * descending (ties: smaller index first), padded with -1.
+ */
+torch::Tensor QsaTopk(const torch::Tensor& logits, const torch::Tensor& row_starts,
+                      const torch::Tensor& row_ends, int64_t topk);
+
+/*!
+ * \brief Expand compressed block indices to fixed-width logical token indices
+ * (mirrors sglang expand_qsa_block_indices).
+ *
+ * block_indices: (rows, ceil(token_topk / compress_ratio)); valid entries >= 0
+ * are expanded to block * ratio + [0, ratio), filtered to [0, sequence_lengths),
+ * compacted to the front, then the incomplete tail block
+ * [floor((query_positions + 1) / ratio) * ratio, query_positions] is appended.
+ * Output int32 (rows, token_topk + compress_ratio - 1), -1 padded.
+ */
+torch::Tensor ExpandQsaBlockIndices(const torch::Tensor& block_indices,
+                                    const torch::Tensor& query_positions,
+                                    const torch::Tensor& sequence_lengths, int64_t compress_ratio,
+                                    int64_t token_topk);
+
+/*!
+ * \brief Gather each sequence's compressed key rows into one packed tensor.
+ * compressed: (slots, heads, dim); token_slot_table: (seqs, max_tokens);
+ * cu_blocks: (seqs + 1,). Row cu_blocks[s] + j of the output copies
+ * compressed[token_slot_table[s, j * compress_ratio] / compress_ratio].
+ * total_blocks and max_blocks are host integers. Output dtype matches compressed.
+ */
+torch::Tensor GatherQsaCompressedKeys(const torch::Tensor& compressed,
+                                      const torch::Tensor& token_slot_table,
+                                      const torch::Tensor& cu_blocks, int64_t total_blocks,
+                                      int64_t max_blocks, int64_t compress_ratio);
+
+/*!
+ * \brief Pack selected prefill KV rows from a token pool into contiguous scratch.
+ * k/v: (num_slots, H, D); req_to_token: (max_reqs, max_tokens);
+ * req_indices: (B,); cu_k: (B + 1,). For request b and logical token t < len_b:
+ * packed[cu_k[b] + t] = k[req_to_token[req_indices[b], t]].
+ * total_k and max_k are host integers; out_dtype defaults to k.dtype.
+ * \return A tuple (packed_k, packed_v) of shape (total_k, H, D).
+ */
+std::tuple<torch::Tensor, torch::Tensor> PackQsaPrefillKv(
+    const torch::Tensor& k, const torch::Tensor& v, const torch::Tensor& req_to_token,
+    const torch::Tensor& req_indices, const torch::Tensor& cu_k, int64_t total_k, int64_t max_k,
+    const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Sparse GQA prefill over packed sequences.
+ * q: (Tq, Hq, D); k/v: (Tk, Hk, D); indices: (Tq, topk) or (Tq, Hk, topk) holding
+ * request-relative token positions (-1 invalid); cu_seqlens: (B + 1,) offsets into
+ * q and k/v. Row i of a sequence attends min(topk, i + 1) entries (causal) for
+ * each KV head group. scale <= 0 selects 1 / sqrt(D). Output has q's shape/dtype.
+ */
+torch::Tensor SparseGqaPrefill(const torch::Tensor& q, const torch::Tensor& k,
+                               const torch::Tensor& v, const torch::Tensor& indices,
+                               const torch::Tensor& cu_seqlens, double scale);
+
+/*!
+ * \brief Sparse GQA decode / MTP verify over KV-pool slots with split-K merge.
+ * q: (rows, Hq, D); k_cache/v_cache: (num_slots, Hk, D); req_to_token:
+ * (max_reqs, max_tokens); row_req_indices: (rows,); indices: (rows, topk) logical
+ * positions (-1 or >= seq_lens[row] invalid); seq_lens: (rows,); num_splits <= 0
+ * selects automatically. MTP verify passes rows = batch * draft_tokens with
+ * repeated request indices and per-row sequence lengths.
+ */
+torch::Tensor SparseGqaDecode(const torch::Tensor& q, const torch::Tensor& k_cache,
+                              const torch::Tensor& v_cache, const torch::Tensor& req_to_token,
+                              const torch::Tensor& row_req_indices, const torch::Tensor& indices,
+                              const torch::Tensor& seq_lens, double scale, int64_t num_splits);
+
+/*!
+ * \brief FP4 (E2M1 + per-16 E4M3FN scale) fake quantization round-trip:
+ * blocks of 16 along the last dim: scale = e4m3(clamp(amax / 6, 2^-9, 448)),
+ * q = round_fp4(clamp(x / scale, -6, 6)), out = q * scale (rounded to x.dtype).
+ * Requires last dim % 16 == 0. x: f32/f16/bf16 on CPU/CUDA.
+ */
+torch::Tensor FakeQuantCompressedKv(const torch::Tensor& x);
+
+/*!
+ * \brief Quantize a tensor to packed FP4 codes (2 E2M1 nibbles per byte, low
+ * nibble = even index) and E4M3FN block-16 scales (uint8 bits).
+ * \return A tuple (codes (..., D / 2) uint8, scales (..., D / 16) uint8).
+ */
+std::tuple<torch::Tensor, torch::Tensor> QuantizeCompressedKvFp4(const torch::Tensor& x);
+
+/*!
+ * \brief Dequantize packed FP4 codes + E4M3FN block-16 scales to out_dtype
+ * (default bfloat16). codes: (..., D / 2) uint8; scales: (..., D / 16) uint8.
+ */
+torch::Tensor DequantCompressedKvFp4(const torch::Tensor& codes, const torch::Tensor& scales,
+                                     const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Per-token-group FP8 (E4M3FN) quantization along the last dimension:
+ *   scale = max(amax, eps) / 448   (or 2^ceil(log2(scale)) when scale_ue8m0)
+ *   q     = clamp(x / scale, -448, 448) cast to float8_e4m3fn
+ * x: (..., D) f32/f16/bf16 with D % group_size == 0.
+ * \return (q float8_e4m3fn (..., D), scale fp32 (..., D / group_size)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> PerTokenGroupQuantFp8(const torch::Tensor& x,
+                                                               int64_t group_size, double eps,
+                                                               bool scale_ue8m0);
+
+/*!
+ * \brief Scaled FP8 GEMM: y = (x_q @ w_q^T) * x_scale * w_scale + bias.
+ * x_q: (M, K) float8_e4m3fn; w_q: (N, K) float8_e4m3fn; x_scale/w_scale:
+ * scalar or per-row (M,) / per-column (N,) fp32 tensors. Software dequantizing
+ * fallback (no FP8 Tensor Core on sm_86); output dtype defaults to bfloat16.
+ */
+torch::Tensor Fp8ScaledMm(const torch::Tensor& x_q, const torch::Tensor& x_scale,
+                          const torch::Tensor& w_q, const torch::Tensor& w_scale,
+                          const std::optional<torch::Tensor>& bias,
+                          const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief MXFP8 group quantization (OCP 1x32 block, E8M0 scale):
+ * per 32-element block along the last dim: amax = max|x|;
+ * scale = 2^ceil(log2(max(amax, 2^-126) / 448)) stored as biased E8M0 uint8
+ * (clamped to [0, 254]); q = clamp(x / scale, -448, 448) cast float8_e4m3fn.
+ * Requires last dim % 32 == 0.
+ */
+std::tuple<torch::Tensor, torch::Tensor> Mxfp8GroupQuant(const torch::Tensor& x);
+
+/*!
+ * \brief MXFP8 dequantize: out = float(q) * 2^(int(scale) - 127), rounded once
+ * to out_dtype (default bfloat16). q: (..., D) float8_e4m3fn; scale:
+ * (..., D / 32) uint8.
+ */
+torch::Tensor Mxfp8Dequantize(const torch::Tensor& q, const torch::Tensor& scale,
+                              const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Fused QK GemmaRMSNorm + partial NeoX RoPE + gate deinterleave
+ * (mirrors sglang fused_qk_gemma_rmsnorm_rope_gate).
+ *
+ * q_gate: (T, num_q_heads * (1 + has_gate) * D), k: (T, num_kv_heads * D),
+ * q_weight/k_weight: (D,), cos_sin_cache: fp32 (cap, rotary_dim) [cos, sin],
+ * positions: int32/int64 (T,) or (3, T), mrope_axis_map: int32/int64 (rotary_dim / 2,)
+ * required when positions is 2-D. Returns [q_out (T, num_q_heads * D),
+ * k_out (T, num_kv_heads * D), gate_out (T, num_q_heads, D) if has_gate].
+ */
+std::vector<torch::Tensor> FusedQkGemmaRmsnormRopeGate(
+    const torch::Tensor& q_gate, const torch::Tensor& k, const torch::Tensor& q_weight,
+    const torch::Tensor& k_weight, const torch::Tensor& cos_sin_cache, const torch::Tensor& positions,
+    double eps, int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim, int64_t rotary_dim,
+    bool has_gate, const std::optional<torch::Tensor>& mrope_axis_map);
+
+/*!
+ * \brief Fused mHC boundary: grouped GemmaRMSNorm followed by hc_mix.
+ * x: (T, hc * hidden); norm_weight: (hc * hidden,); w_down: (lowrank, hc * hidden);
+ * w_up: (hc * hidden, lowrank). Equivalent to
+ * grouped_gemma_rmsnorm(x, norm_weight, hidden, eps) -> hc_mix(..., hc).
+ * \return A tuple (normed (T, hc * hidden), mixed (T, hidden)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> FusedHcMix(const torch::Tensor& x,
+                                                    const torch::Tensor& norm_weight,
+                                                    const torch::Tensor& w_down,
+                                                    const torch::Tensor& w_up, int64_t hc,
+                                                    double eps);
+
+/*!
+ * \brief Fused QK RoPE + optional RMSNorm + paged KV cache write.
+ *
+ * q: (T, Hq, D); k/v: (T, Hk, D); cos/sin: fp32 broadcastable to (T, Hq, D)
+ * with rotate-half pairing over the last dim (rotary width = cos.size(-1) <= D);
+ * k_cache/v_cache: (num_blocks, Hk, block_size, D) updated in place at
+ * [block_ids[t], :, offsets[t], :]. qk_norm_policy: 0 none, 1 RoPE then RMSNorm,
+ * 2 RMSNorm then RoPE (standard RMSNorm with weight, or unit weight when None).
+ * k_scale / v_scale scale values before casting into the cache (e.g. fp8_e4m3fn).
+ * \return [q_out (T, Hq, D), k_out (T, Hk, D)].
+ */
+std::vector<torch::Tensor> RopeNormStoreKv(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& cos, const torch::Tensor& sin, const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache, const torch::Tensor& block_ids, const torch::Tensor& offsets,
+    const std::optional<torch::Tensor>& q_weight, const std::optional<torch::Tensor>& k_weight,
+    double eps, int64_t qk_norm_policy, double k_scale, double v_scale);
+
+/*!
+ * \brief Fused GDN in_proj split/reshape/cat for the interleaved checkpoint
+ * layout [g0_q, g0_k, g0_v, g0_z, ...] (mirrors sglang
+ * fused_qkvzba_split_reshape_cat). mixed_qkvz: (T, num_heads_qk * QKVZ_DIM_T);
+ * mixed_ba: (T, num_heads_qk * BA_DIM_T). Returns [mixed_qkv (T, 2*Hqk*Dqk + Hv*Dv),
+ * z (T, num_heads_v, head_v), b (T, num_heads_v), a (T, num_heads_v)].
+ */
+std::vector<torch::Tensor> FusedQkvzbaSplitReshapeCat(const torch::Tensor& mixed_qkvz,
+                                                      const torch::Tensor& mixed_ba,
+                                                      int64_t num_heads_qk, int64_t num_heads_v,
+                                                      int64_t head_qk, int64_t head_v);
+
+/*!
+ * \brief Fused sampling: repetition penalty -> temperature -> top-k -> top-p
+ * (softmax on survivors) -> Gumbel-max sample.
+ * logits: (B, V) f32/f16/bf16; penalty_mask: optional uint8 (B, ceil(V / 8))
+ * history bitmask; repetition_penalty: 0 disables; temperature <= 0 selects
+ * deterministic argmax; topk: 0 disables (max 1024); topp: 0 disables;
+ * gumbel_noise: optional fp32 (B, V), otherwise deterministic hash noise from
+ * seed. Returns int32 (B, 1).
+ */
+torch::Tensor FusedSampler(const torch::Tensor& logits,
+                           const std::optional<torch::Tensor>& penalty_mask,
+                           double repetition_penalty, double temperature, int64_t topk,
+                           double topp, const std::optional<torch::Tensor>& gumbel_noise,
+                           int64_t seed);
 
 }  // namespace tinyops
 

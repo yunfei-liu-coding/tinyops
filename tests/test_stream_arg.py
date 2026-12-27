@@ -174,6 +174,25 @@ def _case_gemma_rmsnorm(device):
     return run
 
 
+def _case_grouped_gemma_rmsnorm(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(8, 256, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(256, device=device, dtype=torch.bfloat16)
+        return tinyops.grouped_gemma_rmsnorm(x, weight, 64, 1e-6, stream=stream)
+    return run
+
+
+def _case_hc_mix(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+        w_down = (torch.randn(16, 64, device=device) * 0.1).to(torch.bfloat16)
+        w_up = (torch.randn(64, 16, device=device) * 0.1).to(torch.bfloat16)
+        return tinyops.hc_mix(x, w_down, w_up, 4, stream=stream)
+    return run
+
+
 def _case_l2_norm(device):
     def run(stream):
         torch.manual_seed(0)
@@ -304,6 +323,104 @@ def _case_grouped_gemm_w4a8(device):
     return run
 
 
+def _case_moe_fused_gate(device):
+    def run(stream):
+        torch.manual_seed(0)
+        scores = torch.randn(8, 16, device=device, dtype=torch.bfloat16)
+        bias = torch.randn(16, device=device, dtype=torch.float32) * 0.1
+        return tinyops.moe_fused_gate(
+            scores, 4, bias=bias, scoring_func="sigmoid", num_expert_group=4, topk_group=2,
+            stream=stream,
+        )
+    return run
+
+
+def _case_router_gemv(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 64, device=device, dtype=torch.bfloat16)
+        w = torch.randn(32, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.router_gemv(x, w, stream=stream)
+    return run
+
+
+def _case_moe_permute_quant(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 64, device=device, dtype=torch.bfloat16)
+        ids = torch.tensor([5, 0, 12, 3, 8, 11, -1, 16], dtype=torch.int32, device=device)
+        return tinyops.moe_permute_quant(x, ids, 3, group_size=32, stream=stream)
+    return run
+
+
+def _case_grouped_gemm_w4a16(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = (torch.randn(32, 64, device=device) * 0.5).to(torch.bfloat16)
+        w = (torch.randn(16, 64, device=device) * 0.5).to(torch.bfloat16)
+        qw, sc, qz = tinyops.quantize_awq_weight(w, 32)
+        qweight = torch.stack([qw, qw.flip(1).contiguous()], dim=0).contiguous()
+        scales = torch.stack([sc, sc], dim=0).contiguous()
+        qzeros = torch.stack([qz, qz], dim=0).contiguous()
+        expert_ids = torch.tensor([1, 0], dtype=torch.int32, device=device)
+        return tinyops.grouped_gemm_w4a16(
+            x, qweight, scales, qzeros, expert_ids, 16, stream=stream
+        )
+    return run
+
+
+def _case_fused_experts(device):
+    def run(stream):
+        torch.manual_seed(0)
+        hidden = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
+        w13 = torch.randn(4, 32, 32, device=device, dtype=torch.bfloat16) * 0.2
+        w2 = torch.randn(4, 32, 16, device=device, dtype=torch.bfloat16) * 0.2
+        weights, ids = tinyops.topk_softmax(torch.randn(8, 4, device=device), 2)
+        return tinyops.fused_experts(hidden, w13, w2, weights, ids, block_m=8, stream=stream)
+    return run
+
+
+def _case_hc_combine(device):
+    def run(stream):
+        torch.manual_seed(0)
+        hc, hs, rows = 4, 16, 8
+        block = torch.randn(rows, hs, device=device, dtype=torch.bfloat16)
+        residual = torch.randn(rows, hc * hs, device=device, dtype=torch.bfloat16)
+        normed = torch.randn(rows, hc * hs, device=device, dtype=torch.bfloat16)
+        inject = torch.randn(hc, hc * hs, device=device, dtype=torch.bfloat16) * 0.1
+        return tinyops.hc_combine(block, residual, normed, inject, hc, stream=stream)
+    return run
+
+
+def _case_hc_combine_norm(device):
+    def run(stream):
+        torch.manual_seed(0)
+        hc, hs, rows = 4, 16, 8
+        block = torch.randn(rows, hs, device=device, dtype=torch.bfloat16)
+        residual = torch.randn(rows, hc * hs, device=device, dtype=torch.bfloat16)
+        normed = torch.randn(rows, hc * hs, device=device, dtype=torch.bfloat16)
+        inject = torch.randn(hc, hc * hs, device=device, dtype=torch.bfloat16) * 0.1
+        weight = torch.randn(hc * hs, device=device, dtype=torch.bfloat16) * 0.1
+        return tinyops.hc_combine_norm(
+            block, residual, normed, inject, weight, hc, 1e-6, stream=stream
+        )
+    return run
+
+
+def _case_fused_hc_head(device):
+    def run(stream):
+        torch.manual_seed(0)
+        hc, hs, rows = 4, 16, 8
+        x = torch.randn(rows, hc, hs, device=device, dtype=torch.bfloat16)
+        hc_fn = torch.randn(hc, hc * hs, device=device, dtype=torch.float32) * 0.05
+        hc_scale = torch.tensor([0.5], device=device, dtype=torch.float32)
+        hc_base = torch.randn(hc, device=device, dtype=torch.float32) * 0.1
+        return tinyops.fused_hc_head(
+            x, hc_fn, hc_scale, hc_base, 1e-6, 0.0, stream=stream
+        )
+    return run
+
+
 def _case_moe_topk_sum(device):
     def run(stream):
         torch.manual_seed(0)
@@ -329,6 +446,138 @@ def _case_patch_embed(device):
         weight = torch.randn(16, 12, device=device, dtype=torch.bfloat16)
         bias = torch.randn(16, device=device, dtype=torch.bfloat16)
         return tinyops.patch_embed(x, weight, bias, stream=stream)
+    return run
+
+
+def _case_qwen4_ngram_hash(device):
+    def run(stream):
+        torch.manual_seed(0)
+        contexts = torch.randint(0, 151936, (32, 3), dtype=torch.int64, device=device)
+        mult = torch.tensor(
+            [0x1A2B3C4D5E6F7789, 0x2B3C4D5E6F778899, 0x3C4D5E6F778899AB],
+            dtype=torch.int64,
+            device=device,
+        )
+        vocab = torch.full((16,), 20_000_000, dtype=torch.int64, device=device)
+        offsets = torch.arange(16, dtype=torch.int64, device=device) * 20_000_000
+        return tinyops.qwen4_ngram_hash(contexts, mult, vocab, offsets, 151645, stream=stream)
+    return run
+
+
+def _case_causal_conv_dilated(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 6, 8, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(8, 1, 4, device=device, dtype=torch.bfloat16)
+        return tinyops.causal_conv(x, weight, (2, 2, 4), dilation=3, stream=stream)
+    return run
+
+
+def _case_causal_conv_decode_dilated(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 16, device=device, dtype=torch.bfloat16)
+        state = torch.zeros(2, 16, 9, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(16, 1, 4, device=device, dtype=torch.bfloat16)
+        return tinyops.causal_conv_decode(x, state, weight, (4, 4, 8), dilation=3, stream=stream)
+    return run
+
+
+def _case_qwen4_gate_value(device):
+    def run(stream):
+        torch.manual_seed(0)
+        gate = torch.randn(8, 4, 1, device=device, dtype=torch.bfloat16)
+        value = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.qwen4_gate_value(gate, value, stream=stream)
+    return run
+
+
+def _case_qwen4_gate_reduce(device):
+    def run(stream):
+        torch.manual_seed(0)
+        key = torch.randn(8, 4, 64, device=device, dtype=torch.bfloat16)
+        query = torch.randn(8, 4, 64, device=device, dtype=torch.bfloat16)
+        value = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.qwen4_gate_reduce(key, query, value, stream=stream)
+    return run
+
+
+def _case_ngram_embedding_gather(device):
+    def run(stream):
+        torch.manual_seed(0)
+        weight = torch.randn(64, 16, device=device, dtype=torch.bfloat16)
+        ids = torch.randint(-2, 66, (16, 16), dtype=torch.int64, device=device)
+        return tinyops.ngram_embedding_gather(weight, ids, 4, 60, 0.5, stream=stream)
+    return run
+
+
+def _case_ngram_embedding_gather_fp8(device):
+    def run(stream):
+        torch.manual_seed(0)
+        weight = (torch.randn(64, 16, device=device) * 0.5).to(torch.float8_e4m3fn)
+        ids = torch.randint(-2, 66, (16, 16), dtype=torch.int64, device=device)
+        return tinyops.ngram_embedding_gather(weight, ids, 4, 60, 0.5, stream=stream)
+    return run
+
+
+def _case_ngram_embedding_gather_host_pinned(device):
+    def run(stream):
+        torch.manual_seed(0)
+        weight = torch.randn(64, 16, dtype=torch.bfloat16).pin_memory()
+        ids = torch.randint(-2, 66, (16, 16), dtype=torch.int64, device=device)
+        return tinyops.ngram_embedding_gather(weight, ids, 4, 60, 0.5, stream=stream)
+    return run
+
+
+def _case_ngram_embedding_gather_host_pageable(device):
+    def run(stream):
+        torch.manual_seed(0)
+        weight = torch.randn(64, 16, dtype=torch.bfloat16)
+        ids = torch.randint(-2, 66, (16, 16), dtype=torch.int64, device=device)
+        return tinyops.ngram_embedding_gather(weight, ids, 4, 60, 0.5, stream=stream)
+    return run
+
+
+def _case_short_conv_state(device):
+    def run(stream):
+        torch.manual_seed(0)
+        state = torch.randn(4, 16, 9, device=device, dtype=torch.bfloat16)
+        state[0].zero_()
+        indices = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        x = torch.randn(2, 16, device=device, dtype=torch.bfloat16)
+        return tinyops.short_conv_state(state, indices, x, stream=stream)
+    return run
+
+
+def _case_short_conv_varlen(device):
+    def run(stream):
+        torch.manual_seed(0)
+        state = torch.randn(4, 16, 9, device=device, dtype=torch.bfloat16)
+        state[0].zero_()
+        weight = torch.randn(16, 1, 4, device=device, dtype=torch.bfloat16)
+        x = torch.randn(5, 16, device=device, dtype=torch.bfloat16)
+        si = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        cu = torch.tensor([0, 2, 5], dtype=torch.int64, device=device)
+        req = torch.tensor([0, 0, 1, 1, 1], dtype=torch.int64, device=device)
+        off = torch.tensor([0, 1, 0, 1, 2], dtype=torch.int64, device=device)
+        return tinyops.short_conv_varlen(x, weight, state, si, cu, req, off, 3, stream=stream)
+    return run
+
+
+def _case_short_conv_verify(device):
+    def run(stream):
+        torch.manual_seed(0)
+        state = torch.randn(4, 16, 9, device=device, dtype=torch.bfloat16)
+        state[0].zero_()
+        weight = torch.randn(16, 1, 4, device=device, dtype=torch.bfloat16)
+        x = torch.randn(6, 16, device=device, dtype=torch.bfloat16)
+        residual = torch.randn(6, 16, device=device, dtype=torch.bfloat16)
+        si = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        valid = torch.tensor([True, False, True, True, False, True], device=device)
+        inter = torch.zeros(3, 3, 16, 9, device=device, dtype=torch.bfloat16)
+        return tinyops.short_conv_verify(
+            x, residual, weight, state, si, valid, 3, 3, intermediate=inter, stream=stream
+        )
     return run
 
 
@@ -422,6 +671,266 @@ def _case_vision_rope_cos_sin(device):
     return run
 
 
+def _case_qsa_index_q_norm_rope_store(device):
+    def run(stream):
+        torch.manual_seed(0)
+        tokens, nq, dim, rot = 2, 2, 16, 8
+        qk = torch.randn(tokens, (nq + 1) * dim, device=device, dtype=torch.bfloat16)
+        pos = torch.arange(tokens, device=device, dtype=torch.int64)
+        cs = torch.randn(16, rot, device=device)
+        axis = torch.zeros(rot // 2, device=device, dtype=torch.int32)
+        w = torch.randn(dim, device=device, dtype=torch.bfloat16)
+        loc = torch.arange(tokens, device=device, dtype=torch.int64)
+        ks = torch.zeros(4, dim, device=device, dtype=torch.bfloat16)
+        rp = torch.zeros(4, 3, device=device, dtype=torch.int64)
+        return tinyops.qsa_index_q_norm_rope_store(
+            qk, pos, cs, axis, w, loc, ks, rp, nq, rot, stream=stream
+        )
+    return run
+
+
+def _case_qsa_index_k_compress_store(device):
+    def run(stream):
+        torch.manual_seed(0)
+        dim, rot, ratio = 16, 8, 2
+        ks = torch.randn(8, dim, device=device, dtype=torch.bfloat16)
+        gl = torch.tensor([[0, 1], [2, 3]], device=device, dtype=torch.int64)
+        rp = torch.zeros(8, 3, device=device, dtype=torch.int64)
+        cs = torch.randn(16, rot, device=device)
+        axis = torch.zeros(rot // 2, device=device, dtype=torch.int32)
+        w = torch.randn(dim, device=device, dtype=torch.bfloat16)
+        wl = torch.tensor([0, 1], device=device, dtype=torch.int64)
+        comp = torch.zeros(4, dim, device=device, dtype=torch.bfloat16)
+        return tinyops.qsa_index_k_compress_store(
+            ks, gl, rp, cs, axis, w, wl, comp, ratio, rot, stream=stream
+        )
+    return run
+
+
+def _case_qsa_mqa_logits(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(2, 2, 16, device=device)
+        k = torch.randn(8, 1, 16, device=device)
+        rs = torch.tensor([0, 2], device=device, dtype=torch.int32)
+        re = torch.tensor([4, 8], device=device, dtype=torch.int32)
+        return tinyops.qsa_mqa_logits(q, k, rs, re, stream=stream)
+    return run
+
+
+def _case_qsa_mqa_logits_relative(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(2, 2, 16, device=device)
+        k = torch.randn(8, 1, 16, device=device)
+        rs = torch.tensor([0, 2], device=device, dtype=torch.int32)
+        re = torch.tensor([4, 8], device=device, dtype=torch.int32)
+        return tinyops.qsa_mqa_logits_relative(q, k, rs, re, 4, stream=stream)
+    return run
+
+
+def _case_qsa_mqa_logits_decode(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(2, 2, 16, device=device)
+        kc = torch.randn(4, 4, 1, 16, device=device)
+        pt = torch.zeros(2, 2, device=device, dtype=torch.int32)
+        cl = torch.tensor([2, 6], device=device, dtype=torch.int32)
+        return tinyops.qsa_mqa_logits_decode(q, kc, pt, cl, 8, stream=stream)
+    return run
+
+
+def _case_qsa_topk(device):
+    def run(stream):
+        torch.manual_seed(0)
+        logits = torch.randn(2, 8, device=device)
+        rs = torch.tensor([0, 2], device=device, dtype=torch.int32)
+        re = torch.tensor([4, 8], device=device, dtype=torch.int32)
+        return tinyops.qsa_topk(logits, rs, re, 3, stream=stream)
+    return run
+
+
+def _case_expand_qsa_block_indices(device):
+    def run(stream):
+        bi = torch.zeros(2, 2, device=device, dtype=torch.int32)
+        qp = torch.tensor([1, 3], device=device, dtype=torch.int32)
+        sl = torch.tensor([4, 8], device=device, dtype=torch.int32)
+        return tinyops.expand_qsa_block_indices(bi, qp, sl, 2, 4, stream=stream)
+    return run
+
+
+def _case_gather_qsa_compressed_keys(device):
+    def run(stream):
+        torch.manual_seed(0)
+        comp = torch.randn(8, 1, 16, device=device)
+        table = torch.zeros(2, 4, device=device, dtype=torch.int32)
+        cu = torch.tensor([0, 2, 4], device=device, dtype=torch.int32)
+        return tinyops.gather_qsa_compressed_keys(comp, table, cu, 4, 2, 2, stream=stream)
+    return run
+
+
+def _case_pack_qsa_prefill_kv(device):
+    def run(stream):
+        torch.manual_seed(0)
+        k = torch.randn(8, 1, 16, device=device, dtype=torch.bfloat16)
+        v = torch.randn(8, 1, 16, device=device, dtype=torch.bfloat16)
+        r2t = torch.zeros(2, 4, device=device, dtype=torch.int32)
+        ri = torch.tensor([0, 1], device=device, dtype=torch.int32)
+        cu = torch.tensor([0, 2, 4], device=device, dtype=torch.int32)
+        return tinyops.pack_qsa_prefill_kv(k, v, r2t, ri, cu, 4, 2, stream=stream)
+    return run
+
+
+def _case_sparse_gqa_prefill(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(3, 4, 16, device=device, dtype=torch.bfloat16)
+        k = torch.randn(3, 2, 16, device=device, dtype=torch.bfloat16)
+        v = torch.randn(3, 2, 16, device=device, dtype=torch.bfloat16)
+        idx = torch.tensor([[0, 1], [0, 1], [2, 0]], device=device, dtype=torch.int32)
+        cu = torch.tensor([0, 3], device=device, dtype=torch.int32)
+        return tinyops.sparse_gqa_prefill(q, k, v, idx, cu, stream=stream)
+    return run
+
+
+def _case_sparse_gqa_decode(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(2, 4, 16, device=device, dtype=torch.bfloat16)
+        kc = torch.randn(8, 2, 16, device=device, dtype=torch.bfloat16)
+        vc = torch.randn(8, 2, 16, device=device, dtype=torch.bfloat16)
+        r2t = torch.arange(8, device=device, dtype=torch.int32).reshape(2, 4)
+        rri = torch.tensor([0, 1], device=device, dtype=torch.int32)
+        idx = torch.tensor([[0, 1], [0, 1]], device=device, dtype=torch.int32)
+        sl = torch.tensor([2, 2], device=device, dtype=torch.int32)
+        return tinyops.sparse_gqa_decode(q, kc, vc, r2t, rri, idx, sl, stream=stream)
+    return run
+
+
+def _case_fake_quant_compressed_kv(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.fake_quant_compressed_kv(x, stream=stream)
+    return run
+
+
+def _case_quantize_compressed_kv_fp4(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.quantize_compressed_kv_fp4(x, stream=stream)
+    return run
+
+
+def _case_dequant_compressed_kv_fp4(device):
+    def run(stream):
+        codes = torch.zeros(2, 16, device=device, dtype=torch.uint8)
+        scales = torch.zeros(2, 2, device=device, dtype=torch.uint8)
+        return tinyops.dequant_compressed_kv_fp4(codes, scales, stream=stream)
+    return run
+
+
+def _case_per_token_group_quant_fp8(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.per_token_group_quant_fp8(x, 32, stream=stream)
+    return run
+
+
+def _case_fp8_scaled_mm(device):
+    def run(stream):
+        torch.manual_seed(0)
+        xq = torch.randn(2, 32, device=device).to(torch.float8_e4m3fn)
+        wq = torch.randn(4, 32, device=device).to(torch.float8_e4m3fn)
+        xs = torch.ones(2, device=device)
+        ws = torch.ones(4, device=device)
+        return tinyops.fp8_scaled_mm(xq, xs, wq, ws, stream=stream)
+    return run
+
+
+def _case_mxfp8_group_quant(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.mxfp8_group_quant(x, stream=stream)
+    return run
+
+
+def _case_mxfp8_dequantize(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(2, 64, device=device).to(torch.float8_e4m3fn)
+        scale = torch.full((2, 2), 127, device=device, dtype=torch.uint8)
+        return tinyops.mxfp8_dequantize(q, scale, stream=stream)
+    return run
+
+
+def _case_fused_qk_gemma_rmsnorm_rope_gate(device):
+    def run(stream):
+        torch.manual_seed(0)
+        tokens, nq, nk, dim, rot = 2, 2, 1, 16, 8
+        qg = torch.randn(tokens, nq * 2 * dim, device=device, dtype=torch.bfloat16)
+        k = torch.randn(tokens, nk * dim, device=device, dtype=torch.bfloat16)
+        qw = torch.randn(dim, device=device, dtype=torch.bfloat16)
+        kw = torch.randn(dim, device=device, dtype=torch.bfloat16)
+        cs = torch.randn(16, rot, device=device)
+        pos = torch.arange(tokens, device=device, dtype=torch.int64)
+        return tinyops.fused_qk_gemma_rmsnorm_rope_gate(
+            qg, k, qw, kw, cs, pos, 1e-6, nq, nk, dim, rot, stream=stream
+        )
+    return run
+
+
+def _case_fused_hc_mix(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(2, 32, device=device, dtype=torch.bfloat16)
+        nw = torch.randn(32, device=device, dtype=torch.bfloat16)
+        wd = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        wu = torch.randn(32, 4, device=device, dtype=torch.bfloat16)
+        return tinyops.fused_hc_mix(x, nw, wd, wu, 2, stream=stream)
+    return run
+
+
+def _case_rope_norm_store_kv(device):
+    def run(stream):
+        torch.manual_seed(0)
+        tokens, hq, hk, dim, rot = 2, 2, 1, 16, 8
+        q = torch.randn(tokens, hq, dim, device=device, dtype=torch.bfloat16)
+        k = torch.randn(tokens, hk, dim, device=device, dtype=torch.bfloat16)
+        v = torch.randn(tokens, hk, dim, device=device, dtype=torch.bfloat16)
+        cos = torch.randn(tokens, rot, device=device)
+        sin = torch.randn(tokens, rot, device=device)
+        kc = torch.zeros(2, hk, 4, dim, device=device, dtype=torch.bfloat16)
+        vc = torch.zeros(2, hk, 4, dim, device=device, dtype=torch.bfloat16)
+        bid = torch.tensor([0, 1], device=device, dtype=torch.int32)
+        off = torch.tensor([0, 1], device=device, dtype=torch.int32)
+        return tinyops.rope_norm_store_kv(q, k, v, cos, sin, kc, vc, bid, off, stream=stream)
+    return run
+
+
+def _case_fused_qkvzba_split_reshape_cat(device):
+    def run(stream):
+        torch.manual_seed(0)
+        mixed_qkvz = torch.randn(2, 64, device=device, dtype=torch.bfloat16)
+        mixed_ba = torch.randn(2, 8, device=device, dtype=torch.bfloat16)
+        return tinyops.fused_qkvzba_split_reshape_cat(
+            mixed_qkvz, mixed_ba, 2, 4, 8, 4, stream=stream
+        )
+    return run
+
+
+def _case_fused_sampler(device):
+    def run(stream):
+        torch.manual_seed(0)
+        logits = torch.randn(2, 16, device=device)
+        gumbel = torch.randn(2, 16, device=device)
+        return tinyops.fused_sampler(logits, None, 0.0, 1.0, 4, 0.0, gumbel, 0, stream=stream)
+    return run
+
+
 CASES = {
     "adarmsnorm": _case_adarmsnorm,
     "apply_rope": _case_apply_rope,
@@ -431,16 +940,23 @@ CASES = {
     "bilinear_pos_embed": _case_bilinear_pos_embed,
     "causal_conv": _case_causal_conv,
     "causal_conv_decode": _case_causal_conv_decode,
+    "causal_conv_decode_dilated": _case_causal_conv_decode_dilated,
+    "causal_conv_dilated": _case_causal_conv_dilated,
     "causal_conv_ragged": _case_causal_conv_ragged,
     "cu_seqlens_from_grid": _case_cu_seqlens_from_grid,
     "deepstack_add": _case_deepstack_add,
     "embedding": _case_embedding,
     "flow_update": _case_flow_update,
+    "fused_hc_head": _case_fused_hc_head,
     "gated_activation": _case_gated_activation,
     "gated_residual": _case_gated_residual,
     "gelu": _case_gelu,
     "gelu_tanh": _case_gelu_tanh,
     "gemma_rmsnorm": _case_gemma_rmsnorm,
+    "grouped_gemma_rmsnorm": _case_grouped_gemma_rmsnorm,
+    "hc_combine": _case_hc_combine,
+    "hc_combine_norm": _case_hc_combine_norm,
+    "hc_mix": _case_hc_mix,
     "l2_norm": _case_l2_norm,
     "layernorm": _case_layernorm,
     "linear": _case_linear,
@@ -448,12 +964,27 @@ CASES = {
     "masked_scatter": _case_masked_scatter,
     "moe_permute": _case_moe_permute,
     "moe_topk_sum": _case_moe_topk_sum,
+    "moe_fused_gate": _case_moe_fused_gate,
+    "moe_permute_quant": _case_moe_permute_quant,
+    "router_gemv": _case_router_gemv,
     "grouped_gemm": _case_grouped_gemm,
     "grouped_gemm_w4a8": _case_grouped_gemm_w4a8,
+    "grouped_gemm_w4a16": _case_grouped_gemm_w4a16,
     "grouped_gemm_w8a8": _case_grouped_gemm_w8a8,
+    "fused_experts": _case_fused_experts,
     "mrope_cos_sin": _case_mrope_cos_sin,
     "pack_rows": _case_pack_rows,
     "patch_embed": _case_patch_embed,
+    "qwen4_ngram_hash": _case_qwen4_ngram_hash,
+    "qwen4_gate_value": _case_qwen4_gate_value,
+    "qwen4_gate_reduce": _case_qwen4_gate_reduce,
+    "ngram_embedding_gather": _case_ngram_embedding_gather,
+    "ngram_embedding_gather_fp8": _case_ngram_embedding_gather_fp8,
+    "ngram_embedding_gather_host_pinned": _case_ngram_embedding_gather_host_pinned,
+    "ngram_embedding_gather_host_pageable": _case_ngram_embedding_gather_host_pageable,
+    "short_conv_state": _case_short_conv_state,
+    "short_conv_varlen": _case_short_conv_varlen,
+    "short_conv_verify": _case_short_conv_verify,
     "rmsnorm": _case_rmsnorm,
     "rmsnorm_silu_mul": _case_rmsnorm_silu_mul,
     "shared_expert_gate": _case_shared_expert_gate,
@@ -464,6 +995,29 @@ CASES = {
     "topk_softmax": _case_topk_softmax,
     "unpad": _case_unpad,
     "vision_rope_cos_sin": _case_vision_rope_cos_sin,
+    "qsa_index_q_norm_rope_store": _case_qsa_index_q_norm_rope_store,
+    "qsa_index_k_compress_store": _case_qsa_index_k_compress_store,
+    "qsa_mqa_logits": _case_qsa_mqa_logits,
+    "qsa_mqa_logits_relative": _case_qsa_mqa_logits_relative,
+    "qsa_mqa_logits_decode": _case_qsa_mqa_logits_decode,
+    "qsa_topk": _case_qsa_topk,
+    "expand_qsa_block_indices": _case_expand_qsa_block_indices,
+    "gather_qsa_compressed_keys": _case_gather_qsa_compressed_keys,
+    "pack_qsa_prefill_kv": _case_pack_qsa_prefill_kv,
+    "sparse_gqa_prefill": _case_sparse_gqa_prefill,
+    "sparse_gqa_decode": _case_sparse_gqa_decode,
+    "fake_quant_compressed_kv": _case_fake_quant_compressed_kv,
+    "quantize_compressed_kv_fp4": _case_quantize_compressed_kv_fp4,
+    "dequant_compressed_kv_fp4": _case_dequant_compressed_kv_fp4,
+    "per_token_group_quant_fp8": _case_per_token_group_quant_fp8,
+    "fp8_scaled_mm": _case_fp8_scaled_mm,
+    "mxfp8_group_quant": _case_mxfp8_group_quant,
+    "mxfp8_dequantize": _case_mxfp8_dequantize,
+    "fused_qk_gemma_rmsnorm_rope_gate": _case_fused_qk_gemma_rmsnorm_rope_gate,
+    "fused_hc_mix": _case_fused_hc_mix,
+    "rope_norm_store_kv": _case_rope_norm_store_kv,
+    "fused_qkvzba_split_reshape_cat": _case_fused_qkvzba_split_reshape_cat,
+    "fused_sampler": _case_fused_sampler,
 }
 
 

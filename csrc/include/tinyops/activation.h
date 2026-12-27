@@ -6,6 +6,7 @@
 #define TINYOPS_ACTIVATION_H_
 
 #include <cmath>
+#include <type_traits>
 
 namespace tinyops {
 
@@ -53,6 +54,16 @@ __host__ __device__ __forceinline__ float ActFloat(float x) {
     return GeluFloat(x);
   } else {
     return GeluTanhFloat(x);
+  }
+}
+
+/*! Round a float value to ``scalar_t`` and back to float (round-to-nearest-even). */
+template <typename scalar_t>
+__host__ __device__ __forceinline__ float RoundToDtype(float x) {
+  if constexpr (std::is_same_v<scalar_t, float>) {
+    return x;
+  } else {
+    return static_cast<float>(static_cast<scalar_t>(x));
   }
 }
 

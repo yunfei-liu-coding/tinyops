@@ -28,10 +28,10 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("l2_norm(Tensor x, float eps) -> Tensor");
   // Depthwise causal Conv1d + activation + 3-way split: returns (q, k, v)
   m.def("causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation, "
-        "Tensor? cu_seqlens=None) -> Tensor[]");
+        "Tensor? cu_seqlens=None, int dilation=1) -> Tensor[]");
   // Incremental single-token causal Conv1d decode with in-place conv state
   m.def("causal_conv_decode(Tensor x, Tensor conv_state, Tensor weight, int[] split_sizes, "
-        "str activation, Tensor? state_indices=None) -> Tensor[]");
+        "str activation, Tensor? state_indices=None, int dilation=1) -> Tensor[]");
   // Sigmoid output gate: y = x * sigmoid(gate)
   m.def("sigmoid_gate_mul(Tensor x, Tensor gate) -> Tensor");
   // Fused sigmoid output gating + per-token int8 quantization: returns (q int8, scale fp32)
@@ -42,6 +42,39 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
   // Gemma RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1 + weight)
   m.def("gemma_rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
+  // Grouped Gemma RMSNorm: per-(token, group_size) variance, shared 1-D weight
+  m.def("grouped_gemma_rmsnorm(Tensor x, Tensor weight, int group_size, float eps) -> Tensor");
+  // Qwen4 mHC low-rank mix: down -> silu(/hc) -> up -> sigmoid -> hc-stream average
+  m.def("hc_mix(Tensor x, Tensor w_down, Tensor w_up, int hc) -> Tensor");
+  // mHC gated-residual combine: out = residual + 2*sigmoid(normed @ inject^T / hc) * block
+  m.def("hc_combine(Tensor block_output, Tensor residual, Tensor normed_residual, "
+        "Tensor inject_weight, int hc) -> Tensor");
+  // Fused mHC combine + per-branch GemmaRMSNorm: returns (combined, normalized)
+  m.def("hc_combine_norm(Tensor block_output, Tensor residual, Tensor normed_residual, "
+        "Tensor inject_weight, Tensor norm_weight, int hc, float eps) -> (Tensor, Tensor)");
+  // Fused mHC head: RMSNorm + Linear + sigmoid gate + weighted stream sum
+  m.def("fused_hc_head(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
+        "float norm_eps, float hc_eps, bool eps_outside_sqrt=False) -> Tensor");
+  // Qwen4 PLE n-gram hash: 3-token context x 16 heads -> int64 ids
+  m.def("qwen4_ngram_hash(Tensor contexts, Tensor multipliers, Tensor vocab_sizes, "
+        "Tensor offsets, int eos_token_id) -> Tensor");
+  // Qwen4 PLE gated value: gate (T, hc, 1) * value (T, H) -> (T, hc, H)
+  m.def("qwen4_gate_value(Tensor gate, Tensor value) -> Tensor");
+  // Qwen4 PLE gate reduce: key/query (T, hc, H) dot gate * value (T, H) -> (T, hc, H)
+  m.def("qwen4_gate_reduce(Tensor key, Tensor query, Tensor value) -> Tensor");
+  // Qwen4 PLE n-gram embedding gather + scale + flatten (TP shard masking)
+  m.def("ngram_embedding_gather(Tensor weight, Tensor ids, int vocab_start, int vocab_end, "
+        "float weight_scale) -> Tensor");
+  // Qwen4 PLE short-conv state preparation and slot advance
+  m.def("short_conv_state(Tensor state, Tensor state_indices, Tensor x) -> Tensor");
+  // Qwen4 PLE packed varlen dilated depthwise causal conv + state writeback
+  m.def("short_conv_varlen(Tensor x, Tensor weight, Tensor state, Tensor state_indices, "
+        "Tensor query_start_loc, Tensor req_indices, Tensor token_offsets, int dilation, "
+        "str activation, Tensor? track_indices=None, Tensor? track_offsets=None) -> Tensor");
+  // Qwen4 PLE MTP verify conv + residual + intermediate state windows
+  m.def("short_conv_verify(Tensor x, Tensor residual, Tensor weight, Tensor state, "
+        "Tensor state_indices, Tensor valid, int width, int dilation, str activation, "
+        "Tensor? intermediate=None, Tensor? intermediate_state_indices=None) -> Tensor");
   // Fused residual add + Gemma RMSNorm: returns (residual_out, normed)
   m.def("add_gemma_rmsnorm(Tensor x, Tensor residual, Tensor weight, float eps, "
         "bool inplace=False) -> (Tensor, Tensor)");
@@ -153,6 +186,84 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("grouped_gemm_w4a8(Tensor x_q, Tensor x_scale, Tensor qweight, Tensor w_scales, "
         "Tensor w_qzeros, Tensor expert_ids, int block_m, Tensor? bias=None, "
         "Tensor? num_rows=None, ScalarType? out_dtype=None) -> Tensor");
+  // Fused MoE router gate: scoring + bias + grouped top-k + renorm / scaling
+  m.def("moe_fused_gate(Tensor scores, int topk, Tensor? bias=None, str scoring_func=\"softmax\", "
+        "bool normalize=True, float routed_scaling_factor=1.0, int num_expert_group=1, "
+        "int topk_group=1) -> (Tensor, Tensor)");
+  // Small-M router logits GEMV: y = x @ weight^T (fp32 output)
+  m.def("router_gemv(Tensor x, Tensor weight) -> Tensor");
+  // Fused expert token permutation + symmetric int8 quantization
+  m.def("moe_permute_quant(Tensor x, Tensor sorted_token_ids, int topk, int group_size=0) "
+        "-> (Tensor, Tensor)");
+  // Grouped AWQ W4A16 expert GEMM (int4 dequantized to fp16/bf16, Tensor Core)
+  m.def("grouped_gemm_w4a16(Tensor x, Tensor qweight, Tensor scales, Tensor qzeros, "
+        "Tensor expert_ids, int block_m, Tensor? bias=None, Tensor? num_rows=None, "
+        "ScalarType? out_dtype=None) -> Tensor");
+  // Fused MoE experts forward: permute + gate_up + silu_and_mul + down + weighted sum
+  m.def("fused_experts(Tensor hidden, Tensor w13, Tensor w2, Tensor topk_weights, "
+        "Tensor topk_ids, int block_m=64) -> Tensor");
+  // QSA indexer Q prep: GemmaRMSNorm + M-RoPE + raw-K / position store
+  m.def("qsa_index_q_norm_rope_store(Tensor qk, Tensor positions, Tensor cos_sin_cache, "
+        "Tensor axis_map, Tensor weight, Tensor cache_loc, Tensor key_state_buffer, "
+        "Tensor rope_position_buffer, int num_q_heads, int rotary_dim, float eps, "
+        "bool is_neox_style, int? q_heads_padded=None, ScalarType? out_dtype=None) -> Tensor");
+  // QSA indexer K compression: group mean + GemmaRMSNorm + M-RoPE + cache store
+  m.def("qsa_index_k_compress_store(Tensor key_state_buffer, Tensor group_locs, "
+        "Tensor rope_position_buffer, Tensor cos_sin_cache, Tensor axis_map, Tensor weight, "
+        "Tensor write_locs, Tensor compressed_k_buffer, int compress_ratio, int rotary_dim, "
+        "float eps, bool is_neox_style) -> ()");
+  // QSA MQA indexer logits (packed varlen / request-relative / paged decode)
+  m.def("qsa_mqa_logits(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, "
+        "float score_scale=-1.0) -> Tensor");
+  m.def("qsa_mqa_logits_relative(Tensor q, Tensor k, Tensor row_starts, Tensor row_ends, "
+        "int width, float score_scale=-1.0) -> Tensor");
+  m.def("qsa_mqa_logits_decode(Tensor q, Tensor k_cache, Tensor page_table, "
+        "Tensor context_lens, int max_model_len, float score_scale=-1.0) -> Tensor");
+  // QSA block top-k over row logits
+  m.def("qsa_topk(Tensor logits, Tensor row_starts, Tensor row_ends, int topk) -> Tensor");
+  // Expand compressed block indices to logical token indices
+  m.def("expand_qsa_block_indices(Tensor block_indices, Tensor query_positions, "
+        "Tensor sequence_lengths, int compress_ratio, int token_topk) -> Tensor");
+  // Gather compressed key rows per sequence
+  m.def("gather_qsa_compressed_keys(Tensor compressed, Tensor token_slot_table, "
+        "Tensor cu_blocks, int total_blocks, int max_blocks, int compress_ratio) -> Tensor");
+  // Pack selected prefill KV rows into contiguous scratch
+  m.def("pack_qsa_prefill_kv(Tensor k, Tensor v, Tensor req_to_token, Tensor req_indices, "
+        "Tensor cu_k, int total_k, int max_k, ScalarType? out_dtype=None) -> (Tensor, Tensor)");
+  // Sparse GQA prefill / decode (decode also covers MTP verify rows)
+  m.def("sparse_gqa_prefill(Tensor q, Tensor k, Tensor v, Tensor indices, Tensor cu_seqlens, "
+        "float scale=-1.0) -> Tensor");
+  m.def("sparse_gqa_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor req_to_token, "
+        "Tensor row_req_indices, Tensor indices, Tensor seq_lens, float scale=-1.0, "
+        "int num_splits=0) -> Tensor");
+  // Compressed-KV FP4 (E2M1 + block-16 E4M3 scale) fake quant / pack / dequant
+  m.def("fake_quant_compressed_kv(Tensor x) -> Tensor");
+  m.def("quantize_compressed_kv_fp4(Tensor x) -> (Tensor, Tensor)");
+  m.def("dequant_compressed_kv_fp4(Tensor codes, Tensor scales, "
+        "ScalarType? out_dtype=None) -> Tensor");
+  // FP8 / MXFP8 quantization and scaled GEMM
+  m.def("per_token_group_quant_fp8(Tensor x, int group_size, float eps=1e-10, "
+        "bool scale_ue8m0=False) -> (Tensor, Tensor)");
+  m.def("fp8_scaled_mm(Tensor x_q, Tensor x_scale, Tensor w_q, Tensor w_scale, "
+        "Tensor? bias=None, ScalarType? out_dtype=None) -> Tensor");
+  m.def("mxfp8_group_quant(Tensor x) -> (Tensor, Tensor)");
+  m.def("mxfp8_dequantize(Tensor q, Tensor scale, ScalarType? out_dtype=None) -> Tensor");
+  // Qwen4 fused operators
+  m.def("fused_qk_gemma_rmsnorm_rope_gate(Tensor q_gate, Tensor k, Tensor q_weight, "
+        "Tensor k_weight, Tensor cos_sin_cache, Tensor positions, float eps, int num_q_heads, "
+        "int num_kv_heads, int head_dim, int rotary_dim, bool has_gate=True, "
+        "Tensor? mrope_axis_map=None) -> Tensor[]");
+  m.def("fused_hc_mix(Tensor x, Tensor norm_weight, Tensor w_down, Tensor w_up, int hc, "
+        "float eps) -> (Tensor, Tensor)");
+  m.def("rope_norm_store_kv(Tensor q, Tensor k, Tensor v, Tensor cos, Tensor sin, "
+        "Tensor k_cache, Tensor v_cache, Tensor block_ids, Tensor offsets, "
+        "Tensor? q_weight=None, Tensor? k_weight=None, float eps=1e-6, int qk_norm_policy=0, "
+        "float k_scale=1.0, float v_scale=1.0) -> Tensor[]");
+  m.def("fused_qkvzba_split_reshape_cat(Tensor mixed_qkvz, Tensor mixed_ba, "
+        "int num_heads_qk, int num_heads_v, int head_qk, int head_v) -> Tensor[]");
+  m.def("fused_sampler(Tensor logits, Tensor? penalty_mask=None, float repetition_penalty=0.0, "
+        "float temperature=1.0, int topk=0, float topp=0.0, Tensor? gumbel_noise=None, "
+        "int seed=0) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
@@ -172,6 +283,18 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
+  m.impl("grouped_gemma_rmsnorm", &tinyops::GroupedGemmaRmsNorm);
+  m.impl("hc_mix", &tinyops::HcMix);
+  m.impl("hc_combine", &tinyops::HcCombine);
+  m.impl("hc_combine_norm", &tinyops::HcCombineNorm);
+  m.impl("fused_hc_head", &tinyops::FusedHcHead);
+  m.impl("qwen4_ngram_hash", &tinyops::Qwen4NgramHash);
+  m.impl("qwen4_gate_value", &tinyops::Qwen4GateValue);
+  m.impl("qwen4_gate_reduce", &tinyops::Qwen4GateReduce);
+  m.impl("ngram_embedding_gather", &tinyops::NgramEmbeddingGather);
+  m.impl("short_conv_state", &tinyops::ShortConvState);
+  m.impl("short_conv_varlen", &tinyops::ShortConvVarlen);
+  m.impl("short_conv_verify", &tinyops::ShortConvVerify);
   m.impl("add_gemma_rmsnorm", &tinyops::AddGemmaRmsNorm);
   m.impl("gemma_rmsnorm_quant", &tinyops::GemmaRmsNormQuant);
   m.impl("add_gemma_rmsnorm_quant", &tinyops::AddGemmaRmsNormQuant);
@@ -216,6 +339,34 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("moe_topk_sum", &tinyops::MoeTopkSum);
   m.impl("grouped_gemm_w8a8", &tinyops::GroupedGemmW8A8);
   m.impl("grouped_gemm_w4a8", &tinyops::GroupedGemmW4A8);
+  m.impl("moe_fused_gate", &tinyops::MoeFusedGate);
+  m.impl("router_gemv", &tinyops::RouterGemv);
+  m.impl("moe_permute_quant", &tinyops::MoePermuteQuant);
+  m.impl("grouped_gemm_w4a16", &tinyops::GroupedGemmW4A16);
+  m.impl("fused_experts", &tinyops::FusedExperts);
+  m.impl("qsa_index_q_norm_rope_store", &tinyops::QsaIndexQNormRopeStore);
+  m.impl("qsa_index_k_compress_store", &tinyops::QsaIndexKCompressStore);
+  m.impl("qsa_mqa_logits", &tinyops::QsaMqaLogits);
+  m.impl("qsa_mqa_logits_relative", &tinyops::QsaMqaLogitsRelative);
+  m.impl("qsa_mqa_logits_decode", &tinyops::QsaMqaLogitsDecode);
+  m.impl("qsa_topk", &tinyops::QsaTopk);
+  m.impl("expand_qsa_block_indices", &tinyops::ExpandQsaBlockIndices);
+  m.impl("gather_qsa_compressed_keys", &tinyops::GatherQsaCompressedKeys);
+  m.impl("pack_qsa_prefill_kv", &tinyops::PackQsaPrefillKv);
+  m.impl("sparse_gqa_prefill", &tinyops::SparseGqaPrefill);
+  m.impl("sparse_gqa_decode", &tinyops::SparseGqaDecode);
+  m.impl("fake_quant_compressed_kv", &tinyops::FakeQuantCompressedKv);
+  m.impl("quantize_compressed_kv_fp4", &tinyops::QuantizeCompressedKvFp4);
+  m.impl("dequant_compressed_kv_fp4", &tinyops::DequantCompressedKvFp4);
+  m.impl("per_token_group_quant_fp8", &tinyops::PerTokenGroupQuantFp8);
+  m.impl("fp8_scaled_mm", &tinyops::Fp8ScaledMm);
+  m.impl("mxfp8_group_quant", &tinyops::Mxfp8GroupQuant);
+  m.impl("mxfp8_dequantize", &tinyops::Mxfp8Dequantize);
+  m.impl("fused_qk_gemma_rmsnorm_rope_gate", &tinyops::FusedQkGemmaRmsnormRopeGate);
+  m.impl("fused_hc_mix", &tinyops::FusedHcMix);
+  m.impl("rope_norm_store_kv", &tinyops::RopeNormStoreKv);
+  m.impl("fused_qkvzba_split_reshape_cat", &tinyops::FusedQkvzbaSplitReshapeCat);
+  m.impl("fused_sampler", &tinyops::FusedSampler);
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
@@ -235,6 +386,18 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("gated_residual", &tinyops::GatedResidual);
   m.impl("rmsnorm", &tinyops::RmsNorm);
   m.impl("gemma_rmsnorm", &tinyops::GemmaRmsNorm);
+  m.impl("grouped_gemma_rmsnorm", &tinyops::GroupedGemmaRmsNorm);
+  m.impl("hc_mix", &tinyops::HcMix);
+  m.impl("hc_combine", &tinyops::HcCombine);
+  m.impl("hc_combine_norm", &tinyops::HcCombineNorm);
+  m.impl("fused_hc_head", &tinyops::FusedHcHead);
+  m.impl("qwen4_ngram_hash", &tinyops::Qwen4NgramHash);
+  m.impl("qwen4_gate_value", &tinyops::Qwen4GateValue);
+  m.impl("qwen4_gate_reduce", &tinyops::Qwen4GateReduce);
+  m.impl("ngram_embedding_gather", &tinyops::NgramEmbeddingGather);
+  m.impl("short_conv_state", &tinyops::ShortConvState);
+  m.impl("short_conv_varlen", &tinyops::ShortConvVarlen);
+  m.impl("short_conv_verify", &tinyops::ShortConvVerify);
   m.impl("add_gemma_rmsnorm", &tinyops::AddGemmaRmsNorm);
   m.impl("gemma_rmsnorm_quant", &tinyops::GemmaRmsNormQuant);
   m.impl("add_gemma_rmsnorm_quant", &tinyops::AddGemmaRmsNormQuant);
@@ -279,4 +442,32 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("moe_topk_sum", &tinyops::MoeTopkSum);
   m.impl("grouped_gemm_w8a8", &tinyops::GroupedGemmW8A8);
   m.impl("grouped_gemm_w4a8", &tinyops::GroupedGemmW4A8);
+  m.impl("moe_fused_gate", &tinyops::MoeFusedGate);
+  m.impl("router_gemv", &tinyops::RouterGemv);
+  m.impl("moe_permute_quant", &tinyops::MoePermuteQuant);
+  m.impl("grouped_gemm_w4a16", &tinyops::GroupedGemmW4A16);
+  m.impl("fused_experts", &tinyops::FusedExperts);
+  m.impl("qsa_index_q_norm_rope_store", &tinyops::QsaIndexQNormRopeStore);
+  m.impl("qsa_index_k_compress_store", &tinyops::QsaIndexKCompressStore);
+  m.impl("qsa_mqa_logits", &tinyops::QsaMqaLogits);
+  m.impl("qsa_mqa_logits_relative", &tinyops::QsaMqaLogitsRelative);
+  m.impl("qsa_mqa_logits_decode", &tinyops::QsaMqaLogitsDecode);
+  m.impl("qsa_topk", &tinyops::QsaTopk);
+  m.impl("expand_qsa_block_indices", &tinyops::ExpandQsaBlockIndices);
+  m.impl("gather_qsa_compressed_keys", &tinyops::GatherQsaCompressedKeys);
+  m.impl("pack_qsa_prefill_kv", &tinyops::PackQsaPrefillKv);
+  m.impl("sparse_gqa_prefill", &tinyops::SparseGqaPrefill);
+  m.impl("sparse_gqa_decode", &tinyops::SparseGqaDecode);
+  m.impl("fake_quant_compressed_kv", &tinyops::FakeQuantCompressedKv);
+  m.impl("quantize_compressed_kv_fp4", &tinyops::QuantizeCompressedKvFp4);
+  m.impl("dequant_compressed_kv_fp4", &tinyops::DequantCompressedKvFp4);
+  m.impl("per_token_group_quant_fp8", &tinyops::PerTokenGroupQuantFp8);
+  m.impl("fp8_scaled_mm", &tinyops::Fp8ScaledMm);
+  m.impl("mxfp8_group_quant", &tinyops::Mxfp8GroupQuant);
+  m.impl("mxfp8_dequantize", &tinyops::Mxfp8Dequantize);
+  m.impl("fused_qk_gemma_rmsnorm_rope_gate", &tinyops::FusedQkGemmaRmsnormRopeGate);
+  m.impl("fused_hc_mix", &tinyops::FusedHcMix);
+  m.impl("rope_norm_store_kv", &tinyops::RopeNormStoreKv);
+  m.impl("fused_qkvzba_split_reshape_cat", &tinyops::FusedQkvzbaSplitReshapeCat);
+  m.impl("fused_sampler", &tinyops::FusedSampler);
 }

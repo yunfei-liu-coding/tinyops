@@ -9,7 +9,7 @@
 ```bash
 pip install ninja pytest            # 依赖：CUDA 版 PyTorch + 匹配的 CUDA Toolkit
 python -c "import tinyops"          # 首次导入自动用 ninja 增量编译扩展（产物在 build/）
-python -m pytest -q                 # 运行全部测试（5175 个用例）
+python -m pytest -q                 # 运行全部测试（7359 个用例）
 ```
 
 ```python
@@ -48,6 +48,18 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `gated_residual` | `gated_residual(residual, out, gate) -> y` | 门控残差（支持广播） | [docs/gated_residual](docs/gated_residual/README.md) |
 | `rmsnorm` | `rmsnorm(x, weight, eps=1e-5) -> y` | RMSNorm | [docs/rmsnorm](docs/rmsnorm/README.md) |
 | `gemma_rmsnorm` | `gemma_rmsnorm(x, weight, eps=1e-6) -> y` | Gemma RMSNorm（`1 + weight`） | [docs/gemma_rmsnorm](docs/gemma_rmsnorm/README.md) |
+| `grouped_gemma_rmsnorm` | `grouped_gemma_rmsnorm(x, weight, group_size, eps=1e-6) -> y` | 分组 Gemma RMSNorm（按 `group_size` 分组求方差，Qwen4 mHC / PLE） | [docs/grouped_gemma_rmsnorm](docs/grouped_gemma_rmsnorm/README.md) |
+| `hc_mix` | `hc_mix(x, w_down, w_up, hc) -> y` | mHC 低秩 mix（`down → silu(/hc) → up → sigmoid → hc 流加权平均`，Qwen4 mHC） | [docs/hc_mix](docs/hc_mix/README.md) |
+| `hc_combine` | `hc_combine(block_output, residual, normed_residual, inject_weight, hc) -> out` | mHC 门控残差写回（`out = residual + 2*sigmoid(normed @ inject^T / hc) * block_output`，Qwen4 mHC） | [docs/hc_combine](docs/hc_combine/README.md) |
+| `hc_combine_norm` | `hc_combine_norm(block_output, residual, normed_residual, inject_weight, norm_weight, hc, eps=1e-6) -> (combined, normalized)` | mHC 写回与下一子层 per-branch GemmaRMSNorm 融合（Qwen4 mHC） | [docs/hc_combine](docs/hc_combine/README.md) |
+| `fused_hc_head` | `fused_hc_head(x, hc_fn, hc_scale, hc_base, norm_eps=1e-6, hc_eps=0.0, eps_outside_sqrt=False) -> y` | mHC 末层头融合（RMSNorm + Linear + sigmoid 门控 + 流加权求和，DSV4 / Ernie5.5） | [docs/fused_hc_head](docs/fused_hc_head/README.md) |
+| `qwen4_ngram_hash` | `qwen4_ngram_hash(contexts, multipliers, vocab_sizes, offsets, eos_token_id) -> ids` | Qwen4 PLE 3-token 上下文 n-gram 哈希（16 heads，int64 ids） | [docs/qwen4_ngram_hash](docs/qwen4_ngram_hash/README.md) |
+| `qwen4_gate_value` | `qwen4_gate_value(gate, value) -> out` | Qwen4 PLE 标量门控缩放（`\|g\|^0.5 * sign(g) → sigmoid` 广播乘 value） | [docs/qwen4_gate](docs/qwen4_gate/README.md) |
+| `qwen4_gate_reduce` | `qwen4_gate_reduce(key, query, value) -> out` | Qwen4 PLE 点积门控缩放（`(key·query)/sqrt(hidden) → \|g\|^0.5 * sign(g) → sigmoid`） | [docs/qwen4_gate](docs/qwen4_gate/README.md) |
+| `ngram_embedding_gather` | `ngram_embedding_gather(weight, ids, vocab_start, vocab_end, weight_scale=1.0) -> out` | Qwen4 PLE n-gram 嵌入查表 + TP 分片越界置零 + scale + 16 head 展平（支持 fp8_e4m3fn 表 → bf16、pinned host / mmap offload 表） | [docs/ngram_embedding_gather](docs/ngram_embedding_gather/README.md) |
+| `short_conv_state` | `short_conv_state(state, state_indices, x) -> conv_input` | Qwen4 PLE short conv 状态准备（`[state, x]` + 原地推进真实槽位） | [docs/short_conv](docs/short_conv/README.md) |
+| `short_conv_varlen` | `short_conv_varlen(x, weight, state, state_indices, query_start_loc, req_indices, token_offsets, dilation, *, activation="silu", track_indices=None, track_offsets=None) -> out` | Qwen4 PLE packed varlen 扩张因果卷积 + 激活 + state pool 写回 | [docs/short_conv](docs/short_conv/README.md) |
+| `short_conv_verify` | `short_conv_verify(x, residual, weight, state, state_indices, valid, width, dilation, *, activation="silu", intermediate=None, intermediate_state_indices=None) -> out` | Qwen4 PLE MTP verify 卷积 + 残差/valid 掩码 + intermediate state 窗口 | [docs/short_conv](docs/short_conv/README.md) |
 | `add_gemma_rmsnorm` | `add_gemma_rmsnorm(x, residual, weight, eps=1e-6, inplace=False) -> (residual_out, y)` | 融合残差相加 + Gemma RMSNorm（可选残差原地更新） | [docs/add_gemma_rmsnorm](docs/add_gemma_rmsnorm/README.md) |
 | `gemma_rmsnorm_quant` | `gemma_rmsnorm_quant(x, weight, eps=1e-6) -> (q, scale)` | 融合 Gemma RMSNorm + per-token int8 量化 | [docs/gemma_rmsnorm_quant](docs/gemma_rmsnorm_quant/README.md) |
 | `add_gemma_rmsnorm_quant` | `add_gemma_rmsnorm_quant(x, residual, weight, eps=1e-6, inplace=False) -> (residual_out, q, scale)` | 融合残差相加 + Gemma RMSNorm + per-token int8 量化（可选残差原地更新） | [docs/gemma_rmsnorm_quant](docs/gemma_rmsnorm_quant/README.md) |
@@ -56,8 +68,8 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `l2_norm` | `l2_norm(x, eps=1e-6) -> y` | per-head L2 归一化 | [docs/l2_norm](docs/l2_norm/README.md) |
 | `layernorm` | `layernorm(x, weight, bias, eps=1e-5) -> y` | LayerNorm | [docs/layernorm](docs/layernorm/README.md) |
 | `adarmsnorm` | `adarmsnorm(x, modulation, eps=1e-6) -> (out, gate)` | AdaRMSNorm（`[scale\|shift\|gate]` 调制） | [docs/adarmsnorm](docs/adarmsnorm/README.md) |
-| `causal_conv` | `causal_conv(x, weight, split_sizes, activation="silu", *, cu_seqlens=None) -> (q, k, v)` | depthwise 因果 Conv1d + 激活 + 3 路切分（padded/ragged） | [docs/causal_conv](docs/causal_conv/README.md) |
-| `causal_conv_decode` | `causal_conv_decode(x, conv_state, weight, split_sizes, activation="silu", *, state_indices=None) -> (q, k, v)` | 单 token 增量因果卷积（state pool） | [docs/causal_conv_decode](docs/causal_conv_decode/README.md) |
+| `causal_conv` | `causal_conv(x, weight, split_sizes, activation="silu", *, cu_seqlens=None, dilation=1) -> (q, k, v)` | depthwise 因果 Conv1d（支持 dilation）+ 激活 + 3 路切分（padded/ragged） | [docs/causal_conv](docs/causal_conv/README.md) |
+| `causal_conv_decode` | `causal_conv_decode(x, conv_state, weight, split_sizes, activation="silu", *, state_indices=None, dilation=1) -> (q, k, v)` | 单 token 增量因果卷积（state pool，支持 dilation） | [docs/causal_conv_decode](docs/causal_conv_decode/README.md) |
 | `attention_gdn` | `attention_gdn(q, k, v, a, b, a_log, dt_bias, ...) -> (out, state)` | Gated DeltaNet 核心（padded/ragged/state pool） | [docs/attention_gdn](docs/attention_gdn/README.md) |
 | `apply_rope` | `apply_rope(q, k, cos, sin) -> (q_out, k_out)` | NeoX rotate-half RoPE（支持 partial rotary） | [docs/apply_rope](docs/apply_rope/README.md) |
 | `embedding` | `embedding(weight, indices) -> y` | Embedding 查表 | [docs/embedding](docs/embedding/README.md) |
@@ -81,6 +93,34 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `grouped_gemm` | `grouped_gemm(x, weight, expert_ids, block_m, bias=None, num_rows=None) -> y` | 分组 expert GEMM（分块 SIMT kernel，支持 padding block 跳过） | [docs/grouped_gemm](docs/grouped_gemm/README.md) |
 | `grouped_gemm_w8a8` | `grouped_gemm_w8a8(x_q, x_scale, w_q, w_scale, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 W8A8 分组 expert GEMM（int8 Tensor Core + 融合反量化/bias） | [docs/grouped_gemm_w8a8](docs/grouped_gemm_w8a8/README.md) |
 | `grouped_gemm_w4a8` | `grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 AWQ W4A8 分组 expert GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/grouped_gemm_w4a8](docs/grouped_gemm_w4a8/README.md) |
+| `moe_fused_gate` | `moe_fused_gate(scores, topk, bias=None, scoring_func="softmax", normalize=True, routed_scaling_factor=1.0, num_expert_group=1, topk_group=1) -> (weights, ids)` | 融合 MoE router 门控（softmax/sigmoid/sqrtsoftplus + correction bias + 分组 top-k + 重归一化/缩放） | [docs/moe_fused_gate](docs/moe_fused_gate/README.md) |
+| `router_gemv` | `router_gemv(x, weight) -> logits` | 小 M router logits GEMV（`y = x @ weight^T`，float32 输出，decode 路由） | [docs/router_gemv](docs/router_gemv/README.md) |
+| `moe_permute_quant` | `moe_permute_quant(x, sorted_token_ids, topk, group_size=0) -> (q, scale)` | 融合 expert token 重排 + 对称 int8 量化（per-token / per-token-group） | [docs/moe_permute_quant](docs/moe_permute_quant/README.md) |
+| `grouped_gemm_w4a16` | `grouped_gemm_w4a16(x, qweight, scales, qzeros, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 分组 AWQ W4A16 expert GEMM（int4 实时反量化 + fp16/bf16 Tensor Core） | [docs/grouped_gemm_w4a16](docs/grouped_gemm_w4a16/README.md) |
+| `fused_experts` | `fused_experts(hidden, w13, w2, topk_weights, topk_ids, block_m=64) -> out` | 融合 MoE experts 前向（gather + gate_up GEMM + silu_and_mul + down GEMM + top-k 加权归约） | [docs/fused_experts](docs/fused_experts/README.md) |
+| `qsa_index_q_norm_rope_store` | `qsa_index_q_norm_rope_store(qk, positions, cos_sin_cache, axis_map, weight, cache_loc, key_state_buffer, rope_position_buffer, num_q_heads, rotary_dim, eps=1e-6, is_neox_style=True, q_heads_padded=None, out_dtype=None) -> q_out` | QSA indexer Q：GemmaRMSNorm + M-RoPE + raw K/位置写入（可选 fp8 输出） | [docs/qsa](docs/qsa/README.md) |
+| `qsa_index_k_compress_store` | `qsa_index_k_compress_store(key_state_buffer, group_locs, rope_position_buffer, cos_sin_cache, axis_map, weight, write_locs, compressed_k_buffer, compress_ratio, rotary_dim, eps=1e-6, is_neox_style=True) -> None` | QSA indexer K：组均值压缩 + GemmaRMSNorm + M-RoPE 写入 | [docs/qsa](docs/qsa/README.md) |
+| `qsa_mqa_logits` | `qsa_mqa_logits(q, k, row_starts, row_ends, score_scale=-1.0) -> logits` | QSA MQA 打分（`sum_h relu(q·k) * scale`，varlen 行范围） | [docs/qsa](docs/qsa/README.md) |
+| `qsa_mqa_logits_relative` | `qsa_mqa_logits_relative(q, k, row_starts, row_ends, width, score_scale=-1.0) -> logits` | 请求相对列 QSA MQA 打分 | [docs/qsa](docs/qsa/README.md) |
+| `qsa_mqa_logits_decode` | `qsa_mqa_logits_decode(q, k_cache, page_table, context_lens, max_model_len, score_scale=-1.0) -> logits` | paged KV cache QSA MQA decode 打分 | [docs/qsa](docs/qsa/README.md) |
+| `qsa_topk` | `qsa_topk(logits, row_starts, row_ends, topk) -> indices` | 行范围 block top-k（并列取小索引，`-1` 补齐） | [docs/qsa](docs/qsa/README.md) |
+| `expand_qsa_block_indices` | `expand_qsa_block_indices(block_indices, query_positions, sequence_lengths, compress_ratio, token_topk) -> token_indices` | block 索引展开为逻辑 token 索引（含尾块） | [docs/qsa](docs/qsa/README.md) |
+| `gather_qsa_compressed_keys` | `gather_qsa_compressed_keys(compressed, token_slot_table, cu_blocks, total_blocks, max_blocks, compress_ratio) -> packed` | 按序列聚合压缩 key 行 | [docs/qsa](docs/qsa/README.md) |
+| `pack_qsa_prefill_kv` | `pack_qsa_prefill_kv(k, v, req_to_token, req_indices, cu_k, total_k, max_k, out_dtype=None) -> (packed_k, packed_v)` | prefill KV pool 行打包到连续 scratch | [docs/qsa](docs/qsa/README.md) |
+| `sparse_gqa_prefill` | `sparse_gqa_prefill(q, k, v, indices, cu_seqlens, scale=-1.0) -> out` | 稀疏 GQA prefill（packed varlen + 因果 topk 索引） | [docs/qsa](docs/qsa/README.md) |
+| `sparse_gqa_decode` | `sparse_gqa_decode(q, k_cache, v_cache, req_to_token, row_req_indices, indices, seq_lens, scale=-1.0, num_splits=0) -> out` | 稀疏 GQA decode / MTP verify（KV pool + split-K 合并） | [docs/qsa](docs/qsa/README.md) |
+| `fake_quant_compressed_kv` | `fake_quant_compressed_kv(x) -> out` | KV FP4（E2M1 + block16 E4M3 scale）假量化 round-trip | [docs/fp4_kv](docs/fp4_kv/README.md) |
+| `quantize_compressed_kv_fp4` | `quantize_compressed_kv_fp4(x) -> (codes, scales)` | KV FP4 量化（uint8 打包码 + uint8 E4M3 scale） | [docs/fp4_kv](docs/fp4_kv/README.md) |
+| `dequant_compressed_kv_fp4` | `dequant_compressed_kv_fp4(codes, scales, out_dtype=None) -> out` | KV FP4 反量化（默认 bfloat16） | [docs/fp4_kv](docs/fp4_kv/README.md) |
+| `per_token_group_quant_fp8` | `per_token_group_quant_fp8(x, group_size=128, eps=1e-10, scale_ue8m0=False) -> (q, scale)` | per-token-group FP8 E4M3FN 量化（可选 2 的幂 scale） | [docs/fp8_quant](docs/fp8_quant/README.md) |
+| `fp8_scaled_mm` | `fp8_scaled_mm(x_q, x_scale, w_q, w_scale, bias=None, out_dtype=None) -> y` | 带 scale 的 FP8 GEMM（软件反量化回退，SM90+ 可走原生 Tensor Core） | [docs/fp8_quant](docs/fp8_quant/README.md) |
+| `mxfp8_group_quant` | `mxfp8_group_quant(x) -> (q, scale)` | MXFP8（1×32 block，E8M0 scale）量化 | [docs/fp8_quant](docs/fp8_quant/README.md) |
+| `mxfp8_dequantize` | `mxfp8_dequantize(q, scale, out_dtype=None) -> y` | MXFP8 反量化（scale=255 → NaN） | [docs/fp8_quant](docs/fp8_quant/README.md) |
+| `fused_qk_gemma_rmsnorm_rope_gate` | `fused_qk_gemma_rmsnorm_rope_gate(q_gate, k, q_weight, k_weight, cos_sin_cache, positions, eps, num_q_heads, num_kv_heads, head_dim, rotary_dim, has_gate=True, mrope_axis_map=None) -> (q_out, k_out, gate_out)` | QK GemmaRMSNorm + partial M-RoPE + output gate 融合 | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
+| `fused_hc_mix` | `fused_hc_mix(x, norm_weight, w_down, w_up, hc, eps=1e-6) -> (normed, mixed)` | mHC 边界融合（grouped GemmaRMSNorm + `hc_mix`） | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
+| `rope_norm_store_kv` | `rope_norm_store_kv(q, k, v, cos, sin, k_cache, v_cache, block_ids, offsets, q_weight=None, k_weight=None, eps=1e-6, qk_norm_policy=0, k_scale=1.0, v_scale=1.0) -> (q_out, k_out)` | RoPE + 可选 QK RMSNorm + paged KV cache 写入（支持 fp8 cache） | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
+| `fused_qkvzba_split_reshape_cat` | `fused_qkvzba_split_reshape_cat(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v) -> (mixed_qkv, z, b, a)` | GDN `in_proj` 交错布局切分/reshape/cat | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
+| `fused_sampler` | `fused_sampler(logits, penalty_mask=None, repetition_penalty=0.0, temperature=1.0, topk=0, topp=0.0, gumbel_noise=None, seed=0) -> ids` | 融合采样（repetition penalty → temperature → top-k → top-p → Gumbel-max / argmax） | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
 | `moe_sum_reduce` | `moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens) -> out` | top-k 加权 unpermute 归约回 token 顺序 | [docs/moe_sum_reduce](docs/moe_sum_reduce/README.md) |
 | `moe_topk_sum` | `moe_topk_sum(x, weights) -> out` | 沿 top-k 维加权求和 | [docs/moe_topk_sum](docs/moe_topk_sum/README.md) |
 | `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal/non-causal attention prefill（padded/ragged） | [docs/attention_prefill](docs/attention_prefill/README.md) |
@@ -114,7 +154,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 python -m pytest -q
 ```
 
-共 5175 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
+共 7359 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
 
 ## 目录结构
 

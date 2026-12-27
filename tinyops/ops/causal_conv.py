@@ -29,6 +29,7 @@ def causal_conv(
     split_sizes: Sequence[int],
     activation: str = "silu",
     *,
+    dilation: int = 1,
     cu_seqlens: Optional[torch.Tensor] = None,
     stream: Optional[torch.cuda.Stream] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -36,11 +37,11 @@ def causal_conv(
 
     Computes, for ``t >= 0`` and out-of-range positions treated as zero::
 
-        out[b, t, c] = act(sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l, c])
+        out[b, t, c] = act(sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l*dilation, c])
 
-    which is equivalent to ``F.conv1d(x.transpose(1, 2), weight, padding=K-1,
-    groups=C)[:, :, :S].transpose(1, 2)`` followed by ``act``. The last
-    dimension is split into 3 contiguous tensors of widths ``split_sizes``
+    which is equivalent to ``F.conv1d(x.transpose(1, 2), weight, padding=(K-1)*dilation,
+    dilation=dilation, groups=C)[:, :, :S].transpose(1, 2)`` followed by ``act``. The
+    last dimension is split into 3 contiguous tensors of widths ``split_sizes``
     (``(key_dim, key_dim, value_dim)`` for Qwen3.5's GatedDeltaNet).
 
     Two input layouts are supported:
@@ -67,6 +68,9 @@ def causal_conv(
     activation : str
         Activation applied after the convolution: ``"silu"``, ``"gelu"`` or
         ``"gelu_tanh"``.
+    dilation : int
+        Convolution dilation (>= 1, default 1). Qwen4 PLE short conv uses
+        ``kernel=4, dilation=3``.
     cu_seqlens : torch.Tensor, optional
         Ragged int32/int64 ``(batch + 1,)`` cumulative token offsets on the same
         device as ``x``. When provided ``x`` must be 2-D ``(total_tokens, channels)``.
@@ -91,6 +95,7 @@ def causal_conv(
             list(split_sizes),
             activation,
             cu_seqlens,
+            int(dilation),
         )
     )
 
@@ -102,6 +107,7 @@ def causal_conv_decode(
     split_sizes: Sequence[int],
     activation: str = "silu",
     *,
+    dilation: int = 1,
     state_indices: Optional[torch.Tensor] = None,
     stream: Optional[torch.cuda.Stream] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -109,12 +115,12 @@ def causal_conv_decode(
 
     For each batch row ``b`` (state slot ``s = state_indices[b]`` or ``b``)::
 
-        out[b, c] = act(sum_{j=0}^{K-2} weight[c, 0, j] * conv_state[s, c, j]
+        out[b, c] = act(sum_{j=0}^{K-2} weight[c, 0, j] * conv_state[s, c, j*dilation]
                         + weight[c, 0, K-1] * x[b, c])
-        conv_state[s, c, 0..K-3] = conv_state[s, c, 1..K-2]
-        conv_state[s, c, K-2]   = x[b, c]
+        conv_state[s, c, 0..L-2] = conv_state[s, c, 1..L-1]
+        conv_state[s, c, L-1]    = x[b, c]        # L = (K - 1) * dilation
 
-    ``conv_state`` holds the last ``K - 1`` inputs per channel in chronological
+    ``conv_state`` holds the last ``L`` inputs per channel in chronological
     order (oldest first), so feeding a sequence token by token from a zero state
     reproduces the full :func:`causal_conv` prefill output. The last dimension is
     split into 3 contiguous tensors of widths ``split_sizes``.
@@ -126,8 +132,8 @@ def causal_conv_decode(
         ``(batch, 1, channels)`` on CPU or CUDA with dtype float32, float16 or
         bfloat16.
     conv_state : torch.Tensor
-        Contiguous ``(num_slots, channels, kernel - 1)`` tensor, same dtype and
-        device as ``x``. Updated in place with the new history.
+        Contiguous ``(num_slots, channels, (kernel - 1) * dilation)`` tensor,
+        same dtype and device as ``x``. Updated in place with the new history.
     weight : torch.Tensor
         Contiguous depthwise weight of shape ``(channels, 1, kernel)``, same
         dtype and device as ``x``.
@@ -136,6 +142,9 @@ def causal_conv_decode(
     activation : str
         Activation applied after the convolution: ``"silu"``, ``"gelu"`` or
         ``"gelu_tanh"``.
+    dilation : int
+        Convolution dilation (>= 1, default 1). Qwen4 PLE short conv uses
+        ``kernel=4, dilation=3`` (state length 9).
     state_indices : torch.Tensor, optional
         Int32/int64 ``(batch,)`` state pool indices on the same device as ``x``
         (values in ``[0, num_slots)``). When omitted, batch row ``b`` uses slot
@@ -163,5 +172,6 @@ def causal_conv_decode(
             list(split_sizes),
             activation,
             state_indices,
+            int(dilation),
         )
     )

@@ -14,11 +14,44 @@ from .cu_seqlens_from_grid import cu_seqlens_from_grid
 from .deepstack_add import deepstack_add
 from .embedding import embedding
 from .flow_update import flow_update
+from .fp8 import (
+    fp8_scaled_mm,
+    mxfp8_dequantize,
+    mxfp8_group_quant,
+    per_token_group_quant_fp8,
+)
+from .fused_hc_head import fused_hc_head
+from .fused_qwen4 import (
+    fused_hc_mix,
+    fused_qk_gemma_rmsnorm_rope_gate,
+    fused_qkvzba_split_reshape_cat,
+    fused_sampler,
+    rope_norm_store_kv,
+)
+from .qsa import (
+    dequant_compressed_kv_fp4,
+    expand_qsa_block_indices,
+    fake_quant_compressed_kv,
+    gather_qsa_compressed_keys,
+    pack_qsa_prefill_kv,
+    qsa_index_k_compress_store,
+    qsa_index_q_norm_rope_store,
+    qsa_mqa_logits,
+    qsa_mqa_logits_decode,
+    qsa_mqa_logits_relative,
+    qsa_topk,
+    quantize_compressed_kv_fp4,
+    sparse_gqa_decode,
+    sparse_gqa_prefill,
+)
 from .gated_activation import gated_activation
 from .gated_residual import gated_residual
 from .gelu import gelu
 from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
+from .grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
+from .hc_combine import hc_combine, hc_combine_norm
+from .hc_mix import hc_mix
 from .gemma_rmsnorm_quant import add_gemma_rmsnorm_quant, gemma_rmsnorm_quant
 from .l2_norm import l2_norm
 from .layernorm import layernorm
@@ -29,13 +62,18 @@ from .linear_w8a8 import linear_w8a8
 from .masked_embedding_lookup import masked_embedding_lookup
 from .masked_scatter import masked_scatter
 from .moe import (
+    fused_experts,
     grouped_gemm,
     grouped_gemm_w4a8,
+    grouped_gemm_w4a16,
     grouped_gemm_w8a8,
     moe_align_block_size,
+    moe_fused_gate,
     moe_permute,
+    moe_permute_quant,
     moe_sum_reduce,
     moe_topk_sum,
+    router_gemv,
     shared_expert_gate,
     topk_softmax,
 )
@@ -43,6 +81,10 @@ from .mrope_cos_sin import mrope_cos_sin
 from .pack_rows import pack_rows, unpad
 from .paged_kv_write import paged_kv_write
 from .patch_embed import patch_embed
+from .qwen4_ngram_hash import qwen4_ngram_hash
+from .qwen4_gate import qwen4_gate_reduce, qwen4_gate_value
+from .ngram_embedding_gather import ngram_embedding_gather
+from .short_conv import short_conv_state, short_conv_varlen, short_conv_verify
 from .quantize import (
     dequantize,
     quantize_per_channel,
@@ -76,12 +118,40 @@ __all__ = [
     "deepstack_add",
     "embedding",
     "flow_update",
+    "fp8_scaled_mm",
+    "mxfp8_dequantize",
+    "mxfp8_group_quant",
+    "per_token_group_quant_fp8",
+    "fused_hc_head",
+    "fused_hc_mix",
+    "fused_qk_gemma_rmsnorm_rope_gate",
+    "fused_qkvzba_split_reshape_cat",
+    "fused_sampler",
+    "rope_norm_store_kv",
+    "dequant_compressed_kv_fp4",
+    "expand_qsa_block_indices",
+    "fake_quant_compressed_kv",
+    "gather_qsa_compressed_keys",
+    "pack_qsa_prefill_kv",
+    "qsa_index_k_compress_store",
+    "qsa_index_q_norm_rope_store",
+    "qsa_mqa_logits",
+    "qsa_mqa_logits_decode",
+    "qsa_mqa_logits_relative",
+    "qsa_topk",
+    "quantize_compressed_kv_fp4",
+    "sparse_gqa_decode",
+    "sparse_gqa_prefill",
     "gated_activation",
     "gated_residual",
     "gelu",
     "gelu_tanh",
     "gemma_rmsnorm",
     "gemma_rmsnorm_quant",
+    "grouped_gemma_rmsnorm",
+    "hc_combine",
+    "hc_combine_norm",
+    "hc_mix",
     "l2_norm",
     "layernorm",
     "linear",
@@ -96,7 +166,12 @@ __all__ = [
     "moe_topk_sum",
     "grouped_gemm",
     "grouped_gemm_w4a8",
+    "grouped_gemm_w4a16",
     "grouped_gemm_w8a8",
+    "moe_fused_gate",
+    "moe_permute_quant",
+    "router_gemv",
+    "fused_experts",
     "mrope_cos_sin",
     "pack_rows",
     "shared_expert_gate",
@@ -104,6 +179,13 @@ __all__ = [
     "pack_int4",
     "paged_kv_write",
     "patch_embed",
+    "qwen4_ngram_hash",
+    "qwen4_gate_value",
+    "qwen4_gate_reduce",
+    "ngram_embedding_gather",
+    "short_conv_state",
+    "short_conv_varlen",
+    "short_conv_verify",
     "dequantize",
     "quantize_awq_weight",
     "quantize_per_channel",

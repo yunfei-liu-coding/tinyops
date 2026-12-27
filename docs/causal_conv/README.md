@@ -2,16 +2,16 @@
 
 ## 算子定义
 
-token-major 布局下的 depthwise 因果 Conv1d + 激活 + 3 路切分（Qwen3.5 GDN 前置 conv）：
+token-major 布局下的 depthwise 因果 Conv1d + 激活 + 3 路切分（Qwen3.5 GDN 前置 conv；`dilation > 1` 用于 Qwen4 PLE short conv）：
 
 ```
-out[b, t, c] = act( sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l, c] )
+out[b, t, c] = act( sum_{l=0}^{K-1} weight[c, 0, K-1-l] * x[b, t-l*d, c] )
 ```
 
-其中 `t - l < 0` 的位置按 0 处理（左 padding `K - 1`，输出截断到 `seq`），等价于：
+其中 `d = dilation`（默认 `1`），`t - l*d < 0` 的位置按 0 处理（左 padding `(K - 1) * d`，输出截断到 `seq`），等价于：
 
 ```python
-y = F.conv1d(x.transpose(1, 2), weight, padding=K - 1, groups=C)[:, :, :S].transpose(1, 2)
+y = F.conv1d(x.transpose(1, 2), weight, padding=(K - 1) * d, dilation=d, groups=C)[:, :, :S].transpose(1, 2)
 y = act(y)
 q, k, v = torch.split(y, split_sizes, dim=-1)
 ```
@@ -28,6 +28,7 @@ q, k, v = torch.split(y, split_sizes, dim=-1)
 - 输入 `weight`：contiguous depthwise 权重 `(channels, 1, kernel)`（与 `nn.Conv1d(groups=channels, bias=False)` 布局一致）
 - 输入 `split_sizes`：长度为 3 的非负整数 `(key_dim, key_dim, value_dim)`，和为 `channels`
 - 输入 `activation`：`silu`（默认）/ `gelu` / `gelu_tanh`
+- 输入 `dilation`：正整数（默认 `1`；Qwen4 PLE short conv 使用 `kernel=4, dilation=3`）
 - 输出：3 个新分配的 contiguous 张量，dtype / device 与 `x` 相同
 - 精度：卷积累加与激活在 fp32 下计算，最后一次性舍入回输入 dtype
 
@@ -35,14 +36,14 @@ q, k, v = torch.split(y, split_sizes, dim=-1)
 
 - C++/CUDA 实现：[csrc/ops/causal_conv.cu](../../csrc/ops/causal_conv.cu)（padded / ragged / decode 共用同一文件）
 - 共享激活函数头文件：[csrc/include/tinyops/activation.h](../../csrc/include/tinyops/activation.h)（`ActFloat<kAct>`）
-- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation, Tensor? cu_seqlens=None) -> Tensor[]`
-- Python 封装：[tinyops/ops/causal_conv.py](../../tinyops/ops/causal_conv.py)，对外暴露 `tinyops.causal_conv(x, weight, split_sizes, activation="silu", *, cu_seqlens=None, stream=None) -> (q, k, v)`
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.causal_conv(Tensor x, Tensor weight, int[] split_sizes, str activation, Tensor? cu_seqlens=None, int dilation=1) -> Tensor[]`
+- Python 封装：[tinyops/ops/causal_conv.py](../../tinyops/ops/causal_conv.py)，对外暴露 `tinyops.causal_conv(x, weight, split_sizes, activation="silu", *, cu_seqlens=None, dilation=1, stream=None) -> (q, k, v)`
 
 ## 设计思路
 
-- **校验**：`x` 为 3-D `(B, S, C)`（padded）或 2-D `(T, C)`（ragged）且 `C > 0`；`weight` 为 3-D `(C, 1, K)`、`K > 0`、通道数与 `x` 一致、groups 维为 1；`x` / `weight` 同设备、同 dtype、均 contiguous；`split_sizes` 长度为 3、非负且和为 `C`；`activation ∈ {silu, gelu, gelu_tanh}`；ragged 时 `cu_seqlens` 为同设备 contiguous int32/int64 1-D 且长度 ≥ 2；`rows == 0` 时直接返回空输出。
+- **校验**：`x` 为 3-D `(B, S, C)`（padded）或 2-D `(T, C)`（ragged）且 `C > 0`；`weight` 为 3-D `(C, 1, K)`、`K > 0`、通道数与 `x` 一致、groups 维为 1；`x` / `weight` 同设备、同 dtype、均 contiguous；`split_sizes` 长度为 3、非负且和为 `C`；`activation ∈ {silu, gelu, gelu_tanh}`；`dilation > 0`；ragged 时 `cu_seqlens` 为同设备 contiguous int32/int64 1-D 且长度 ≥ 2；`rows == 0` 时直接返回空输出。
 - **CUDA Kernel**：一个 block 处理一个 token 行（grid-stride 覆盖全部行，上限 65535），线程在 channel 维上 stride：
-  - 每个 `(row, c)` 沿时间维累加 `K` 个 tap（`x_row[c - l * C]`，连续 channel 线程合并访存），在 fp32 下累加后应用激活；
+  - 每个 `(row, c)` 沿时间维累加 `K` 个 tap（`x_row[c - l * dilation * C]`，`t - l * dilation < 0` 时按 0 处理，连续 channel 线程合并访存），在 fp32 下累加后应用激活；
   - 根据 channel 所属 split 区间直接写入对应输出张量的连续位置（3 个输出均为 contiguous，下游可直接 reshape/GEMM）；
   - ragged 路径每个 block 对 `cu_seqlens` 做一次设备端二分查找定位所属序列 `b`（`cu[b] <= row < cu[b+1]`）并得到段内偏移 `t = row - cu[b]`，无需 host 同步；
   - block 大小按 `channels` 自适应 `{32, 64, 128, 256}`；使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步，兼容 CUDA Graph。
@@ -59,6 +60,15 @@ q, k, v = torch.split(y, split_sizes, dim=-1)
 - 空 batch / 空 seq、零宽 split、非连续 `x` / `weight`、各类非法输入（维度、通道数、groups、kernel=0、split 长度/负值/求和不匹配、非法 activation、dtype/device 不一致）
 - `torch.ops.tinyops.causal_conv` 命名空间直调
 - CUDA Graph capture / 多次 replay、非默认 CUDA stream
+
+[tests/test_causal_conv_dilation.py](../../tests/test_causal_conv_dilation.py) 覆盖 dilation 扩展（padded / ragged / decode 一致性）：
+
+- `2 device × 3 dtype × 6 组 (x_shape, split_sizes, kernel, dilation)`（含 `(4,3)`、`(3,2)`、`(2,4)`、`(4,1)`）padded 路径与 `F.conv1d(dilation=d, padding=(K-1)*d)` 参考对比
+- `2 device × 3 dtype × 3 activation` 组合
+- `2 device × 3 dtype × 5 组 (kernel, dilation)`（`(4,3)`、`(3,2)`、`(4,1)`、`(2,4)`、`(5,3)`）逐 token `causal_conv_decode(dilation=d)` 与 `causal_conv(dilation=d)` prefill 输出一致
+- `2 device × 3 dtype × 2 组` ragged 分段（段边界重置历史、dilation 跨段不串扰）
+- `2 device × 3 dtype × 3 组` decode `state_indices` state pool（未使用槽位不变、state 原地左移）
+- 校验（`dilation <= 0`、decode state 长度不等于 `(K-1)*dilation`）、CUDA Graph capture/replay（padded 与 decode）、非默认 stream、`tests/test_stream_arg.py` 显式 `stream=` 用例
 
 [tests/test_causal_conv_ragged_decode.py](../../tests/test_causal_conv_ragged_decode.py) 覆盖 ragged 路径（decode 部分见 `causal_conv_decode` 文档）：
 

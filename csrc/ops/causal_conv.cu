@@ -61,7 +61,7 @@ inline int64_t ReadHostIndex(const void* p, bool is64, int64_t i) {
 template <typename scalar_t, int kAct>
 void CausalConvCpu(const scalar_t* x, const scalar_t* weight, scalar_t* out0, scalar_t* out1,
                    scalar_t* out2, int64_t batch, int64_t seq, int64_t channels, int64_t kernel,
-                   int64_t s0, int64_t s1, int64_t s2) {
+                   int64_t dilation, int64_t s0, int64_t s1, int64_t s2) {
   for (int64_t b = 0; b < batch; ++b) {
     for (int64_t t = 0; t < seq; ++t) {
       const int64_t row = b * seq + t;
@@ -70,11 +70,11 @@ void CausalConvCpu(const scalar_t* x, const scalar_t* weight, scalar_t* out0, sc
         const scalar_t* wc = weight + c * kernel;
         float acc = 0.0f;
         for (int64_t l = 0; l < kernel; ++l) {
-          const int64_t src_t = t - l;
+          const int64_t src_t = t - l * dilation;
           if (src_t < 0) {
             break;
           }
-          const float xv = static_cast<float>(x_row[c - l * channels]);
+          const float xv = static_cast<float>(x_row[c - l * dilation * channels]);
           const float wv = static_cast<float>(wc[kernel - 1 - l]);
           acc += wv * xv;
         }
@@ -97,7 +97,8 @@ void CausalConvCpu(const scalar_t* x, const scalar_t* weight, scalar_t* out0, sc
 template <typename scalar_t, int kAct>
 void CausalConvRaggedCpu(const scalar_t* x, const scalar_t* weight, const void* cu, bool cu_is64,
                          scalar_t* out0, scalar_t* out1, scalar_t* out2, int64_t num_seqs,
-                         int64_t channels, int64_t kernel, int64_t s0, int64_t s1, int64_t s2) {
+                         int64_t channels, int64_t kernel, int64_t dilation, int64_t s0, int64_t s1,
+                         int64_t s2) {
   for (int64_t b = 0; b < num_seqs; ++b) {
     const int64_t start = ReadHostIndex(cu, cu_is64, b);
     const int64_t end = ReadHostIndex(cu, cu_is64, b + 1);
@@ -108,11 +109,11 @@ void CausalConvRaggedCpu(const scalar_t* x, const scalar_t* weight, const void* 
         const scalar_t* wc = weight + c * kernel;
         float acc = 0.0f;
         for (int64_t l = 0; l < kernel; ++l) {
-          const int64_t src_t = t - l;
+          const int64_t src_t = t - l * dilation;
           if (src_t < 0) {
             break;
           }
-          const float xv = static_cast<float>(x_row[c - l * channels]);
+          const float xv = static_cast<float>(x_row[c - l * dilation * channels]);
           const float wv = static_cast<float>(wc[kernel - 1 - l]);
           acc += wv * xv;
         }
@@ -137,8 +138,8 @@ __global__ void CausalConvKernel(const scalar_t* __restrict__ x,
                                  const scalar_t* __restrict__ weight,
                                  scalar_t* __restrict__ out0, scalar_t* __restrict__ out1,
                                  scalar_t* __restrict__ out2, int64_t rows, int64_t seq,
-                                 int64_t channels, int64_t kernel, int64_t s0, int64_t s1,
-                                 int64_t s2) {
+                                 int64_t channels, int64_t kernel, int64_t dilation, int64_t s0,
+                                 int64_t s1, int64_t s2) {
   const int tid = threadIdx.x;
   for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
     const int64_t t = row % seq;
@@ -147,11 +148,11 @@ __global__ void CausalConvKernel(const scalar_t* __restrict__ x,
       const scalar_t* wc = weight + c * kernel;
       float acc = 0.0f;
       for (int64_t l = 0; l < kernel; ++l) {
-        const int64_t src_t = t - l;
+        const int64_t src_t = t - l * dilation;
         if (src_t < 0) {
           break;
         }
-        const float xv = static_cast<float>(x_row[c - l * channels]);
+        const float xv = static_cast<float>(x_row[c - l * dilation * channels]);
         const float wv = static_cast<float>(wc[kernel - 1 - l]);
         acc += wv * xv;
       }
@@ -177,8 +178,8 @@ __global__ void CausalConvRaggedKernel(const scalar_t* __restrict__ x,
                                        const void* __restrict__ cu, bool cu_is64,
                                        int64_t num_seqs, scalar_t* __restrict__ out0,
                                        scalar_t* __restrict__ out1, scalar_t* __restrict__ out2,
-                                       int64_t rows, int64_t channels, int64_t kernel, int64_t s0,
-                                       int64_t s1, int64_t s2) {
+                                       int64_t rows, int64_t channels, int64_t kernel,
+                                       int64_t dilation, int64_t s0, int64_t s1, int64_t s2) {
   const int tid = threadIdx.x;
   for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
     // Find the sequence b with cu[b] <= row < cu[b + 1].
@@ -201,11 +202,11 @@ __global__ void CausalConvRaggedKernel(const scalar_t* __restrict__ x,
       const scalar_t* wc = weight + c * kernel;
       float acc = 0.0f;
       for (int64_t l = 0; l < kernel; ++l) {
-        const int64_t src_t = t - l;
+        const int64_t src_t = t - l * dilation;
         if (src_t < 0) {
           break;
         }
-        const float xv = static_cast<float>(x_row[c - l * channels]);
+        const float xv = static_cast<float>(x_row[c - l * dilation * channels]);
         const float wv = static_cast<float>(wc[kernel - 1 - l]);
         acc += wv * xv;
       }
@@ -224,22 +225,22 @@ __global__ void CausalConvRaggedKernel(const scalar_t* __restrict__ x,
 template <typename scalar_t, int kAct>
 void LaunchCausalConvActCuda(const scalar_t* x, const scalar_t* weight, scalar_t* out0,
                              scalar_t* out1, scalar_t* out2, int64_t rows, int64_t seq,
-                             int64_t channels, int64_t kernel, int64_t s0, int64_t s1, int64_t s2,
-                             cudaStream_t stream) {
+                             int64_t channels, int64_t kernel, int64_t dilation, int64_t s0,
+                             int64_t s1, int64_t s2, cudaStream_t stream) {
   constexpr int64_t kMaxBlocks = 65535;
   const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
   if (channels <= 32) {
     CausalConvKernel<scalar_t, kAct, 32><<<blocks, 32, 0, stream>>>(
-        x, weight, out0, out1, out2, rows, seq, channels, kernel, s0, s1, s2);
+        x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   } else if (channels <= 64) {
     CausalConvKernel<scalar_t, kAct, 64><<<blocks, 64, 0, stream>>>(
-        x, weight, out0, out1, out2, rows, seq, channels, kernel, s0, s1, s2);
+        x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   } else if (channels <= 128) {
     CausalConvKernel<scalar_t, kAct, 128><<<blocks, 128, 0, stream>>>(
-        x, weight, out0, out1, out2, rows, seq, channels, kernel, s0, s1, s2);
+        x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   } else {
     CausalConvKernel<scalar_t, kAct, 256><<<blocks, 256, 0, stream>>>(
-        x, weight, out0, out1, out2, rows, seq, channels, kernel, s0, s1, s2);
+        x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   }
 }
 
@@ -247,43 +248,48 @@ template <typename scalar_t, int kAct>
 void LaunchCausalConvRaggedActCuda(const scalar_t* x, const scalar_t* weight, const void* cu,
                                    bool cu_is64, int64_t num_seqs, scalar_t* out0,
                                    scalar_t* out1, scalar_t* out2, int64_t rows, int64_t channels,
-                                   int64_t kernel, int64_t s0, int64_t s1, int64_t s2,
-                                   cudaStream_t stream) {
+                                   int64_t kernel, int64_t dilation, int64_t s0, int64_t s1,
+                                   int64_t s2, cudaStream_t stream) {
   constexpr int64_t kMaxBlocks = 65535;
   const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
   if (channels <= 32) {
     CausalConvRaggedKernel<scalar_t, kAct, 32><<<blocks, 32, 0, stream>>>(
-        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, s0, s1, s2);
+        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, dilation, s0,
+        s1, s2);
   } else if (channels <= 64) {
     CausalConvRaggedKernel<scalar_t, kAct, 64><<<blocks, 64, 0, stream>>>(
-        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, s0, s1, s2);
+        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, dilation, s0,
+        s1, s2);
   } else if (channels <= 128) {
     CausalConvRaggedKernel<scalar_t, kAct, 128><<<blocks, 128, 0, stream>>>(
-        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, s0, s1, s2);
+        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, dilation, s0,
+        s1, s2);
   } else {
     CausalConvRaggedKernel<scalar_t, kAct, 256><<<blocks, 256, 0, stream>>>(
-        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, s0, s1, s2);
+        x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, dilation, s0,
+        s1, s2);
   }
 }
 
 template <typename scalar_t>
 void DispatchCausalConvCuda(const scalar_t* x, const scalar_t* weight, scalar_t* out0,
                             scalar_t* out1, scalar_t* out2, int64_t rows, int64_t seq,
-                            int64_t channels, int64_t kernel, int64_t s0, int64_t s1, int64_t s2,
-                            int act, cudaStream_t stream) {
+                            int64_t channels, int64_t kernel, int64_t dilation, int64_t s0,
+                            int64_t s1, int64_t s2, int act, cudaStream_t stream) {
   if constexpr (!std::is_same_v<scalar_t, double>) {
     switch (act) {
       case kActSilu:
         LaunchCausalConvActCuda<scalar_t, kActSilu>(x, weight, out0, out1, out2, rows, seq,
-                                                    channels, kernel, s0, s1, s2, stream);
+                                                    channels, kernel, dilation, s0, s1, s2, stream);
         break;
       case kActGelu:
         LaunchCausalConvActCuda<scalar_t, kActGelu>(x, weight, out0, out1, out2, rows, seq,
-                                                    channels, kernel, s0, s1, s2, stream);
+                                                    channels, kernel, dilation, s0, s1, s2, stream);
         break;
       default:
         LaunchCausalConvActCuda<scalar_t, kActGeluTanh>(x, weight, out0, out1, out2, rows, seq,
-                                                        channels, kernel, s0, s1, s2, stream);
+                                                        channels, kernel, dilation, s0, s1, s2,
+                                                        stream);
         break;
     }
   }
@@ -293,24 +299,24 @@ template <typename scalar_t>
 void DispatchCausalConvRaggedCuda(const scalar_t* x, const scalar_t* weight, const void* cu,
                                   bool cu_is64, int64_t num_seqs, scalar_t* out0,
                                   scalar_t* out1, scalar_t* out2, int64_t rows, int64_t channels,
-                                  int64_t kernel, int64_t s0, int64_t s1, int64_t s2, int act,
-                                  cudaStream_t stream) {
+                                  int64_t kernel, int64_t dilation, int64_t s0, int64_t s1,
+                                  int64_t s2, int act, cudaStream_t stream) {
   if constexpr (!std::is_same_v<scalar_t, double>) {
     switch (act) {
       case kActSilu:
         LaunchCausalConvRaggedActCuda<scalar_t, kActSilu>(
-            x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, s0, s1,
-            s2, stream);
+            x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, dilation,
+            s0, s1, s2, stream);
         break;
       case kActGelu:
         LaunchCausalConvRaggedActCuda<scalar_t, kActGelu>(
-            x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, s0, s1,
-            s2, stream);
+            x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, dilation,
+            s0, s1, s2, stream);
         break;
       default:
         LaunchCausalConvRaggedActCuda<scalar_t, kActGeluTanh>(
-            x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, s0, s1,
-            s2, stream);
+            x, weight, cu, cu_is64, num_seqs, out0, out1, out2, rows, channels, kernel, dilation,
+            s0, s1, s2, stream);
         break;
     }
   }
@@ -319,20 +325,20 @@ void DispatchCausalConvRaggedCuda(const scalar_t* x, const scalar_t* weight, con
 template <typename scalar_t>
 void DispatchCausalConvCpu(const scalar_t* x, const scalar_t* weight, scalar_t* out0,
                            scalar_t* out1, scalar_t* out2, int64_t batch, int64_t seq,
-                           int64_t channels, int64_t kernel, int64_t s0, int64_t s1, int64_t s2,
-                           int act) {
+                           int64_t channels, int64_t kernel, int64_t dilation, int64_t s0,
+                           int64_t s1, int64_t s2, int act) {
   switch (act) {
     case kActSilu:
       CausalConvCpu<scalar_t, kActSilu>(x, weight, out0, out1, out2, batch, seq, channels, kernel,
-                                        s0, s1, s2);
+                                        dilation, s0, s1, s2);
       break;
     case kActGelu:
       CausalConvCpu<scalar_t, kActGelu>(x, weight, out0, out1, out2, batch, seq, channels, kernel,
-                                        s0, s1, s2);
+                                        dilation, s0, s1, s2);
       break;
     default:
       CausalConvCpu<scalar_t, kActGeluTanh>(x, weight, out0, out1, out2, batch, seq, channels,
-                                            kernel, s0, s1, s2);
+                                            kernel, dilation, s0, s1, s2);
       break;
   }
 }
@@ -340,20 +346,20 @@ void DispatchCausalConvCpu(const scalar_t* x, const scalar_t* weight, scalar_t* 
 template <typename scalar_t>
 void DispatchCausalConvRaggedCpu(const scalar_t* x, const scalar_t* weight, const void* cu,
                                  bool cu_is64, scalar_t* out0, scalar_t* out1, scalar_t* out2,
-                                 int64_t num_seqs, int64_t channels, int64_t kernel, int64_t s0,
-                                 int64_t s1, int64_t s2, int act) {
+                                 int64_t num_seqs, int64_t channels, int64_t kernel,
+                                 int64_t dilation, int64_t s0, int64_t s1, int64_t s2, int act) {
   switch (act) {
     case kActSilu:
       CausalConvRaggedCpu<scalar_t, kActSilu>(x, weight, cu, cu_is64, out0, out1, out2, num_seqs,
-                                              channels, kernel, s0, s1, s2);
+                                              channels, kernel, dilation, s0, s1, s2);
       break;
     case kActGelu:
       CausalConvRaggedCpu<scalar_t, kActGelu>(x, weight, cu, cu_is64, out0, out1, out2, num_seqs,
-                                              channels, kernel, s0, s1, s2);
+                                              channels, kernel, dilation, s0, s1, s2);
       break;
     default:
       CausalConvRaggedCpu<scalar_t, kActGeluTanh>(x, weight, cu, cu_is64, out0, out1, out2,
-                                                  num_seqs, channels, kernel, s0, s1, s2);
+                                                  num_seqs, channels, kernel, dilation, s0, s1, s2);
       break;
   }
 }
@@ -365,9 +371,9 @@ template <typename scalar_t, int kAct>
 void CausalConvDecodeCpu(const scalar_t* x, scalar_t* state, const scalar_t* weight,
                          const void* state_indices, bool idx_is64, bool has_idx,
                          scalar_t* out0, scalar_t* out1, scalar_t* out2, int64_t batch,
-                         int64_t channels, int64_t kernel, int64_t num_slots, int64_t s0,
-                         int64_t s1, int64_t s2) {
-  const int64_t state_len = kernel - 1;
+                         int64_t channels, int64_t kernel, int64_t dilation, int64_t num_slots,
+                         int64_t s0, int64_t s1, int64_t s2) {
+  const int64_t state_len = (kernel - 1) * dilation;
   for (int64_t b = 0; b < batch; ++b) {
     const int64_t slot = has_idx ? ReadHostIndex(state_indices, idx_is64, b) : b;
     TORCH_CHECK(slot >= 0 && slot < num_slots, "tinyops.causal_conv_decode: state index ", slot,
@@ -377,8 +383,8 @@ void CausalConvDecodeCpu(const scalar_t* x, scalar_t* state, const scalar_t* wei
       const scalar_t* wc = weight + c * kernel;
       float acc = 0.0f;
       scalar_t* st = state_len > 0 ? state + (slot * channels + c) * state_len : nullptr;
-      for (int64_t j = 0; j < state_len; ++j) {
-        acc += static_cast<float>(wc[j]) * static_cast<float>(st[j]);
+      for (int64_t l = 0; l < kernel - 1; ++l) {
+        acc += static_cast<float>(wc[l]) * static_cast<float>(st[l * dilation]);
       }
       acc += static_cast<float>(wc[kernel - 1]) * static_cast<float>(x_row[c]);
       const scalar_t val = static_cast<scalar_t>(ActFloat<kAct>(acc));
@@ -409,10 +415,10 @@ __global__ void CausalConvDecodeKernel(const scalar_t* __restrict__ x,
                                        const void* __restrict__ state_indices, bool idx_is64,
                                        scalar_t* __restrict__ out0, scalar_t* __restrict__ out1,
                                        scalar_t* __restrict__ out2, int64_t batch,
-                                       int64_t channels, int64_t kernel, int64_t s0, int64_t s1,
-                                       int64_t s2) {
+                                       int64_t channels, int64_t kernel, int64_t dilation,
+                                       int64_t s0, int64_t s1, int64_t s2) {
   const int tid = threadIdx.x;
-  const int64_t state_len = kernel - 1;
+  const int64_t state_len = (kernel - 1) * dilation;
   for (int64_t b = blockIdx.x; b < batch; b += gridDim.x) {
     const int64_t slot =
         (state_indices != nullptr) ? LoadDeviceIndex(state_indices, idx_is64, b) : b;
@@ -421,8 +427,8 @@ __global__ void CausalConvDecodeKernel(const scalar_t* __restrict__ x,
       const scalar_t* wc = weight + c * kernel;
       float acc = 0.0f;
       scalar_t* st = state_len > 0 ? state + (slot * channels + c) * state_len : nullptr;
-      for (int64_t j = 0; j < state_len; ++j) {
-        acc += static_cast<float>(wc[j]) * static_cast<float>(st[j]);
+      for (int64_t l = 0; l < kernel - 1; ++l) {
+        acc += static_cast<float>(wc[l]) * static_cast<float>(st[l * dilation]);
       }
       const scalar_t xv = x_row[c];
       acc += static_cast<float>(wc[kernel - 1]) * static_cast<float>(xv);
@@ -448,26 +454,26 @@ template <typename scalar_t, int kAct>
 void LaunchCausalConvDecodeActCuda(const scalar_t* x, scalar_t* state, const scalar_t* weight,
                                    const void* state_indices, bool idx_is64, scalar_t* out0,
                                    scalar_t* out1, scalar_t* out2, int64_t batch, int64_t channels,
-                                   int64_t kernel, int64_t s0, int64_t s1, int64_t s2,
-                                   cudaStream_t stream) {
+                                   int64_t kernel, int64_t dilation, int64_t s0, int64_t s1,
+                                   int64_t s2, cudaStream_t stream) {
   constexpr int64_t kMaxBlocks = 65535;
   const unsigned int blocks = static_cast<unsigned int>(batch < kMaxBlocks ? batch : kMaxBlocks);
   if (channels <= 32) {
     CausalConvDecodeKernel<scalar_t, kAct, 32><<<blocks, 32, 0, stream>>>(
-        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel, s0,
-        s1, s2);
+        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
+        dilation, s0, s1, s2);
   } else if (channels <= 64) {
     CausalConvDecodeKernel<scalar_t, kAct, 64><<<blocks, 64, 0, stream>>>(
-        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel, s0,
-        s1, s2);
+        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
+        dilation, s0, s1, s2);
   } else if (channels <= 128) {
     CausalConvDecodeKernel<scalar_t, kAct, 128><<<blocks, 128, 0, stream>>>(
-        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel, s0,
-        s1, s2);
+        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
+        dilation, s0, s1, s2);
   } else {
     CausalConvDecodeKernel<scalar_t, kAct, 256><<<blocks, 256, 0, stream>>>(
-        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel, s0,
-        s1, s2);
+        x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
+        dilation, s0, s1, s2);
   }
 }
 
@@ -475,24 +481,24 @@ template <typename scalar_t>
 void DispatchCausalConvDecodeCuda(const scalar_t* x, scalar_t* state, const scalar_t* weight,
                                   const void* state_indices, bool idx_is64, scalar_t* out0,
                                   scalar_t* out1, scalar_t* out2, int64_t batch, int64_t channels,
-                                  int64_t kernel, int64_t s0, int64_t s1, int64_t s2, int act,
-                                  cudaStream_t stream) {
+                                  int64_t kernel, int64_t dilation, int64_t s0, int64_t s1,
+                                  int64_t s2, int act, cudaStream_t stream) {
   if constexpr (!std::is_same_v<scalar_t, double>) {
     switch (act) {
       case kActSilu:
         LaunchCausalConvDecodeActCuda<scalar_t, kActSilu>(
             x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
-            s0, s1, s2, stream);
+            dilation, s0, s1, s2, stream);
         break;
       case kActGelu:
         LaunchCausalConvDecodeActCuda<scalar_t, kActGelu>(
             x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
-            s0, s1, s2, stream);
+            dilation, s0, s1, s2, stream);
         break;
       default:
         LaunchCausalConvDecodeActCuda<scalar_t, kActGeluTanh>(
             x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
-            s0, s1, s2, stream);
+            dilation, s0, s1, s2, stream);
         break;
     }
   }
@@ -502,23 +508,23 @@ template <typename scalar_t>
 void DispatchCausalConvDecodeCpu(const scalar_t* x, scalar_t* state, const scalar_t* weight,
                                  const void* state_indices, bool idx_is64, bool has_idx,
                                  scalar_t* out0, scalar_t* out1, scalar_t* out2, int64_t batch,
-                                 int64_t channels, int64_t kernel, int64_t num_slots, int64_t s0,
-                                 int64_t s1, int64_t s2, int act) {
+                                 int64_t channels, int64_t kernel, int64_t dilation,
+                                 int64_t num_slots, int64_t s0, int64_t s1, int64_t s2, int act) {
   switch (act) {
     case kActSilu:
       CausalConvDecodeCpu<scalar_t, kActSilu>(x, state, weight, state_indices, idx_is64, has_idx,
-                                              out0, out1, out2, batch, channels, kernel, num_slots,
-                                              s0, s1, s2);
+                                              out0, out1, out2, batch, channels, kernel, dilation,
+                                              num_slots, s0, s1, s2);
       break;
     case kActGelu:
       CausalConvDecodeCpu<scalar_t, kActGelu>(x, state, weight, state_indices, idx_is64, has_idx,
-                                              out0, out1, out2, batch, channels, kernel, num_slots,
-                                              s0, s1, s2);
+                                              out0, out1, out2, batch, channels, kernel, dilation,
+                                              num_slots, s0, s1, s2);
       break;
     default:
       CausalConvDecodeCpu<scalar_t, kActGeluTanh>(x, state, weight, state_indices, idx_is64,
                                                   has_idx, out0, out1, out2, batch, channels,
-                                                  kernel, num_slots, s0, s1, s2);
+                                                  kernel, dilation, num_slots, s0, s1, s2);
       break;
   }
 }
@@ -557,7 +563,8 @@ void ValidateCausalConvWeight(const torch::Tensor& x, const torch::Tensor& weigh
 std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tensor& weight,
                                       const std::vector<int64_t>& split_sizes,
                                       const std::string& activation,
-                                      const std::optional<torch::Tensor>& cu_seqlens) {
+                                      const std::optional<torch::Tensor>& cu_seqlens,
+                                      int64_t dilation) {
   TORCH_CHECK(x.is_cpu() || x.is_cuda(),
               "tinyops.causal_conv: expected a CPU or CUDA tensor, got device ", x.device());
   TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf ||
@@ -601,6 +608,7 @@ std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tenso
   int64_t s1 = 0;
   int64_t s2 = 0;
   ValidateCausalConvWeight(x, weight, split_sizes, "causal_conv", channels, kernel, s0, s1, s2);
+  TORCH_CHECK(dilation > 0, "tinyops.causal_conv: dilation must be > 0, got ", dilation);
   const int act = ParseCausalConvActivation(activation, "causal_conv");
 
   const auto options = x.options();
@@ -637,7 +645,7 @@ std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tenso
                                             outputs[0].data_ptr<scalar_t>(),
                                             outputs[1].data_ptr<scalar_t>(),
                                             outputs[2].data_ptr<scalar_t>(), rows, channels,
-                                            kernel, s0, s1, s2, act, stream);
+                                            kernel, dilation, s0, s1, s2, act, stream);
                                       });
     } else {
       AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(),
@@ -647,7 +655,7 @@ std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tenso
                                             outputs[0].data_ptr<scalar_t>(),
                                             outputs[1].data_ptr<scalar_t>(),
                                             outputs[2].data_ptr<scalar_t>(), rows, seq, channels,
-                                            kernel, s0, s1, s2, act, stream);
+                                            kernel, dilation, s0, s1, s2, act, stream);
                                       });
     }
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
@@ -675,7 +683,7 @@ std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tenso
                                           cu_ptr, cu_is64, outputs[0].data_ptr<scalar_t>(),
                                           outputs[1].data_ptr<scalar_t>(),
                                           outputs[2].data_ptr<scalar_t>(), batch, channels, kernel,
-                                          s0, s1, s2, act);
+                                          dilation, s0, s1, s2, act);
                                     });
     return outputs;
   }
@@ -687,7 +695,7 @@ std::vector<torch::Tensor> CausalConv(const torch::Tensor& x, const torch::Tenso
                                         outputs[0].data_ptr<scalar_t>(),
                                         outputs[1].data_ptr<scalar_t>(),
                                         outputs[2].data_ptr<scalar_t>(), batch, seq, channels,
-                                        kernel, s0, s1, s2, act);
+                                        kernel, dilation, s0, s1, s2, act);
                                   });
   return outputs;
 }
@@ -697,7 +705,8 @@ std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
                                             const torch::Tensor& weight,
                                             const std::vector<int64_t>& split_sizes,
                                             const std::string& activation,
-                                            const std::optional<torch::Tensor>& state_indices) {
+                                            const std::optional<torch::Tensor>& state_indices,
+                                            int64_t dilation) {
   TORCH_CHECK(x.is_cpu() || x.is_cuda(),
               "tinyops.causal_conv_decode: expected a CPU or CUDA tensor, got device ",
               x.device());
@@ -725,6 +734,7 @@ std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
   int64_t s2 = 0;
   ValidateCausalConvWeight(x, weight, split_sizes, "causal_conv_decode", channels, kernel, s0, s1,
                            s2);
+  TORCH_CHECK(dilation > 0, "tinyops.causal_conv_decode: dilation must be > 0, got ", dilation);
   const int act = ParseCausalConvActivation(activation, "causal_conv_decode");
 
   TORCH_CHECK(conv_state.is_contiguous(),
@@ -734,13 +744,14 @@ std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
   TORCH_CHECK(conv_state.scalar_type() == x.scalar_type(),
               "tinyops.causal_conv_decode: conv_state must have the same dtype as x");
   TORCH_CHECK(conv_state.dim() == 3, "tinyops.causal_conv_decode: conv_state must be 3-D "
-                                     "(num_slots, channels, kernel - 1), got ",
+                                     "(num_slots, channels, (kernel - 1) * dilation), got ",
               conv_state.sizes());
   TORCH_CHECK(conv_state.size(1) == channels, "tinyops.causal_conv_decode: conv_state channels ",
               conv_state.size(1), " does not match x channels ", channels);
-  TORCH_CHECK(conv_state.size(2) == kernel - 1,
+  const int64_t state_len = (kernel - 1) * dilation;
+  TORCH_CHECK(conv_state.size(2) == state_len,
               "tinyops.causal_conv_decode: conv_state state length ", conv_state.size(2),
-              " does not match kernel - 1 = ", kernel - 1);
+              " does not match (kernel - 1) * dilation = ", state_len);
   const int64_t num_slots = conv_state.size(0);
 
   const bool has_idx = state_indices.has_value();
@@ -796,7 +807,7 @@ std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
                                           outputs[0].data_ptr<scalar_t>(),
                                           outputs[1].data_ptr<scalar_t>(),
                                           outputs[2].data_ptr<scalar_t>(), batch, channels, kernel,
-                                          s0, s1, s2, act, stream);
+                                          dilation, s0, s1, s2, act, stream);
                                     });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
     return outputs;
@@ -810,7 +821,7 @@ std::vector<torch::Tensor> CausalConvDecode(const torch::Tensor& x,
                                         outputs[0].data_ptr<scalar_t>(),
                                         outputs[1].data_ptr<scalar_t>(),
                                         outputs[2].data_ptr<scalar_t>(), batch, channels, kernel,
-                                        num_slots, s0, s1, s2, act);
+                                        dilation, num_slots, s0, s1, s2, act);
                                   });
   return outputs;
 }
