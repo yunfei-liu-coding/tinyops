@@ -302,6 +302,7 @@ __global__ void GroupedGemmW4A8Kernel(const int8_t* __restrict__ xq,
 
   __shared__ __align__(16) uint32_t sA[BM * kStrideWords];
   __shared__ __align__(16) uint32_t sB[kBN * kStrideWords];
+  __shared__ __align__(16) int32_t sRaw[kBK * 8];
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -348,9 +349,11 @@ __global__ void GroupedGemmW4A8Kernel(const int8_t* __restrict__ xq,
   const int r_b = tid & (kBN - 1);
   const int kh = tid >> 6;
   const int64_t gn = n0 + r_b;
+  const int j_local = r_b >> 3;
   const int64_t j = gn >> 3;
   const int shift = AwqNibbleShift(static_cast<int>(gn & 7));
   const bool b_valid = gn < N;
+  const int64_t j0 = n0 >> 3;
 
   int32_t iacc[kNTiles][4];
   float facc[kNTiles][4];
@@ -363,96 +366,126 @@ __global__ void GroupedGemmW4A8Kernel(const int8_t* __restrict__ xq,
     }
   }
 
-  for (int64_t g = 0; g < groups; ++g) {
-    const int64_t k_begin = g * G;
-    const int64_t k_end = k_begin + G;
-    for (int64_t k0 = k_begin; k0 < k_end; k0 += kBK) {
-      // ---- Load the int8 activation tile A (BM x 32 bytes) ----
-      uint32_t a_vals[kAIter];
-#pragma unroll
-      for (int it = 0; it < kAIter; ++it) {
-        const int idx = tid + it * kThreads;
-        const int ra = idx >> 3;
-        const int cw = idx & 7;
-        const int64_t gm = m0 + ra;
-        a_vals[it] =
-            gm < M ? *reinterpret_cast<const uint32_t*>(xq + gm * K + k0 + cw * 4) : 0u;
-      }
-#pragma unroll
-      for (int it = 0; it < kAIter; ++it) {
-        const int idx = tid + it * kThreads;
-        const int ra = idx >> 3;
-        const int cw = idx & 7;
-        sA[ra * kStrideWords + cw] = a_vals[it];
-      }
+  // Raw AWQ int4 weight tile (32 k rows x 8 words = 1 KB) is loaded
+  // cooperatively: each thread fetches two coalesced words instead of 16
+  // strided ones (8x fewer load instructions / redundant sectors). The next
+  // k-tile is prefetched into registers so its latency overlaps the unpack and
+  // Tensor Core mma of the current tile.
+  const int raw_row0 = tid >> 3;
+  const int raw_w0 = tid & 7;
+  const int raw_idx1 = tid + kThreads;
+  const int raw_row1 = raw_idx1 >> 3;
+  const int raw_w1 = raw_idx1 & 7;
+  const bool raw_ok0 = j0 + raw_w0 < J;
+  const bool raw_ok1 = j0 + raw_w1 < J;
+  const int64_t tiles_per_group = G / kBK;
+  const int64_t num_tiles = K / kBK;
+  int32_t raw0 = raw_ok0 ? qw_e[raw_row0 * J + j0 + raw_w0] : 0;
+  int32_t raw1 = raw_ok1 ? qw_e[raw_row1 * J + j0 + raw_w1] : 0;
+  int64_t cur_g = -1;
+  int z0 = 0;
+  for (int64_t t = 0; t < num_tiles; ++t) {
+    const int64_t k0 = t * kBK;
+    const int64_t g = t / tiles_per_group;
 
-      // ---- Unpack the AWQ int4 weight tile B (64 x 32) to int8 (q - zp) ----
-      if (b_valid) {
-        const int z0 = (qz_e[g * J + j] >> shift) & 0xF;
-        const int32_t* p = qw_e + (k0 + kh * 16) * J + j;
-        int32_t qw[16];
+    // ---- Load the int8 activation tile A (BM x 32 bytes) ----
+    uint32_t a_vals[kAIter];
 #pragma unroll
-        for (int k = 0; k < 16; ++k) {
-          qw[k] = p[k * J];
-        }
+    for (int it = 0; it < kAIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int ra = idx >> 3;
+      const int cw = idx & 7;
+      const int64_t gm = m0 + ra;
+      a_vals[it] = gm < M ? *reinterpret_cast<const uint32_t*>(xq + gm * K + k0 + cw * 4) : 0u;
+    }
 #pragma unroll
-        for (int w = 0; w < kBIter; ++w) {
-          const uint32_t v0 =
-              static_cast<uint32_t>(((qw[4 * w + 0] >> shift) & 0xF) - z0) & 0xFFu;
-          const uint32_t v1 =
-              static_cast<uint32_t>(((qw[4 * w + 1] >> shift) & 0xF) - z0) & 0xFFu;
-          const uint32_t v2 =
-              static_cast<uint32_t>(((qw[4 * w + 2] >> shift) & 0xF) - z0) & 0xFFu;
-          const uint32_t v3 =
-              static_cast<uint32_t>(((qw[4 * w + 3] >> shift) & 0xF) - z0) & 0xFFu;
-          sB[r_b * kStrideWords + kh * kBIter + w] = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
-        }
-      } else {
-#pragma unroll
-        for (int w = 0; w < kBIter; ++w) {
-          sB[r_b * kStrideWords + kh * kBIter + w] = 0u;
-        }
-      }
-      __syncthreads();
-
-      // ---- int8 mma.m16n8k32 over the 32-wide k tile ----
-      uint32_t a[4];
-      LdMatrixX4(a, &sA[row_a * kStrideWords + col_a]);
-#pragma unroll
-      for (int nt = 0; nt < kNTiles; ++nt) {
-        uint32_t b[2];
-        LdMatrixX2(b, &sB[(row_b + nt * 8) * kStrideWords + col_b]);
-        MmaInt8::Run(iacc[nt], a, b);
-      }
-      __syncthreads();
+    for (int it = 0; it < kAIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int ra = idx >> 3;
+      const int cw = idx & 7;
+      sA[ra * kStrideWords + cw] = a_vals[it];
     }
 
-    // ---- Flush the group's int32 accumulator into fp32 ----
-    float xs0;
-    float xs1;
-    if (x_group) {
-      xs0 = r0 < limit ? x_scale[r0 * groups + g] : 0.0f;
-      xs1 = r1 < limit ? x_scale[r1 * groups + g] : 0.0f;
+    // ---- Stage the prefetched raw int4 tile in shared memory ----
+    sRaw[raw_row0 * 8 + raw_w0] = raw0;
+    sRaw[raw_row1 * 8 + raw_w1] = raw1;
+    int32_t next0 = 0;
+    int32_t next1 = 0;
+    if (t + 1 < num_tiles) {
+      const int64_t k_next = k0 + kBK;
+      if (raw_ok0) next0 = qw_e[(k_next + raw_row0) * J + j0 + raw_w0];
+      if (raw_ok1) next1 = qw_e[(k_next + raw_row1) * J + j0 + raw_w1];
+    }
+    if (b_valid && g != cur_g) {
+      cur_g = g;
+      z0 = (qz_e[g * J + j] >> shift) & 0xF;
+    }
+    __syncthreads();
+
+    // ---- Unpack the raw int4 tile into sB (int8, q - zp) ----
+    if (b_valid) {
+      const int32_t* rp = &sRaw[kh * 16 * 8 + j_local];
+#pragma unroll
+      for (int w = 0; w < kBIter; ++w) {
+        const uint32_t v0 =
+            static_cast<uint32_t>(((rp[(4 * w + 0) * 8] >> shift) & 0xF) - z0) & 0xFFu;
+        const uint32_t v1 =
+            static_cast<uint32_t>(((rp[(4 * w + 1) * 8] >> shift) & 0xF) - z0) & 0xFFu;
+        const uint32_t v2 =
+            static_cast<uint32_t>(((rp[(4 * w + 2) * 8] >> shift) & 0xF) - z0) & 0xFFu;
+        const uint32_t v3 =
+            static_cast<uint32_t>(((rp[(4 * w + 3) * 8] >> shift) & 0xF) - z0) & 0xFFu;
+        sB[r_b * kStrideWords + kh * kBIter + w] = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+      }
     } else {
-      xs0 = r0 < limit ? x_scale[r0] : 0.0f;
-      xs1 = r1 < limit ? x_scale[r1] : 0.0f;
+#pragma unroll
+      for (int w = 0; w < kBIter; ++w) {
+        sB[r_b * kStrideWords + kh * kBIter + w] = 0u;
+      }
     }
+    __syncthreads();
+
+    // ---- int8 mma.m16n8k32 over the 32-wide k tile ----
+    uint32_t a[4];
+    LdMatrixX4(a, &sA[row_a * kStrideWords + col_a]);
 #pragma unroll
     for (int nt = 0; nt < kNTiles; ++nt) {
-      const int64_t col = col_base + nt * 8 + tid_in_group * 2;
-      float ws0 = 0.0f;
-      float ws1 = 0.0f;
-      if (col < N) {
-        ws0 = ws_e[g * N + col];
-        ws1 = ws_e[g * N + col + 1];
+      uint32_t b[2];
+      LdMatrixX2(b, &sB[(row_b + nt * 8) * kStrideWords + col_b]);
+      MmaInt8::Run(iacc[nt], a, b);
+    }
+    __syncthreads();
+    raw0 = next0;
+    raw1 = next1;
+
+    if ((t + 1) % tiles_per_group == 0) {
+      // ---- Flush the group's int32 accumulator into fp32 ----
+      float xs0;
+      float xs1;
+      if (x_group) {
+        xs0 = r0 < limit ? x_scale[r0 * groups + g] : 0.0f;
+        xs1 = r1 < limit ? x_scale[r1 * groups + g] : 0.0f;
+      } else {
+        xs0 = r0 < limit ? x_scale[r0] : 0.0f;
+        xs1 = r1 < limit ? x_scale[r1] : 0.0f;
       }
-      facc[nt][0] += static_cast<float>(iacc[nt][0]) * (ws0 * xs0);
-      facc[nt][1] += static_cast<float>(iacc[nt][1]) * (ws1 * xs0);
-      facc[nt][2] += static_cast<float>(iacc[nt][2]) * (ws0 * xs1);
-      facc[nt][3] += static_cast<float>(iacc[nt][3]) * (ws1 * xs1);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        iacc[nt][i] = 0;
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+        float ws0 = 0.0f;
+        float ws1 = 0.0f;
+        if (col < N) {
+          ws0 = ws_e[g * N + col];
+          ws1 = ws_e[g * N + col + 1];
+        }
+        facc[nt][0] += static_cast<float>(iacc[nt][0]) * (ws0 * xs0);
+        facc[nt][1] += static_cast<float>(iacc[nt][1]) * (ws1 * xs0);
+        facc[nt][2] += static_cast<float>(iacc[nt][2]) * (ws0 * xs1);
+        facc[nt][3] += static_cast<float>(iacc[nt][3]) * (ws1 * xs1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          iacc[nt][i] = 0;
+        }
       }
     }
   }

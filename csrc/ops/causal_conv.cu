@@ -419,11 +419,18 @@ __global__ void CausalConvDecodeKernel(const scalar_t* __restrict__ x,
                                        int64_t s0, int64_t s1, int64_t s2) {
   const int tid = threadIdx.x;
   const int64_t state_len = (kernel - 1) * dilation;
-  for (int64_t b = blockIdx.x; b < batch; b += gridDim.x) {
+  // One block per (batch, channel chunk): decode has batch = 1, so the grid
+  // must spread the channels over SMs instead of running on a single block.
+  const int64_t num_chunks = (channels + kThreads - 1) / kThreads;
+  const int64_t total_work = batch * num_chunks;
+  for (int64_t wi = blockIdx.x; wi < total_work; wi += gridDim.x) {
+    const int64_t b = wi / num_chunks;
+    const int64_t chunk = wi - b * num_chunks;
     const int64_t slot =
         (state_indices != nullptr) ? LoadDeviceIndex(state_indices, idx_is64, b) : b;
     const scalar_t* x_row = x + b * channels;
-    for (int64_t c = tid; c < channels; c += kThreads) {
+    const int64_t c_end = (chunk + 1) * kThreads < channels ? (chunk + 1) * kThreads : channels;
+    for (int64_t c = chunk * kThreads + tid; c < c_end; c += kThreads) {
       const scalar_t* wc = weight + c * kernel;
       float acc = 0.0f;
       scalar_t* st = state_len > 0 ? state + (slot * channels + c) * state_len : nullptr;
@@ -457,7 +464,10 @@ void LaunchCausalConvDecodeActCuda(const scalar_t* x, scalar_t* state, const sca
                                    int64_t kernel, int64_t dilation, int64_t s0, int64_t s1,
                                    int64_t s2, cudaStream_t stream) {
   constexpr int64_t kMaxBlocks = 65535;
-  const unsigned int blocks = static_cast<unsigned int>(batch < kMaxBlocks ? batch : kMaxBlocks);
+  const int64_t threads_needed = channels <= 32 ? 32 : (channels <= 64 ? 64 : (channels <= 128 ? 128 : 256));
+  const int64_t chunks = (channels + threads_needed - 1) / threads_needed;
+  const int64_t work = batch * chunks;
+  const unsigned int blocks = static_cast<unsigned int>(work < kMaxBlocks ? work : kMaxBlocks);
   if (channels <= 32) {
     CausalConvDecodeKernel<scalar_t, kAct, 32><<<blocks, 32, 0, stream>>>(
         x, state, weight, state_indices, idx_is64, out0, out1, out2, batch, channels, kernel,
