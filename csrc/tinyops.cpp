@@ -128,6 +128,31 @@ TORCH_LIBRARY(tinyops, m) {
   // W4A8 AWQ linear: int4 weight unpacked to int8, int8 Tensor Core + group scaling
   m.def("linear_w4a8(Tensor x_q, Tensor x_scale, Tensor qweight, Tensor w_scales, "
         "Tensor w_qzeros, Tensor? bias, ScalarType? out_dtype=None) -> Tensor");
+  // MoE router top-k: softmax over experts then top-k (renormalized when normalize)
+  m.def("topk_softmax(Tensor logits, int k, bool normalize=True) -> (Tensor, Tensor)");
+  // Shared-expert sigmoid gate: y = out * sigmoid(x @ weight)
+  m.def("shared_expert_gate(Tensor x, Tensor weight, Tensor out) -> Tensor");
+  // MoE expert block alignment: returns (sorted_token_ids, expert_ids, num_tokens_post_pad)
+  m.def("moe_align_block_size(Tensor topk_ids, int num_experts, int block_size=16) "
+        "-> (Tensor, Tensor, Tensor)");
+  // Gather token rows into the padded expert order (padding rows zero-filled)
+  m.def("moe_permute(Tensor x, Tensor sorted_token_ids, int topk) -> Tensor");
+  // Grouped expert GEMM: per-block expert GEMM y = x @ weight[expert]^T + bias[expert]
+  m.def("grouped_gemm(Tensor x, Tensor weight, Tensor expert_ids, int block_m, "
+        "Tensor? bias=None, Tensor? num_rows=None) -> Tensor");
+  // Weighted unpermute-sum of expert outputs back to token order
+  m.def("moe_sum_reduce(Tensor x, Tensor topk_weights, Tensor sorted_token_ids, int topk, "
+        "int num_tokens) -> Tensor");
+  // Weighted sum over the top-k dimension: out[..., h] = sum_j weights[..., j] * x[..., j, h]
+  m.def("moe_topk_sum(Tensor x, Tensor weights) -> Tensor");
+  // Quantized W8A8 grouped expert GEMM (int8 Tensor Core + per-token/per-channel dequant)
+  m.def("grouped_gemm_w8a8(Tensor x_q, Tensor x_scale, Tensor w_q, Tensor w_scale, "
+        "Tensor expert_ids, int block_m, Tensor? bias=None, Tensor? num_rows=None, "
+        "ScalarType? out_dtype=None) -> Tensor");
+  // Quantized AWQ W4A8 grouped expert GEMM (int4 unpacked to int8, group scaling)
+  m.def("grouped_gemm_w4a8(Tensor x_q, Tensor x_scale, Tensor qweight, Tensor w_scales, "
+        "Tensor w_qzeros, Tensor expert_ids, int block_m, Tensor? bias=None, "
+        "Tensor? num_rows=None, ScalarType? out_dtype=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
@@ -182,6 +207,15 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);
+  m.impl("topk_softmax", &tinyops::TopkSoftmax);
+  m.impl("shared_expert_gate", &tinyops::SharedExpertGate);
+  m.impl("moe_align_block_size", &tinyops::MoeAlignBlockSize);
+  m.impl("moe_permute", &tinyops::MoePermute);
+  m.impl("grouped_gemm", &tinyops::GroupedGemm);
+  m.impl("moe_sum_reduce", &tinyops::MoeSumReduce);
+  m.impl("moe_topk_sum", &tinyops::MoeTopkSum);
+  m.impl("grouped_gemm_w8a8", &tinyops::GroupedGemmW8A8);
+  m.impl("grouped_gemm_w4a8", &tinyops::GroupedGemmW4A8);
 }
 
 TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
@@ -236,4 +270,13 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);
+  m.impl("topk_softmax", &tinyops::TopkSoftmax);
+  m.impl("shared_expert_gate", &tinyops::SharedExpertGate);
+  m.impl("moe_align_block_size", &tinyops::MoeAlignBlockSize);
+  m.impl("moe_permute", &tinyops::MoePermute);
+  m.impl("grouped_gemm", &tinyops::GroupedGemm);
+  m.impl("moe_sum_reduce", &tinyops::MoeSumReduce);
+  m.impl("moe_topk_sum", &tinyops::MoeTopkSum);
+  m.impl("grouped_gemm_w8a8", &tinyops::GroupedGemmW8A8);
+  m.impl("grouped_gemm_w4a8", &tinyops::GroupedGemmW4A8);
 }

@@ -9,7 +9,7 @@
 ```bash
 pip install ninja pytest            # 依赖：CUDA 版 PyTorch + 匹配的 CUDA Toolkit
 python -c "import tinyops"          # 首次导入自动用 ninja 增量编译扩展（产物在 build/）
-python -m pytest -q                 # 运行全部测试（4179 个用例）
+python -m pytest -q                 # 运行全部测试（5175 个用例）
 ```
 
 ```python
@@ -74,6 +74,15 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `quantize_per_token_group_int8` | `quantize_per_token_group_int8(x, group_size=128) -> (q, scale)` | per-token per-group 对称 int8 量化（W4A8 激活） | [docs/awq](docs/awq/README.md) |
 | `linear_w4a16` | `linear_w4a16(x, qweight, scales, qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A16 GEMM（实时反量化 + Tensor Core） | [docs/linear_w4a16](docs/linear_w4a16/README.md) |
 | `linear_w4a8` | `linear_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A8 GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/linear_w4a8](docs/linear_w4a8/README.md) |
+| `topk_softmax` | `topk_softmax(logits, k, normalize=True) -> (weights, ids)` | MoE router：softmax + top-k（可选重归一化） | [docs/topk_softmax](docs/topk_softmax/README.md) |
+| `shared_expert_gate` | `shared_expert_gate(x, weight, out) -> y` | 共享专家 sigmoid 门控 `out * sigmoid(x @ weight)` | [docs/shared_expert_gate](docs/shared_expert_gate/README.md) |
+| `moe_align_block_size` | `moe_align_block_size(topk_ids, num_experts, block_size=16) -> (sorted_token_ids, expert_ids, num_tokens_post_pad)` | MoE 按 expert 分块对齐（vLLM/flashinfer 布局） | [docs/moe_align_block_size](docs/moe_align_block_size/README.md) |
+| `moe_permute` | `moe_permute(x, sorted_token_ids, topk) -> permuted` | 按 expert 重排 token 行（padding 置零，任意 dtype） | [docs/moe_permute](docs/moe_permute/README.md) |
+| `grouped_gemm` | `grouped_gemm(x, weight, expert_ids, block_m, bias=None, num_rows=None) -> y` | 分组 expert GEMM（分块 SIMT kernel，支持 padding block 跳过） | [docs/grouped_gemm](docs/grouped_gemm/README.md) |
+| `grouped_gemm_w8a8` | `grouped_gemm_w8a8(x_q, x_scale, w_q, w_scale, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 W8A8 分组 expert GEMM（int8 Tensor Core + 融合反量化/bias） | [docs/grouped_gemm_w8a8](docs/grouped_gemm_w8a8/README.md) |
+| `grouped_gemm_w4a8` | `grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 AWQ W4A8 分组 expert GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/grouped_gemm_w4a8](docs/grouped_gemm_w4a8/README.md) |
+| `moe_sum_reduce` | `moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens) -> out` | top-k 加权 unpermute 归约回 token 顺序 | [docs/moe_sum_reduce](docs/moe_sum_reduce/README.md) |
+| `moe_topk_sum` | `moe_topk_sum(x, weights) -> out` | 沿 top-k 维加权求和 | [docs/moe_topk_sum](docs/moe_topk_sum/README.md) |
 | `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal/non-causal attention prefill（padded/ragged） | [docs/attention_prefill](docs/attention_prefill/README.md) |
 | `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None, *, k_new=None, v_new=None) -> out` | paged KV cache GQA decode attention（split-K；可选当前 token 直读） | [docs/attention_decode](docs/attention_decode/README.md) |
 | `paged_kv_write` | `paged_kv_write(k_cache, v_cache, ks, vs, block_ids, offsets, *, layer_ids=None) -> None` | 多层 K/V 批量 scatter 写入 paged KV cache（单 kernel） | [docs/paged_kv_write](docs/paged_kv_write/README.md) |
@@ -105,7 +114,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 python -m pytest -q
 ```
 
-共 4179 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
+共 5175 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
 
 ## 目录结构
 

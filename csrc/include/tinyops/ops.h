@@ -745,6 +745,188 @@ torch::Tensor LinearW4A8(const torch::Tensor& x_q, const torch::Tensor& x_scale,
                          const std::optional<torch::Tensor>& bias,
                          const std::optional<at::ScalarType>& out_dtype);
 
+/*!
+ * \brief MoE router top-k: softmax over all experts, then top-k selection.
+ *
+ * For every row (leading dims of logits flattened):
+ *   w = softmax(fp32(logits)) over the expert dimension
+ *   (topk_weights, topk_ids) = k largest entries of w, ties broken by the lower
+ *   expert index; when normalize is true the selected weights are divided by
+ *   their sum (sum <= 0 leaves them at 0).
+ * \param logits Contiguous (..., E) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param k Number of selected experts, 1 <= k <= E.
+ * \param normalize Renormalize the top-k weights to sum to 1 (norm_topk_prob).
+ * \return (weights float32, ids int32), each logits.shape[:-1] + (k,).
+ */
+std::tuple<torch::Tensor, torch::Tensor> TopkSoftmax(const torch::Tensor& logits, int64_t k,
+                                                     bool normalize);
+
+/*!
+ * \brief Shared-expert sigmoid gate (Qwen2Moe / Qwen4):
+ *   y = out * sigmoid(x @ weight)
+ * with the dot product and sigmoid computed in fp32 and a single rounding to
+ * out's dtype.
+ * \param x Contiguous (..., H) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param weight Contiguous (H,) tensor, same dtype/device as x.
+ * \param out Contiguous tensor with the same shape, dtype and device as x.
+ * \return A newly allocated tensor with out's shape, dtype and device.
+ */
+torch::Tensor SharedExpertGate(const torch::Tensor& x, const torch::Tensor& weight,
+                               const torch::Tensor& out);
+
+/*!
+ * \brief MoE expert block alignment (vLLM / flashinfer layout).
+ *
+ * Counts the flat assignments of topk_ids (assignment i = token * k + slot) per
+ * expert and pads every expert's count up to a multiple of block_size so each
+ * grouped-GEMM block belongs to a single expert.
+ * \param topk_ids Contiguous int32/int64 tensor of any shape on CPU or CUDA
+ *        (values in [0, num_experts); checked on CPU, unchecked on CUDA).
+ * \param num_experts Number of experts (>= 1; CUDA shared memory allows <= 4095).
+ * \param block_size Rows per grouped-GEMM block (>= 1).
+ * \return (sorted_token_ids, expert_ids, num_tokens_post_pad):
+ *   - sorted_token_ids int32 (max_blocks * block_size,): flat assignment ids
+ *     grouped by expert; padding slots hold the sentinel numel(topk_ids);
+ *   - expert_ids int32 (max_blocks,): expert index of each block, -1 for blocks
+ *     past num_tokens_post_pad;
+ *   - num_tokens_post_pad int32 (1,): number of padded rows actually used.
+ *   Order within an expert is unspecified (CUDA uses atomics).
+ */
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> MoeAlignBlockSize(
+    const torch::Tensor& topk_ids, int64_t num_experts, int64_t block_size);
+
+/*!
+ * \brief Gather token rows into the padded expert order produced by
+ * moe_align_block_size.
+ *
+ * out[p] = x[sorted_token_ids[p] // topk] for valid ids (< num_tokens * topk),
+ * and zeros for padding sentinels (ids >= num_tokens * topk or < 0). Rows are
+ * copied as raw bytes, so any dtype is supported.
+ * \param x Contiguous (T, ...) tensor on CPU or CUDA.
+ * \param sorted_token_ids Contiguous int32/int64 (P,) tensor on the same device.
+ * \param topk Top-k per token (assignment id = token * topk + slot).
+ * \return A newly allocated (P, ...) tensor with x's trailing shape and dtype.
+ */
+torch::Tensor MoePermute(const torch::Tensor& x, const torch::Tensor& sorted_token_ids,
+                         int64_t topk);
+
+/*!
+ * \brief Grouped expert GEMM over block-aligned rows.
+ *
+ * Block b (rows [b * block_m, (b + 1) * block_m)) uses expert expert_ids[b]:
+ *   y[r, n] = sum_k x[r, k] * weight[e, n, k] + bias[e, n]
+ * accumulated in fp32 with a single rounding. Blocks with expert id < 0 or
+ * >= E are zero-filled (no bias). block_m in {8, 16, 32, 64} uses a shared
+ * memory tiled kernel; other block sizes fall back to a per-row kernel.
+ * \param x Contiguous (M, K) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param weight Contiguous (E, N, K) tensor, same dtype/device as x.
+ * \param expert_ids Contiguous int32/int64 (ceil(M / block_m),) on the same device.
+ * \param block_m Rows per block (must match moe_align_block_size's block_size).
+ * \param bias Optional contiguous (E, N) tensor, same dtype/device as x.
+ * \param num_rows Optional scalar int32/int64 tensor on the same device (e.g.
+ *        moe_align_block_size's num_tokens_post_pad): blocks starting at or
+ *        after this row count are skipped and rows at/after it are zero-filled.
+ *        Read on device so decode avoids padding-block work without a host sync.
+ * \return A newly allocated (M, N) tensor with x's dtype and device.
+ */
+torch::Tensor GroupedGemm(const torch::Tensor& x, const torch::Tensor& weight,
+                          const torch::Tensor& expert_ids, int64_t block_m,
+                          const std::optional<torch::Tensor>& bias,
+                          const std::optional<torch::Tensor>& num_rows);
+
+/*!
+ * \brief Weighted unpermute-sum of expert outputs back to token order.
+ *
+ * out[t] = sum over padded rows p whose assignment id (sorted_token_ids[p])
+ * maps to token t (token = id / topk, slot = id % topk) of
+ *   topk_weights[t, slot] * x[p]
+ * accumulated in fp32 with a single rounding; padding sentinels (id < 0 or
+ * id >= num_tokens * topk) are skipped. CUDA accumulates with fp32 atomics into
+ * a temporary buffer, so summation order is unspecified.
+ * \param x Contiguous (P, H) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param topk_weights Contiguous float32 (num_tokens, topk) on the same device.
+ * \param sorted_token_ids Contiguous int32/int64 (P,) on the same device.
+ * \param topk Top-k per token.
+ * \param num_tokens Number of output tokens T.
+ * \return A newly allocated (num_tokens, H) tensor with x's dtype and device.
+ */
+torch::Tensor MoeSumReduce(const torch::Tensor& x, const torch::Tensor& topk_weights,
+                           const torch::Tensor& sorted_token_ids, int64_t topk,
+                           int64_t num_tokens);
+
+/*!
+ * \brief Weighted sum over the top-k dimension:
+ *   out[..., h] = sum_j weights[..., j] * x[..., j, h]
+ * accumulated in fp32 with a single rounding.
+ * \param x Contiguous (..., topk, H) tensor on CPU or CUDA (float32/float16/bfloat16).
+ * \param weights Contiguous float32 tensor with shape x.shape[:-1], same device.
+ * \return A newly allocated (..., H) tensor with x's dtype and device.
+ */
+torch::Tensor MoeTopkSum(const torch::Tensor& x, const torch::Tensor& weights);
+
+/*!
+ * \brief Quantized W8A8 grouped expert GEMM over block-aligned rows.
+ *
+ * Block b (rows [b * block_m, (b + 1) * block_m)) uses expert expert_ids[b]:
+ *   y[r, n] = fp32(sum_k x_q[r, k] * w_q[e, n, k]) * (x_scale[r] * w_scale[e, n])
+ *             + bias[e, n]
+ * The int8 dot products accumulate exactly in int32 (Tensor Core
+ * mma.sync.m16n8k32 for block_m in {16, 32, 64} with K % 32 == 0 and 16-byte
+ * aligned tensors, otherwise a naive int32 kernel), then the result is rounded
+ * once to out_dtype. Blocks with expert id < 0 or >= E, blocks starting at or
+ * after num_rows and rows at/after num_rows are zero-filled (without bias).
+ * \param x_q Contiguous int8 (M, K) tensor on CPU or CUDA.
+ * \param x_scale Contiguous float32 (M,) per-token scale, same device.
+ * \param w_q Contiguous int8 (E, N, K) tensor, same device.
+ * \param w_scale Contiguous float32 (E, N) per-expert per-channel scale, same device.
+ * \param expert_ids Contiguous int32/int64 (ceil(M / block_m),) on the same device.
+ * \param block_m Rows per block (must match moe_align_block_size's block_size).
+ * \param bias Optional contiguous (E, N) float32/float16/bfloat16 tensor.
+ * \param num_rows Optional scalar int32/int64 tensor on the same device (e.g.
+ *        moe_align_block_size's num_tokens_post_pad), read on device.
+ * \param out_dtype Optional output dtype (float32 default; float16/bfloat16 allowed).
+ * \return A newly allocated (M, N) tensor with out_dtype.
+ */
+torch::Tensor GroupedGemmW8A8(const torch::Tensor& x_q, const torch::Tensor& x_scale,
+                              const torch::Tensor& w_q, const torch::Tensor& w_scale,
+                              const torch::Tensor& expert_ids, int64_t block_m,
+                              const std::optional<torch::Tensor>& bias,
+                              const std::optional<torch::Tensor>& num_rows,
+                              const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Quantized AWQ W4A8 grouped expert GEMM over block-aligned rows.
+ *
+ * Block b (rows [b * block_m, (b + 1) * block_m)) uses expert expert_ids[b]:
+ *   y[r, n] = sum_g (sum_{k in g} x_q[r, k] * (q[e, k, n] - zp[e, g, n]))
+ *             * w_scales[e, g, n] * x_scale[r or (r, g)] + bias[e, n]
+ * The AWQ int4 weight is unpacked to int8 (q - zp) and multiplied with int8
+ * activations through int8 Tensor Cores with exact int32 accumulation per
+ * k-tile; at each group boundary the int32 accumulator is converted to fp32
+ * and scaled. The Tensor Core path requires block_m in {16, 32, 64} and
+ * group_size % 32 == 0; other shapes use a naive scalar kernel. Blocks with
+ * expert id < 0 or >= E, blocks starting at or after num_rows and rows
+ * at/after num_rows are zero-filled (without bias).
+ * \param x_q Contiguous int8 (M, K) tensor on CPU or CUDA.
+ * \param x_scale Contiguous float32 (M,) per-token or (M, K/G) per-token
+ *        per-group scale, same device.
+ * \param qweight Contiguous int32 AWQ weights (E, K, N/8), same device.
+ * \param w_scales Contiguous float32 per-group scales (E, K/G, N), same device.
+ * \param w_qzeros Contiguous int32 AWQ zero points (E, K/G, N/8), same device.
+ * \param expert_ids Contiguous int32/int64 (ceil(M / block_m),) on the same device.
+ * \param block_m Rows per block (must match moe_align_block_size's block_size).
+ * \param bias Optional contiguous (E, N) float32/float16/bfloat16 tensor.
+ * \param num_rows Optional scalar int32/int64 tensor on the same device, read on device.
+ * \param out_dtype Optional output dtype (float32 default; float16/bfloat16 allowed).
+ * \return A newly allocated (M, N) tensor with out_dtype.
+ */
+torch::Tensor GroupedGemmW4A8(const torch::Tensor& x_q, const torch::Tensor& x_scale,
+                              const torch::Tensor& qweight, const torch::Tensor& w_scales,
+                              const torch::Tensor& w_qzeros, const torch::Tensor& expert_ids,
+                              int64_t block_m, const std::optional<torch::Tensor>& bias,
+                              const std::optional<torch::Tensor>& num_rows,
+                              const std::optional<at::ScalarType>& out_dtype);
+
 }  // namespace tinyops
 
 #endif  // TINYOPS_OPS_H_

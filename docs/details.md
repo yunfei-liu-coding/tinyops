@@ -41,6 +41,8 @@
 - `pack_int4` / `unpack_int4` / `quantize_awq_weight` / `awq_dequantize` / `quantize_per_token_group_int8`（AWQ 格式层）：AWQ 打包顺序为每 8 个连续输出通道打包进一个 int32、输出列 `c` 位于 nibble `(c & 1) * 4 + (c >> 1)`（移位顺序 `[0,4,1,5,2,6,3,7]`）；`quantize_awq_weight` 非对称 `scale = max(max-min, 1e-5)/15, zp = clamp(rint(-min/scale), 0, 15)` / 对称 `scale = max(|min|,|max|, 1e-8)/7, zp = 8`，scale 先舍入到 `w.dtype` 再算 `zp` 与 `q`；`awq_dequantize` 输出 `(K, N)` dtype 同 scales；`quantize_per_token_group_int8` 为 W4A8 激活量化（per-token per-group 对称 int8，`scale = max_abs / 127`，全零组 `scale=0, q=0`）。公共头 `csrc/include/tinyops/awq.h` 提供 AWQ nibble 辅助、`MmaF16` / `MmaInt8` / `LdMatrixX4` / `LdMatrixX2` 与 epilogue 辅助。
 - `linear_w4a16`：AWQ W4A16 线性层，`x (..., K)` fp16/bf16（fp32 走朴素参考 kernel）+ AWQ `qweight (K, N/8)` / `scales (K/G, N)`（dtype 同 x）/ `qzeros (K/G, N/8)` + 可选 `bias (N,)`；CUDA 手写 Tensor Core kernel（`BN=64, BK=32`，4 warps，`BM=16` decode / `BM=64` prefill），每 k-tile 把 int4 权重反量化（先舍入到 x dtype）直写 padded shared memory（行步长 20 字，`ldmatrix` 无 bank conflict）后走 `mma.sync.m16n8k16`（fp32 累加），bias 在 epilogue 加、单次舍入到 `out_dtype`；decode 路径用 3 缓冲 smem + 2 tile 寄存器预取流水线，网格较小时 split-K（≤8 路，fp32 partial + reduce kernel）；`G % 32 != 0` 或奇数 K 走通用路径。
 - `linear_w4a8`：AWQ W4A8 线性层，`x_q (..., K)` int8 + `x_scale` fp32（per-token `(...,)` 或 per-token per-group `(..., K/G)`）+ AWQ `qweight (K, N/8)` / `w_scales (K/G, N)`（必须 fp32）/ `w_qzeros (K/G, N/8)` + 可选 `bias (N,)`；CUDA 手写 int8 Tensor Core kernel（`BN=64, BK=32`，`BM=16`/`BM=64`），每 k-tile 把 AWQ int4 解包为 int8 `q - zp` 直写 padded smem（行步长 12 字）后走 `mma.sync.m16n8k32`（组内 int32 精确累加），每组结束 flush 到 fp32：`facc += fp32(iacc) * (w_scale[g,n] * x_scale[m,g or token])`，bias 一次舍入到 `out_dtype`；`G % 32 == 0` 走 Tensor Core 路径（支持按整组 split-K），否则走朴素标量 kernel。
+- `topk_softmax` / `shared_expert_gate` / `moe_align_block_size` / `moe_permute` / `grouped_gemm` / `moe_sum_reduce` / `moe_topk_sum`（MoE 算子族，Qwen4-35B-A3B / Qwen2Moe）：`topk_softmax` 单 kernel 完成 fp32 softmax + k 轮 `BlockReduceArgMax` top-k（并列取小 expert 下标）+ 可选重归一化，输出 fp32 weights / int32 ids；`shared_expert_gate` 两趟向量化计算 `out * sigmoid(x @ weight)`；`moe_align_block_size` 单 block kernel（shared atomic 直方图 + 串行前缀和 + atomic scatter，`E <= 4095`）输出按 expert 分组且按 `block_size` 补齐的 `sorted_token_ids`（padding 为 sentinel `numel`）、每 block 的 `expert_ids`（未使用为 `-1`）与 `num_tokens_post_pad`，无 host 同步；`moe_permute` 按 `sorted_token_ids // topk` 行拷贝（16B 对齐走 `uint4`），padding/负 id 置零，任意 dtype；`grouped_gemm` 对 `block_m ∈ {8,16,32,64}` 走 4×4 寄存器分块共享内存 kernel（`BN=64, BK=32`，行步长 `BK+1`，fp32 累加），其它 `block_m` 走 per-row kernel，`expert_ids < 0 / >= E` 或 block 起始行 `>= num_rows` 时置零，`num_rows`（如 `num_tokens_post_pad`）设备端读取以在 decode 跳过 padding block；`moe_sum_reduce` 先 `zeros` fp32 累加缓冲再对目标 token 行 `atomicAdd`（跳过 sentinel/负 id）后 cast 回 `x.dtype`；`moe_topk_sum` 每 token 一个 block 沿 `H` 做 fp32 加权累加。详见各算子文档：[topk_softmax](topk_softmax/README.md)、[shared_expert_gate](shared_expert_gate/README.md)、[moe_align_block_size](moe_align_block_size/README.md)、[moe_permute](moe_permute/README.md)、[grouped_gemm](grouped_gemm/README.md)、[moe_sum_reduce](moe_sum_reduce/README.md)、[moe_topk_sum](moe_topk_sum/README.md)。
+- `grouped_gemm_w8a8` / `grouped_gemm_w4a8`（MoE 量化 expert GEMM）：`grouped_gemm_w8a8` 输入 `x_q (M, K)` int8 + `x_scale (M,)` fp32 + `w_q (E, N, K)` int8 + `w_scale (E, N)` fp32 + `expert_ids` / `block_m` + 可选 `(E, N)` bias / `num_rows` / `out_dtype`，`grouped_gemm_w4a8` 输入 `x_q (M, K)` int8 + `x_scale (M,)` 或 `(M, K/G)` fp32 + AWQ `qweight (E, K, N/8)` / `w_scales (E, K/G, N)` fp32 / `w_qzeros (E, K/G, N/8)` + `expert_ids` / `block_m` 等；CUDA 手写 int8 Tensor Core kernel（`BN=64, BK=32`，`BM = block_m ∈ {16, 32, 64}`，`grid = (ceil(N/64), num_blocks)`，每 block 按 `expert_ids[blockIdx.y]` 选 expert），W8A8 每 k-tile 加载 int8 权重直写 padded smem（行步长 12 字）后 `mma.sync.m16n8k32` 精确 int32 累加，epilogue 以 fp32 乘 `x_scale[r] * w_scale[e,n]` 加 bias 单次舍入（奇数 N / 未对齐地址退化为标量读写）；W4A8 每 k-tile 把 AWQ int4 解包为 int8 `q - zp` 后走同一 `mma.m16n8k32`，每组结束 flush 到 fp32 `facc += fp32(iacc) * (w_scales[e,g,n] * x_scale[r,g or token])`；无效 expert block / 起始行 `>= num_rows` 直接写 0（不加 bias），`r >= num_rows` 行写 0，`num_rows` 设备端读取（CUDA Graph 兼容）；W8A8 要求 `block_m ∈ {16,32,64}`、`K % 32 == 0` 且 16B 对齐，W4A8 要求 `block_m ∈ {16,32,64}` 且 `G % 32 == 0`，否则回退 naive 标量 kernel。详见 [grouped_gemm_w8a8](grouped_gemm_w8a8/README.md)、[grouped_gemm_w4a8](grouped_gemm_w4a8/README.md)。
 
 更多算子规划（pi0.5 实现优先级、`hpc-ops` / `phyai` 参考算子清单）见 [roadmap.md](roadmap.md)。
 
@@ -233,6 +235,46 @@ t = torch.rand(1, device="cuda", dtype=torch.bfloat16)
 t_emb = tinyops.sinusoidal_time_embed(t, 1024)  # pi0.5 time MLP 输入 -> (1, 1024)
 x_next = tinyops.flow_update(text, torch.randn_like(text), dt=0.1)  # Euler 步 y = x + dt * v
 
+# MoE 层（Qwen4-35B-A3B / Qwen2Moe）：routing -> 分块对齐 -> 重排 -> grouped GEMM -> 归约
+num_tokens, hidden, inter, num_experts, topk, block_m = 16, 2560, 512, 64, 8, 64
+hidden_states = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
+router_w = torch.randn(num_experts, hidden, device="cuda", dtype=torch.bfloat16) * 0.05
+w13 = torch.randn(num_experts, 2 * inter, hidden, device="cuda", dtype=torch.bfloat16) * 0.02
+w2 = torch.randn(num_experts, hidden, inter, device="cuda", dtype=torch.bfloat16) * 0.02
+logits = tinyops.linear(hidden_states, router_w)
+weights, ids = tinyops.topk_softmax(logits, topk)
+sorted_ids, expert_ids, num_post = tinyops.moe_align_block_size(ids, num_experts, block_m)
+xp = tinyops.moe_permute(hidden_states, sorted_ids, topk)
+gate_up = tinyops.grouped_gemm(xp, w13, expert_ids, block_m, num_rows=num_post)
+act = tinyops.silu_and_mul(gate_up[:, :inter].contiguous(), gate_up[:, inter:].contiguous())
+down = tinyops.grouped_gemm(act, w2, expert_ids, block_m, num_rows=num_post)
+out = tinyops.moe_sum_reduce(down, weights, sorted_ids, topk, num_tokens)
+shared_w13 = torch.randn(2 * inter, hidden, device="cuda", dtype=torch.bfloat16) * 0.02
+shared_w2 = torch.randn(hidden, inter, device="cuda", dtype=torch.bfloat16) * 0.02
+shared_gate_w = torch.randn(hidden, device="cuda", dtype=torch.bfloat16) * 0.02
+shared_gu = tinyops.linear(hidden_states, shared_w13)
+shared_act = tinyops.silu_and_mul(shared_gu[:, :inter].contiguous(), shared_gu[:, inter:].contiguous())
+shared_out = tinyops.linear(shared_act, shared_w2)
+out = out + tinyops.shared_expert_gate(hidden_states, shared_gate_w, shared_out)
+
+# MoE 量化 expert GEMM（W8A8 / AWQ W4A8）：权重按 expert 量化后直接走 int8 Tensor Core
+xq, xs = tinyops.quantize_per_token(xp)  # int8 (P, hidden) + fp32 (P,)
+w13_q = torch.empty(num_experts, 2 * inter, hidden, dtype=torch.int8, device="cuda")
+w13_s = torch.empty(num_experts, 2 * inter, dtype=torch.float32, device="cuda")
+for e in range(num_experts):
+    w13_q[e], w13_s[e] = tinyops.quantize_per_channel(w13[e])
+gu_q = tinyops.grouped_gemm_w8a8(
+    xq, xs, w13_q, w13_s, expert_ids, block_m, num_rows=num_post, out_dtype=torch.bfloat16
+)
+xq_g, xs_g = tinyops.quantize_per_token_group_int8(xp, 128)  # int8 (P, hidden) + fp32 (P, hidden/128)
+qw13, ws13, qz13 = zip(*[tinyops.quantize_awq_weight(w13[e], 128) for e in range(num_experts)])
+gu_w4 = tinyops.grouped_gemm_w4a8(
+    xq_g, xs_g,
+    torch.stack(qw13).contiguous(), torch.stack(ws13).float().contiguous(),
+    torch.stack(qz13).contiguous(), expert_ids, block_m,
+    num_rows=num_post, out_dtype=torch.bfloat16,
+)
+
 # 显式指定 CUDA stream（所有 Python 封装均支持关键字参数 stream=，默认 None 使用当前流）
 side_stream = torch.cuda.Stream(device="cuda")
 h = tinyops.linear(x, weight, bias, stream=side_stream)
@@ -320,7 +362,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 
 ## 测试用例分布
 
-当前共 4179 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + quantize 146 + silu_and_mul_quant 62 + linear_w8a8 56 + awq 140 + linear_w4a16 121 + linear_w4a8 87 + stream 参数 39），覆盖：
+当前共 5175 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 133 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 79 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + attention_gdn 104 + linear 169 + attention_prefill 453 + attention_decode 111 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + quantize 146 + silu_and_mul_quant 62 + linear_w8a8 56 + awq 140 + linear_w4a16 121 + linear_w4a8 87 + moe 296 + grouped_gemm_w8a8 96 + grouped_gemm_w4a8 116 + stream 参数 46），覆盖：
 
 - 3 种 dtype × CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -376,7 +418,16 @@ tinyops/
 │   ├── cu_seqlens_from_grid/
 │   ├── adarmsnorm/
 │   ├── apply_rope/
-│   └── embedding/
+│   ├── embedding/
+│   ├── topk_softmax/
+│   ├── shared_expert_gate/
+│   ├── moe_align_block_size/
+│   ├── moe_permute/
+│   ├── grouped_gemm/
+│   ├── grouped_gemm_w8a8/
+│   ├── grouped_gemm_w4a8/
+│   ├── moe_sum_reduce/
+│   └── moe_topk_sum/
 ├── 3rdparty/
 │   └── cutlass/           # 可选 CUTLASS 源码（linear 的 CUDA GEMM 后端）
 └── docs/                  # 算子文档与规划
@@ -418,5 +469,14 @@ tinyops/
     ├── cu_seqlens_from_grid/
     ├── adarmsnorm/
     ├── apply_rope/
-    └── embedding/
+    ├── embedding/
+    ├── topk_softmax/
+    ├── shared_expert_gate/
+    ├── moe_align_block_size/
+    ├── moe_permute/
+    ├── grouped_gemm/
+    ├── grouped_gemm_w8a8/
+    ├── grouped_gemm_w4a8/
+    ├── moe_sum_reduce/
+    └── moe_topk_sum/
 ```

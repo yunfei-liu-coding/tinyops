@@ -1,6 +1,6 @@
 # 算子规划与 pi0.5 实现优先级
 
-本文档汇总 pi0.5 的算子需求与实现优先级，以及参考仓库 `hpc-ops` / `phyai` / `flashinfer_org` / `sglang` 的算子规划清单。已实现算子的接口、公式与文档见 [README](../README.md#已实现算子)。
+本文档汇总 pi0.5 的算子需求与实现优先级、Qwen3 / Qwen3.5 / Qwen3-VL / Qwen4-35B-A3B 的算子规划，以及参考仓库 `hpc-ops` / `phyai` / `flashinfer_org` / `sglang` 的算子规划清单。已实现算子的接口、公式与文档见 [README](../README.md#已实现算子)。
 
 ## pi0.5 算子需求与实现优先级
 
@@ -158,6 +158,89 @@ P0 的 8 个逐元素 / 行归约算子已全部落地（新增 6 个：`gelu`�
 **P2：整块融合与量化**
 
 8. 视觉塔整块融合、DeepStack 注入与 QK-Norm+RoPE 的全层融合；FP8/低精度视觉塔（参考 flashinfer/sglang 量化路径）。
+
+## Qwen4-35B-A3B（Qwen4-Exp）算子规划
+
+参考实现位于本地 sglang 仓库 `D:/work2027/sglang/python/sglang/`：模型 `srt/models/qwen4_exp.py`（配置 `srt/configs/qwen4_exp.py`，MTP `srt/models/qwen4_exp_mtp.py`），超连接 `srt/layers/hyperconnection.py`，QSA 稀疏注意力 `srt/layers/attention/qsa/`，专用 kernel `kernels/ops/{embeddings/qwen4_ngram.py, mamba/qwen4_short_conv.py, elementwise/qwen4_gate.py, elementwise/hc_combine*.py, gemm/hc_mix*.py, layernorm/{mhc*.py, grouped_gemma_rmsnorm.py}}`；部署配置见 `cli/_commands/Qwen--Qwen4-35B-A3B.json`（`--qsa-indexer-dtype fp8_e4m3`、NEXTN MTP、PLE offload）。
+
+Qwen4-35B-A3B 的模型类型为 `qwen4_moe`（映射到 `Qwen4ExpForConditionalGeneration`），是在 Qwen3.5 混合架构（GDN 线性注意力层 + full attention 层）上的扩展：
+
+- **MoE**：35B 总参数 / 3B 激活，`num_experts_per_tok=8`，`Qwen2MoeSparseMoeBlock`（共享专家 + `shared_expert_gate` sigmoid 门控）
+- **mHC 超连接**：每层 attn / FFN 各一份 `GatedResidual`，`hc_count=4`、`hc_lowrank=320`（默认）、`hidden_size=2560`、`hc_per_branch_norm=True`；MTP 时流数 +1
+- **PLE（Per-Layer Embedding）**：`ple_layer_ids` 指定层注入 n-gram 嵌入，`ngram_size=3`、`heads_per_ngram=8` → `16 heads`、`ngram_vocab_size_base≈20M`、`ple_conv_kernel_size=4`（dilation=3，state_len=9）
+- **QSA（Qwen Sparse Attention）**：compressed indexer（MQA：1 KV head / 4 index heads / `head_dim=128`），`compress_ratio=4`（key 每 4 token 平均池化压缩），`budget=2048` → `block_topk=512`；打分 `sum_h relu(q·k)/sqrt(d)` → block top-k → 展开 token 索引 → 稀疏 GQA attention
+- **Attention 细节**：`attn_output_gate=True`（sigmoid 输出门控）、per-head GemmaRMSNorm、partial M-RoPE（`partial_rotary_factor=0.25`、`mrope_interleaved=True`）、KV FP4（E2M1 + block16 scale）假量化 round-trip（`kv_fp4_quant`）
+- **MTP**：NEXTN 草稿层（1 层 full attention，复用主模型算子，index top-k 可跨步复用）
+- **视觉塔**：Qwen3-VL 系（`depth=27`、`hidden=1152`、`out_hidden_size=2048`）
+
+### 与现有算子的复用关系
+
+| 模块 | tinyops 对应 | 状态 |
+|---|---|---|
+| GDN 线性注意力层 | `causal_conv` / `causal_conv_decode`、`l2_norm`、`attention_gdn`、`rmsnorm_silu_mul`（对应 `RMSNormGated`） | ✅ 已实现（MTP verify 路径语义待对齐） |
+| Full attention 基础 | `gemma_rmsnorm`、`mrope_cos_sin` + `apply_rope`（partial rotary + interleaved M-RoPE）、`sigmoid_gate_mul`（`attn_output_gate`）、`attention_prefill` / `attention_decode`、`paged_kv_write` | ✅ 已实现（dense 路径；QSA 稀疏路径见下） |
+| 通用线性 / 嵌入 / 激活 | `linear`、`linear_w8a8` / `linear_w4a16` / `linear_w4a8`、`embedding`、`silu_and_mul`、`gelu_tanh`、`layernorm`、`add_gemma_rmsnorm`、`norm_quant` 融合系列 | ✅ 已实现 |
+| 视觉塔 | `patch_embed`、`bilinear_pos_embed`、`vision_rope_cos_sin`、`deepstack_add`、`masked_scatter`、`masked_embedding_lookup`、`pack_rows` / `unpad`、`cu_seqlens_from_grid` | ✅ 基本覆盖 |
+| MoE 全链路 | `topk_softmax`、`shared_expert_gate`、`moe_align_block_size`、`moe_permute`、`grouped_gemm`、`grouped_gemm_w8a8`、`grouped_gemm_w4a8`、`moe_sum_reduce`、`moe_topk_sum` | ✅ P0 基础链路已实现，量化 expert GEMM（W8A8 / AWQ W4A8）已补充（各算子文档见 `docs/<op>/README.md`；`fused_experts` 融合与 W4A16 expert GEMM 留待后续） |
+| mHC 超连接 | — | ❌ 需新增（`gated_residual` 语义不同，不可复用） |
+| PLE | — | ❌ 需新增（short conv 可在 `causal_conv` 上扩展 dilation） |
+| QSA 稀疏注意力 | — | ❌ 需新增（flashinfer 已有 `qsa_sparse_paged_attention` / `qsa_topk_indexer` 参考） |
+
+### 需要新增的算子
+
+| 类别 | 算子 | 说明 | 精度 |
+|---|---|---|---|
+| MoE | `topk_softmax` / `moe_fused_gate` | router 打分、top-k（`num_experts_per_tok=8`）、softmax、重归一化；decode 小 M 可加 `router_gemv`（✅ `topk_softmax` 已实现，`moe_fused_gate` / `router_gemv` 留待后续） | BF16 / FP16 / FP32 |
+| MoE | `moe_align_block_size` | token 按 expert 计数 + 前缀和，输出按 block 对齐的排序索引、每 block expert id 与有效 padded 行数（✅ 已实现） | int32 |
+| MoE | `moe_permute_prepare` | 按 expert 重排 token（可选融合量化），记录回收索引（✅ `moe_permute` 已实现基础行重排，融合量化留待后续） | BF16 / FP16 |
+| MoE | `grouped_gemm` / `fused_experts` | 按 expert 分组 GEMM：gate_up 投影 → `silu_and_mul` → down 投影；BF16 起步，后续做 W8A8 / W4A8 / W4A16 量化 expert GEMM（✅ `grouped_gemm` SIMT 基线、量化 `grouped_gemm_w8a8` / `grouped_gemm_w4a8` 已实现；浮点 Tensor Core / W4A16 / `fused_experts` 融合留待后续） | BF16 / FP16 / W8A8 / W4A8 |
+| MoE | `moe_topk_sum` / `moe_sum_reduce` | top-k 加权归约回 token 顺序（✅ 已实现） | FP32 / BF16 |
+| MoE | `shared_expert_gate` | `sigmoid(x @ w) * shared_expert_out`（共享专家门控）（✅ 已实现） | BF16 / FP16 |
+| mHC | `grouped_gemma_rmsnorm` | 对 `hc*hidden=10240` 按 `group=hidden=2560` 分组的 GemmaRMSNorm（`1 + weight`）；mHC 的 `hc_norm` 与 PLE 的三个 norm 共用 | BF16 / FP16 / FP32 |
+| mHC | `hc_mix` | 低秩读：`down(hc*hidden → lowrank) → silu(/hc) → up(lowrank → hc*hidden) → sigmoid → 4 流加权平均` → `(T, hidden)` | BF16 / FP16 |
+| mHC | `hc_combine` | 写回：`g = 2 * sigmoid(x_norm @ W_inject^T / hc)`，`out = R + block_out ⊗ g` → `(T, hc*hidden)` | BF16 / FP16 |
+| mHC | `hc_combine_norm` / `hc_combine_apply_norm` | combine 与下一层 `grouped_gemma_rmsnorm` 融合（decode 用 apply_norm 变体） | BF16 / FP16 |
+| mHC | `fused_hc_head` | 末层把 4 流合并为 hidden（MTP 时流数 +1） | BF16 / FP16 |
+| PLE | `qwen4_ngram_hash` | 3-token 上下文 × 16 heads 的 splitmix64 哈希（含 eos 处理、每 head 词表大小与 offset）→ int64 ids | int64 |
+| PLE | `ngram_embedding_gather` / `reduce` | 大表（`ngram_vocab_size_base≈20M` × 16 heads 分片）按 id gather + 16 head 求和 × `weight_scale`；支持 pinned host / mmap offload 与 fp8 表 → bf16；TP 分片越界置零 | BF16 / FP8 |
+| PLE | `qwen4_gate_value` / `qwen4_gate_reduce` | `gate = (key_norm · query_norm).sum(-1) / sqrt(hidden)` → `|g|^0.5 * sign(g)` → sigmoid → × value（融合版一次算 key/query/value） | BF16 / FP16 |
+| PLE | PLE short conv 扩展 | 现有 `causal_conv` / `causal_conv_decode` 支持 **dilation**（kernel=4、dilation=3、state_len=9）、channels=10240、varlen、state pool 写回；对应 `short_conv_state` / `varlen_conv` / MTP `verify_conv` | BF16 / FP16 |
+| QSA | `qsa_index_q_norm_rope_store` | indexer Q：GemmaRMSNorm + M-RoPE + 写缓冲（可选 fp8 量化） | BF16 / FP8 |
+| QSA | `qsa_index_k_compress_store` | indexer K：按 `compress_ratio=4` 平均池化压缩 + GemmaRMSNorm + M-RoPE + 写缓冲 | BF16 / FP8 |
+| QSA | `qsa_mqa_logits` | MQA 打分（1 KV head / 4 index heads / d=128）：`sum_h relu(q·k)/sqrt(d)`，paged / varlen | BF16 / FP8 |
+| QSA | `qsa_topk` | block 级 top-k（`block_topk = budget / compress_ratio ∈ {512, 2048}`） | FP32 |
+| QSA | `expand_qsa_block_indices` | block top-k → token 索引（排序 + 有效计数） | int32 |
+| QSA | `sparse_gqa_prefill` / `sparse_gqa_decode` | 按 topk 索引的稀疏 GQA attention（prefill padded/ragged，decode paged + split-K 合并；含 MTP verify 变体） | BF16 / FP16 |
+| QSA | `gather_qsa_compressed_keys` / `pack_qsa_prefill_kv` | 把选中块的压缩 KV 聚合成连续 KV | BF16 / FP16 |
+| QSA / KV | `fake_quant_compressed_kv` / `dequant_compressed_kv_fp4` | Qwen4 checkpoint 的 KV FP4（E2M1 + block16 scale）假量化 round-trip 与反量化 | FP4 / BF16 |
+| 量化（P2） | `per_token_group_quant_fp8`、`fp8_scaled_mm` | FP8 量化与 GEMM（indexer fp8 打分、FP8 checkpoint 线性层）；**需 SM90+** | FP8 |
+| 量化（P2） | NVFP4 / MXFP8 系列 | `Qwen4-35B-A3B-NVFP4` / `-FP8` 变体的低精度权重与 expert GEMM | NVFP4 / MXFP8 |
+| 融合（P2） | `fused_qk_gemma_rmsnorm_rope_gate`、`fused_hc_mix`、`rope_norm_store_kv`、`fused_qkvzba_split_reshape_cat`、`fused_sampler` | QK-Norm + partial M-RoPE + output gate 融合、mHC 边界融合、GDN 投影切分、lm_head 采样 | BF16 / FP16 |
+
+### 实施优先级
+
+**P0：文本主干（BF16，可跑通 GDN + full attention + MoE + mHC + PLE）**
+
+1. ✅ MoE 全链路（基础原语已实现）：`topk_softmax` → `moe_align_block_size` → `moe_permute` → `grouped_gemm` → `moe_sum_reduce` / `moe_topk_sum`，加 `shared_expert_gate`，以及量化 expert GEMM `grouped_gemm_w8a8` / `grouped_gemm_w4a8`（各算子文档见 `docs/<op>/README.md`）；`moe_fused_gate`、`fused_experts` 融合与浮点 Tensor Core / W4A16 expert GEMM 留待后续。
+2. mHC：`grouped_gemma_rmsnorm` → `hc_mix` → `hc_combine` → `hc_combine_norm` → `fused_hc_head`。
+3. PLE：`qwen4_ngram_hash` → `ngram_embedding_gather` / `reduce` → `qwen4_gate_value` / `qwen4_gate_reduce` → `causal_conv` / `causal_conv_decode` 扩展 dilation + state pool（PLE short conv）。
+
+**P1：QSA 稀疏注意力、MTP 与视觉收尾**
+
+4. QSA indexer：`qsa_index_q_norm_rope_store`、`qsa_index_k_compress_store`、`qsa_mqa_logits`、`qsa_topk`、`expand_qsa_block_indices`。
+5. QSA sparse attention：`sparse_gqa_prefill`、`sparse_gqa_decode`、`gather_qsa_compressed_keys` / `pack_qsa_prefill_kv`；`fake_quant_compressed_kv` / `dequant_compressed_kv_fp4`。
+6. MTP（NEXTN）verify 变体：GDN verify、PLE short conv verify、稀疏 attention verify；视觉塔按 Qwen3-VL 路径复用现有算子收尾。
+
+**P2：低精度与融合**
+
+7. FP8：`per_token_group_quant_fp8`、`fp8_scaled_mm`（indexer fp8 打分需 SM90+）；NVFP4 / MXFP8（Blackwell 专用）。
+8. ✅ 量化 expert GEMM：`grouped_gemm_w8a8`（int8 Tensor Core + per-token/per-channel 反量化）与 `grouped_gemm_w4a8`（AWQ int4→int8 解包 + int8 Tensor Core + 分组反量化）已实现（[docs/grouped_gemm_w8a8](grouped_gemm_w8a8/README.md)、[docs/grouped_gemm_w4a8](grouped_gemm_w4a8/README.md)）；W4A16 expert GEMM 待补。
+9. 融合：`fused_qk_gemma_rmsnorm_rope_gate`、`fused_hc_mix`、mHC 边界融合、`rope_norm_store_kv`、`fused_qkvzba_split_reshape_cat`、`fused_sampler`。
+
+### 最小可用算子集合与硬件约束
+
+- **Qwen4-35B-A3B 增量**：MoE 全链路 + mHC（`grouped_gemma_rmsnorm`、`hc_mix`、`hc_combine(_norm)`、`fused_hc_head`）+ PLE（`qwen4_ngram_hash`、ngram gather/reduce、`qwen4_gate_*`、dilated short conv）+ QSA（indexer + sparse GQA + 压缩 KV 假量化），其余复用 Qwen3.5 / Qwen3-VL 算子。
+- **硬件约束**：sglang 官方配置要求 `--qsa-indexer-dtype fp8_e4m3`（SM90+）；本机 RTX 3080 Ti（sm_86）无 FP8 Tensor Core，indexer 打分与稀疏 attention 需走 BF16（或 int8 Tensor Core 近似）路径；MoE expert GEMM 用 BF16 或 W8A8 / W4A8 量化路径（`grouped_gemm_w8a8` / `grouped_gemm_w4a8` 使用 sm_80+ 的 int8 `mma.m16n8k32`）；mHC / PLE 全程 BF16 / FP32。
 
 ## 规划算子（参考 `D:/work2027/hpc-ops`）
 

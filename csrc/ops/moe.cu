@@ -1,0 +1,1337 @@
+/*!
+ * \file tinyops/ops/moe.cu
+ * \brief Mixture-of-Experts primitives (Qwen4-35B-A3B / Qwen2Moe / Qwen3-MoE):
+ * routing (topk_softmax), shared-expert sigmoid gate (shared_expert_gate),
+ * expert block alignment (moe_align_block_size), token permutation
+ * (moe_permute), grouped expert GEMM (grouped_gemm) and weighted reduction
+ * (moe_sum_reduce / moe_topk_sum).
+ *
+ * Typical pipeline (per MoE layer):
+ *   weights, ids = topk_softmax(router_logits, k)
+ *   sorted_ids, expert_ids, num_post = moe_align_block_size(ids, E, block_m)
+ *   xp = moe_permute(hidden, sorted_ids, k)
+ *   gate_up = grouped_gemm(xp, w13, expert_ids, block_m)
+ *   act = silu_and_mul(gate_up[:, :I], gate_up[:, I:])
+ *   down = grouped_gemm(act, w2, expert_ids, block_m)
+ *   out = moe_sum_reduce(down, weights, sorted_ids, k, num_tokens)
+ *   out += shared_expert_gate(hidden, gate_w, shared_expert_out)
+ */
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <type_traits>
+#include <vector>
+
+#include <ATen/Dispatch.h>
+
+#include "tinyops/common.h"
+#include "tinyops/ops.h"
+#include "tinyops/row_norm.h"
+
+namespace tinyops {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Shared CUDA helpers
+// ---------------------------------------------------------------------------
+template <int kThreads>
+__device__ __forceinline__ float BlockReduceMax(float val, float* shared) {
+  static_assert(kThreads % 32 == 0 && kThreads <= 1024);
+  constexpr int kWarps = kThreads / 32;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val = fmaxf(val, __shfl_down_sync(0xffffffffu, val, offset));
+  }
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  if (lane == 0) {
+    shared[warp] = val;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < kWarps) ? shared[lane] : -INFINITY;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, offset));
+    }
+    if (lane == 0) {
+      shared[0] = v;
+    }
+  }
+  __syncthreads();
+  const float result = shared[0];
+  __syncthreads();
+  return result;
+}
+
+// Block-wide argmax with lower-index tie-breaking; result broadcast to all threads.
+template <int kThreads>
+__device__ __forceinline__ void BlockReduceArgMax(float val, int idx, float* shared_v,
+                                                  int* shared_i, float& out_val, int& out_idx) {
+  static_assert(kThreads % 32 == 0 && kThreads <= 1024);
+  constexpr int kWarps = kThreads / 32;
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, val, offset);
+    const int oi = __shfl_down_sync(0xffffffffu, idx, offset);
+    if (ov > val || (ov == val && oi < idx)) {
+      val = ov;
+      idx = oi;
+    }
+  }
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  if (lane == 0) {
+    shared_v[warp] = val;
+    shared_i[warp] = idx;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < kWarps) ? shared_v[lane] : -INFINITY;
+    int i = (lane < kWarps) ? shared_i[lane] : 0x7fffffff;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, v, offset);
+      const int oi = __shfl_down_sync(0xffffffffu, i, offset);
+      if (ov > v || (ov == v && oi < i)) {
+        v = ov;
+        i = oi;
+      }
+    }
+    if (lane == 0) {
+      shared_v[0] = v;
+      shared_i[0] = i;
+    }
+  }
+  __syncthreads();
+  out_val = shared_v[0];
+  out_idx = shared_i[0];
+  __syncthreads();
+}
+
+__host__ __device__ __forceinline__ int64_t ReadIndex(const void* ptr, int64_t i, bool is64) {
+  return is64 ? reinterpret_cast<const int64_t*>(ptr)[i]
+              : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ptr)[i]);
+}
+
+template <typename scalar_t>
+__global__ void CastFloatToScalarKernel(const float* __restrict__ src, scalar_t* __restrict__ dst,
+                                        int64_t n) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (; idx < n; idx += stride) {
+    dst[idx] = static_cast<scalar_t>(src[idx]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// topk_softmax
+// ---------------------------------------------------------------------------
+template <typename scalar_t>
+void TopkSoftmaxCpu(const scalar_t* logits, float* weights, int32_t* ids, int64_t rows,
+                    int64_t experts, int64_t k, bool normalize) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  std::vector<float> probs(static_cast<size_t>(experts));
+  std::vector<uint8_t> used(static_cast<size_t>(experts));
+  for (int64_t r = 0; r < rows; ++r) {
+    const scalar_t* lr = logits + r * experts;
+    float row_max = neg_inf;
+    for (int64_t e = 0; e < experts; ++e) {
+      const float v = static_cast<float>(lr[e]);
+      if (v > row_max) row_max = v;
+    }
+    double sum = 0.0;
+    for (int64_t e = 0; e < experts; ++e) {
+      const float v = static_cast<float>(lr[e]);
+      const double p =
+          (v == neg_inf) ? 0.0 : std::exp(static_cast<double>(v) - static_cast<double>(row_max));
+      probs[static_cast<size_t>(e)] = static_cast<float>(p);
+      sum += p;
+    }
+    const double inv_sum = sum > 0.0 ? 1.0 / sum : 0.0;
+    for (int64_t e = 0; e < experts; ++e) {
+      probs[static_cast<size_t>(e)] = static_cast<float>(probs[static_cast<size_t>(e)] * inv_sum);
+      used[static_cast<size_t>(e)] = 0;
+    }
+    float top_sum = 0.0f;
+    for (int64_t j = 0; j < k; ++j) {
+      int64_t best = -1;
+      float best_val = neg_inf;
+      for (int64_t e = 0; e < experts; ++e) {
+        if (used[static_cast<size_t>(e)]) continue;
+        const float w = probs[static_cast<size_t>(e)];
+        if (best < 0 || w > best_val) {
+          best = e;
+          best_val = w;
+        }
+      }
+      used[static_cast<size_t>(best)] = 1;
+      ids[r * k + j] = static_cast<int32_t>(best);
+      weights[r * k + j] = best_val;
+      top_sum += best_val;
+    }
+    if (normalize && top_sum > 0.0f) {
+      const float inv = 1.0f / top_sum;
+      for (int64_t j = 0; j < k; ++j) {
+        weights[r * k + j] *= inv;
+      }
+    }
+  }
+}
+
+template <typename scalar_t, int kThreads>
+__global__ void TopkSoftmaxKernel(const scalar_t* __restrict__ logits,
+                                  float* __restrict__ weights, int32_t* __restrict__ ids,
+                                  int64_t rows, int64_t experts, int64_t k, bool normalize) {
+  __shared__ float red_v[kThreads / 32];
+  __shared__ int red_i[kThreads / 32];
+  extern __shared__ float s_probs[];
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const scalar_t* lr = logits + row * experts;
+    float local_max = -INFINITY;
+    for (int64_t e = tid; e < experts; e += kThreads) {
+      const float v = static_cast<float>(lr[e]);
+      if (v > local_max) local_max = v;
+    }
+    const float row_max = BlockReduceMax<kThreads>(local_max, red_v);
+    float local_sum = 0.0f;
+    for (int64_t e = tid; e < experts; e += kThreads) {
+      const float v = static_cast<float>(lr[e]);
+      const float p = (v == -INFINITY) ? 0.0f : expf(v - row_max);
+      s_probs[e] = p;
+      local_sum += p;
+    }
+    const float total = BlockReduceSum<kThreads>(local_sum, red_v);
+    const float inv_total = total > 0.0f ? 1.0f / total : 0.0f;
+    for (int64_t e = tid; e < experts; e += kThreads) {
+      s_probs[e] *= inv_total;
+    }
+    __syncthreads();
+    for (int64_t j = 0; j < k; ++j) {
+      float best_val = -INFINITY;
+      int best_idx = 0x7fffffff;
+      for (int64_t e = tid; e < experts; e += kThreads) {
+        const float w = s_probs[e];
+        const int ei = static_cast<int>(e);
+        if (w > best_val || (w == best_val && ei < best_idx)) {
+          best_val = w;
+          best_idx = ei;
+        }
+      }
+      float gv = -INFINITY;
+      int gi = 0;
+      BlockReduceArgMax<kThreads>(best_val, best_idx, red_v, red_i, gv, gi);
+      if (tid == 0) {
+        ids[row * k + j] = gi;
+        weights[row * k + j] = gv;
+        s_probs[gi] = -INFINITY;
+      }
+      __syncthreads();
+    }
+    if (tid == 0 && normalize) {
+      float sum = 0.0f;
+      for (int64_t j = 0; j < k; ++j) {
+        sum += weights[row * k + j];
+      }
+      if (sum > 0.0f) {
+        const float inv = 1.0f / sum;
+        for (int64_t j = 0; j < k; ++j) {
+          weights[row * k + j] *= inv;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <typename scalar_t>
+void LaunchTopkSoftmaxCuda(const scalar_t* logits, float* weights, int32_t* ids, int64_t rows,
+                           int64_t experts, int64_t k, bool normalize, cudaStream_t stream) {
+  if constexpr (!std::is_same_v<scalar_t, double>) {
+    constexpr int kThreads = 256;
+    constexpr int64_t kMaxBlocks = 65535;
+    const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
+    const size_t smem = static_cast<size_t>(experts) * sizeof(float);
+    TopkSoftmaxKernel<scalar_t, kThreads>
+        <<<blocks, kThreads, smem, stream>>>(logits, weights, ids, rows, experts, k, normalize);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// shared_expert_gate
+// ---------------------------------------------------------------------------
+template <typename scalar_t>
+void SharedExpertGateCpu(const scalar_t* x, const scalar_t* weight, const scalar_t* out,
+                         scalar_t* y, int64_t rows, int64_t hidden) {
+  for (int64_t r = 0; r < rows; ++r) {
+    const scalar_t* xr = x + r * hidden;
+    double dot = 0.0;
+    for (int64_t i = 0; i < hidden; ++i) {
+      dot += static_cast<double>(xr[i]) * static_cast<double>(weight[i]);
+    }
+    const float gate = 1.0f / (1.0f + std::exp(-static_cast<float>(dot)));
+    const scalar_t* orow = out + r * hidden;
+    scalar_t* yrow = y + r * hidden;
+    for (int64_t i = 0; i < hidden; ++i) {
+      yrow[i] = static_cast<scalar_t>(static_cast<float>(orow[i]) * gate);
+    }
+  }
+}
+
+template <typename scalar_t, int kThreads>
+__global__ void SharedExpertGateKernel(const scalar_t* __restrict__ x,
+                                       const scalar_t* __restrict__ weight,
+                                       const scalar_t* __restrict__ out, scalar_t* __restrict__ y,
+                                       int64_t rows, int64_t hidden, bool vectorized) {
+  using Traits = RowVecTraits<scalar_t>;
+  __shared__ float shared[kThreads / 32];
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const scalar_t* xr = x + row * hidden;
+    const scalar_t* orow = out + row * hidden;
+    scalar_t* yrow = y + row * hidden;
+    float dot = 0.0f;
+    if (vectorized) {
+      const int64_t nvec = hidden / Traits::kElems;
+      const typename Traits::Raw* xv = reinterpret_cast<const typename Traits::Raw*>(xr);
+      const typename Traits::Raw* wv = reinterpret_cast<const typename Traits::Raw*>(weight);
+      for (int64_t i = tid; i < nvec; i += kThreads) {
+        float f[Traits::kElems];
+        float w[Traits::kElems];
+        Traits::Unpack(xv[i], f);
+        Traits::Unpack(wv[i], w);
+#pragma unroll
+        for (int k = 0; k < Traits::kElems; ++k) {
+          dot += f[k] * w[k];
+        }
+      }
+    } else {
+      for (int64_t i = tid; i < hidden; i += kThreads) {
+        dot += static_cast<float>(xr[i]) * static_cast<float>(weight[i]);
+      }
+    }
+    const float total = BlockReduceSum<kThreads>(dot, shared);
+    const float gate = 1.0f / (1.0f + expf(-total));
+    if (vectorized) {
+      const int64_t nvec = hidden / Traits::kElems;
+      const typename Traits::Raw* ov = reinterpret_cast<const typename Traits::Raw*>(orow);
+      typename Traits::Raw* yv = reinterpret_cast<typename Traits::Raw*>(yrow);
+      for (int64_t i = tid; i < nvec; i += kThreads) {
+        float f[Traits::kElems];
+        Traits::Unpack(ov[i], f);
+#pragma unroll
+        for (int k = 0; k < Traits::kElems; ++k) {
+          f[k] *= gate;
+        }
+        yv[i] = Traits::Pack(f);
+      }
+    } else {
+      for (int64_t i = tid; i < hidden; i += kThreads) {
+        yrow[i] = static_cast<scalar_t>(static_cast<float>(orow[i]) * gate);
+      }
+    }
+  }
+}
+
+template <typename scalar_t>
+void LaunchSharedExpertGateCuda(const scalar_t* x, const scalar_t* weight, const scalar_t* out,
+                                scalar_t* y, int64_t rows, int64_t hidden, cudaStream_t stream) {
+  if constexpr (!std::is_same_v<scalar_t, double>) {
+    constexpr int kElems = RowVecTraits<scalar_t>::kElems;
+    const bool vectorized = hidden % kElems == 0 && IsAligned16(x) && IsAligned16(weight) &&
+                            IsAligned16(out) && IsAligned16(y);
+    const int64_t work = vectorized ? hidden / kElems : hidden;
+    constexpr int64_t kMaxBlocks = 65535;
+    const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
+    if (work <= 32) {
+      SharedExpertGateKernel<scalar_t, 32><<<blocks, 32, 0, stream>>>(x, weight, out, y, rows,
+                                                                       hidden, vectorized);
+    } else if (work <= 64) {
+      SharedExpertGateKernel<scalar_t, 64><<<blocks, 64, 0, stream>>>(x, weight, out, y, rows,
+                                                                       hidden, vectorized);
+    } else if (work <= 128) {
+      SharedExpertGateKernel<scalar_t, 128><<<blocks, 128, 0, stream>>>(x, weight, out, y, rows,
+                                                                         hidden, vectorized);
+    } else {
+      SharedExpertGateKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, weight, out, y, rows,
+                                                                         hidden, vectorized);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// moe_align_block_size
+// ---------------------------------------------------------------------------
+template <typename idx_t>
+void MoeAlignBlockSizeCpu(const idx_t* ids, int32_t* sorted_ids, int32_t* expert_ids,
+                          int32_t* num_post, int64_t num_assignments, int64_t num_experts,
+                          int64_t block_size, int64_t max_padded, int64_t max_blocks) {
+  if (max_padded > 0) {
+    std::fill(sorted_ids, sorted_ids + max_padded, static_cast<int32_t>(num_assignments));
+  }
+  if (max_blocks > 0) {
+    std::fill(expert_ids, expert_ids + max_blocks, static_cast<int32_t>(-1));
+  }
+  std::vector<int64_t> counts(static_cast<size_t>(num_experts), 0);
+  for (int64_t i = 0; i < num_assignments; ++i) {
+    const int64_t e = static_cast<int64_t>(ids[i]);
+    TORCH_CHECK(e >= 0 && e < num_experts, "tinyops.moe_align_block_size: topk_ids[", i, "] = ", e,
+                " is out of range [0, ", num_experts, ")");
+    ++counts[static_cast<size_t>(e)];
+  }
+  std::vector<int64_t> offsets(static_cast<size_t>(num_experts), 0);
+  int64_t total = 0;
+  int64_t block_cursor = 0;
+  for (int64_t e = 0; e < num_experts; ++e) {
+    offsets[static_cast<size_t>(e)] = total;
+    const int64_t count = counts[static_cast<size_t>(e)];
+    const int64_t padded = CeilDiv(count, block_size) * block_size;
+    const int64_t nb = padded / block_size;
+    for (int64_t b = 0; b < nb; ++b) {
+      expert_ids[block_cursor + b] = static_cast<int32_t>(e);
+    }
+    block_cursor += nb;
+    total += padded;
+  }
+  std::vector<int64_t> cursor = offsets;
+  for (int64_t i = 0; i < num_assignments; ++i) {
+    const int64_t e = static_cast<int64_t>(ids[i]);
+    const int64_t pos = cursor[static_cast<size_t>(e)]++;
+    sorted_ids[pos] = static_cast<int32_t>(i);
+  }
+  num_post[0] = static_cast<int32_t>(total);
+}
+
+__global__ void MoeAlignBlockSizeKernel(const void* __restrict__ topk_ids, bool ids64,
+                                        int32_t* __restrict__ sorted_ids,
+                                        int32_t* __restrict__ expert_ids,
+                                        int32_t* __restrict__ num_post, int64_t num_assignments,
+                                        int64_t num_experts, int64_t block_size,
+                                        int64_t max_padded, int64_t max_blocks) {
+  extern __shared__ int32_t s_buf[];
+  int32_t* counts = s_buf;
+  int32_t* offsets = s_buf + num_experts;
+  int32_t* cursors = s_buf + 2 * num_experts;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nt = static_cast<int>(blockDim.x);
+  for (int64_t e = tid; e < num_experts; e += nt) {
+    counts[e] = 0;
+  }
+  for (int64_t i = tid; i < max_padded; i += nt) {
+    sorted_ids[i] = static_cast<int32_t>(num_assignments);
+  }
+  for (int64_t i = tid; i < max_blocks; i += nt) {
+    expert_ids[i] = -1;
+  }
+  __syncthreads();
+  for (int64_t i = tid; i < num_assignments; i += nt) {
+    const int32_t e = static_cast<int32_t>(ReadIndex(topk_ids, i, ids64));
+    atomicAdd(&counts[e], 1);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int64_t total = 0;
+    int64_t block_cursor = 0;
+    for (int64_t e = 0; e < num_experts; ++e) {
+      const int64_t count = counts[e];
+      offsets[e] = static_cast<int32_t>(total);
+      cursors[e] = 0;
+      const int64_t padded = ((count + block_size - 1) / block_size) * block_size;
+      const int64_t nb = padded / block_size;
+      for (int64_t b = 0; b < nb; ++b) {
+        if (block_cursor + b < max_blocks) {
+          expert_ids[block_cursor + b] = static_cast<int32_t>(e);
+        }
+      }
+      block_cursor += nb;
+      total += padded;
+    }
+    num_post[0] = static_cast<int32_t>(total);
+  }
+  __syncthreads();
+  for (int64_t i = tid; i < num_assignments; i += nt) {
+    const int32_t e = static_cast<int32_t>(ReadIndex(topk_ids, i, ids64));
+    const int32_t pos = offsets[e] + atomicAdd(&cursors[e], 1);
+    sorted_ids[pos] = static_cast<int32_t>(i);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// moe_permute
+// ---------------------------------------------------------------------------
+template <typename idx_t>
+void MoePermuteCpu(const uint8_t* x, const idx_t* ids, uint8_t* y, int64_t padded_rows,
+                   int64_t num_assignments, int64_t topk, int64_t row_bytes) {
+  for (int64_t p = 0; p < padded_rows; ++p) {
+    const int64_t id = static_cast<int64_t>(ids[p]);
+    uint8_t* drow = y + p * row_bytes;
+    if (id >= 0 && id < num_assignments) {
+      const int64_t token = id / topk;
+      std::memcpy(drow, x + token * row_bytes, static_cast<size_t>(row_bytes));
+    } else {
+      std::memset(drow, 0, static_cast<size_t>(row_bytes));
+    }
+  }
+}
+
+template <typename idx_t>
+__global__ void MoePermuteKernel(const uint8_t* __restrict__ x, const idx_t* __restrict__ ids,
+                                 uint8_t* __restrict__ y, int64_t padded_rows,
+                                 int64_t num_assignments, int64_t topk, int64_t row_bytes,
+                                 bool vec_ok) {
+  constexpr int kThreads = 256;
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int64_t p = blockIdx.x; p < padded_rows; p += gridDim.x) {
+    const int64_t id = static_cast<int64_t>(ids[p]);
+    uint8_t* drow = y + p * row_bytes;
+    if (id >= 0 && id < num_assignments) {
+      const uint8_t* srow = x + (id / topk) * row_bytes;
+      if (vec_ok) {
+        const int64_t nvec = row_bytes / 16;
+        const uint4* sv = reinterpret_cast<const uint4*>(srow);
+        uint4* dv = reinterpret_cast<uint4*>(drow);
+        for (int64_t i = tid; i < nvec; i += kThreads) {
+          dv[i] = sv[i];
+        }
+      } else {
+        for (int64_t i = tid; i < row_bytes; i += kThreads) {
+          drow[i] = srow[i];
+        }
+      }
+    } else {
+      if (vec_ok) {
+        const int64_t nvec = row_bytes / 16;
+        uint4* dv = reinterpret_cast<uint4*>(drow);
+        for (int64_t i = tid; i < nvec; i += kThreads) {
+          dv[i] = make_uint4(0, 0, 0, 0);
+        }
+      } else {
+        for (int64_t i = tid; i < row_bytes; i += kThreads) {
+          drow[i] = 0;
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// grouped_gemm
+// ---------------------------------------------------------------------------
+template <typename scalar_t>
+void GroupedGemmCpu(const scalar_t* x, const scalar_t* w, const scalar_t* bias, scalar_t* y,
+                    int64_t M, int64_t N, int64_t K, int64_t E, int64_t block_m,
+                    const void* expert_ids, bool ids64, int64_t num_rows) {
+  const int64_t num_blocks = CeilDiv(M, block_m);
+  const int64_t limit = std::min(M, num_rows);
+  for (int64_t b = 0; b < num_blocks; ++b) {
+    const int64_t e = ReadIndex(expert_ids, b, ids64);
+    const int64_t r0 = b * block_m;
+    const int64_t r1 = std::min(M, r0 + block_m);
+    if (e < 0 || e >= E || r0 >= limit) {
+      std::fill(y + r0 * N, y + r1 * N, static_cast<scalar_t>(0));
+      continue;
+    }
+    const scalar_t* w_e = w + e * N * K;
+    const scalar_t* b_e = bias != nullptr ? bias + e * N : nullptr;
+    for (int64_t r = r0; r < r1; ++r) {
+      scalar_t* yr = y + r * N;
+      if (r >= limit) {
+        std::fill(yr, yr + N, static_cast<scalar_t>(0));
+        continue;
+      }
+      const scalar_t* xr = x + r * K;
+      for (int64_t n = 0; n < N; ++n) {
+        const scalar_t* wn = w_e + n * K;
+        double acc = 0.0;
+        for (int64_t k = 0; k < K; ++k) {
+          acc += static_cast<double>(xr[k]) * static_cast<double>(wn[k]);
+        }
+        if (b_e != nullptr) {
+          acc += static_cast<double>(b_e[n]);
+        }
+        yr[n] = static_cast<scalar_t>(static_cast<float>(acc));
+      }
+    }
+  }
+}
+
+template <typename scalar_t, int BM>
+__global__ void GroupedGemmTiledKernel(const scalar_t* __restrict__ x,
+                                       const scalar_t* __restrict__ w,
+                                       const scalar_t* __restrict__ bias,
+                                       scalar_t* __restrict__ y, int64_t M, int64_t N, int64_t K,
+                                       int64_t E, const void* __restrict__ expert_ids,
+                                       bool ids64, const void* __restrict__ num_rows_ptr,
+                                       bool nr64) {
+  constexpr int BN = 64;
+  constexpr int BK = 32;
+  constexpr int kPad = BK + 1;
+  constexpr int TM = 4;
+  constexpr int TN = 4;
+  constexpr int kColGroups = BN / TN;
+  constexpr int kThreads = (BM / TM) * kColGroups;
+  const int64_t block_id = blockIdx.x;
+  const int64_t n_base = static_cast<int64_t>(blockIdx.y) * BN;
+  const int64_t r_base = block_id * BM;
+  const int64_t e = ReadIndex(expert_ids, block_id, ids64);
+  const int64_t nr = num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : M;
+  const int64_t limit = nr < M ? nr : M;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int col_group = tid % kColGroups;
+  const int row_group = tid / kColGroups;
+  const int r0 = row_group * TM;
+  const int c0 = col_group * TN;
+
+  if (e < 0 || e >= E || r_base >= limit) {
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+      const int64_t gr = r_base + r0 + i;
+      if (gr >= M) continue;
+#pragma unroll
+      for (int j = 0; j < TN; ++j) {
+        const int64_t gn = n_base + c0 + j;
+        if (gn < N) {
+          y[gr * N + gn] = static_cast<scalar_t>(0);
+        }
+      }
+    }
+    return;
+  }
+
+  float acc[TM][TN];
+#pragma unroll
+  for (int i = 0; i < TM; ++i) {
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+      acc[i][j] = 0.0f;
+    }
+  }
+  __shared__ float sx[BM][kPad];
+  __shared__ float sw[BN][kPad];
+  const scalar_t* w_e = w + e * N * K;
+  for (int64_t k0 = 0; k0 < K; k0 += BK) {
+    for (int idx = tid; idx < BM * BK; idx += kThreads) {
+      const int r = idx / BK;
+      const int kk = idx % BK;
+      const int64_t gr = r_base + r;
+      const int64_t gk = k0 + kk;
+      float v = 0.0f;
+      if (gr < M && gk < K) {
+        v = static_cast<float>(x[gr * K + gk]);
+      }
+      sx[r][kk] = v;
+    }
+    for (int idx = tid; idx < BN * BK; idx += kThreads) {
+      const int c = idx / BK;
+      const int kk = idx % BK;
+      const int64_t gn = n_base + c;
+      const int64_t gk = k0 + kk;
+      float v = 0.0f;
+      if (gn < N && gk < K) {
+        v = static_cast<float>(w_e[gn * K + gk]);
+      }
+      sw[c][kk] = v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+      float xv[TM];
+      float wv[TN];
+#pragma unroll
+      for (int i = 0; i < TM; ++i) {
+        xv[i] = sx[r0 + i][kk];
+      }
+#pragma unroll
+      for (int j = 0; j < TN; ++j) {
+        wv[j] = sw[c0 + j][kk];
+      }
+#pragma unroll
+      for (int i = 0; i < TM; ++i) {
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+          acc[i][j] += xv[i] * wv[j];
+        }
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int i = 0; i < TM; ++i) {
+    const int64_t gr = r_base + r0 + i;
+    if (gr >= M) continue;
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+      const int64_t gn = n_base + c0 + j;
+      if (gn >= N) continue;
+      float v = 0.0f;
+      if (gr < limit) {
+        v = acc[i][j];
+        if (bias != nullptr) {
+          v += static_cast<float>(bias[e * N + gn]);
+        }
+      }
+      y[gr * N + gn] = static_cast<scalar_t>(v);
+    }
+  }
+}
+
+template <typename scalar_t>
+__global__ void GroupedGemmRowKernel(const scalar_t* __restrict__ x,
+                                     const scalar_t* __restrict__ w,
+                                     const scalar_t* __restrict__ bias,
+                                     scalar_t* __restrict__ y, int64_t M, int64_t N, int64_t K,
+                                     int64_t E, int64_t block_m,
+                                     const void* __restrict__ expert_ids, bool ids64,
+                                     const void* __restrict__ num_rows_ptr, bool nr64) {
+  const int64_t r = blockIdx.x;
+  const int64_t n = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+  if (n >= N) return;
+  const int64_t nr =
+      num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : M;
+  const int64_t limit = nr < M ? nr : M;
+  const int64_t b = r / block_m;
+  const int64_t e = ReadIndex(expert_ids, b, ids64);
+  if (e < 0 || e >= E || r >= limit) {
+    y[r * N + n] = static_cast<scalar_t>(0);
+    return;
+  }
+  const scalar_t* xr = x + r * K;
+  const scalar_t* wn = w + (e * N + n) * K;
+  float acc = 0.0f;
+  for (int64_t k = 0; k < K; ++k) {
+    acc += static_cast<float>(xr[k]) * static_cast<float>(wn[k]);
+  }
+  if (bias != nullptr) {
+    acc += static_cast<float>(bias[e * N + n]);
+  }
+  y[r * N + n] = static_cast<scalar_t>(acc);
+}
+
+template <typename scalar_t>
+void LaunchGroupedGemmCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias, scalar_t* y,
+                           int64_t M, int64_t N, int64_t K, int64_t E, int64_t block_m,
+                           const void* expert_ids, bool ids64, const void* num_rows_ptr,
+                           bool nr64, cudaStream_t stream) {
+  const int64_t num_blocks = CeilDiv(M, block_m);
+  if (block_m == 8 || block_m == 16 || block_m == 32 || block_m == 64) {
+    const dim3 grid(static_cast<unsigned int>(num_blocks),
+                    static_cast<unsigned int>(CeilDiv(N, 64)));
+    if (block_m == 8) {
+      GroupedGemmTiledKernel<scalar_t, 8><<<grid, 32, 0, stream>>>(
+          x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+    } else if (block_m == 16) {
+      GroupedGemmTiledKernel<scalar_t, 16><<<grid, 64, 0, stream>>>(
+          x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+    } else if (block_m == 32) {
+      GroupedGemmTiledKernel<scalar_t, 32><<<grid, 128, 0, stream>>>(
+          x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+    } else {
+      GroupedGemmTiledKernel<scalar_t, 64><<<grid, 256, 0, stream>>>(
+          x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+    }
+    return;
+  }
+  const dim3 grid(static_cast<unsigned int>(M), static_cast<unsigned int>(CeilDiv(N, 256)));
+  GroupedGemmRowKernel<scalar_t><<<grid, 256, 0, stream>>>(
+      x, w, bias, y, M, N, K, E, block_m, expert_ids, ids64, num_rows_ptr, nr64);
+}
+
+// ---------------------------------------------------------------------------
+// moe_sum_reduce
+// ---------------------------------------------------------------------------
+template <typename scalar_t, typename idx_t>
+void MoeSumReduceCpu(const scalar_t* x, const float* weights, const idx_t* sorted_ids,
+                     scalar_t* y, int64_t padded_rows, int64_t H, int64_t topk,
+                     int64_t num_tokens) {
+  const int64_t num_assignments = num_tokens * topk;
+  std::vector<float> acc(static_cast<size_t>(num_tokens * H), 0.0f);
+  for (int64_t p = 0; p < padded_rows; ++p) {
+    const int64_t id = static_cast<int64_t>(sorted_ids[p]);
+    if (id < 0 || id >= num_assignments) continue;
+    const int64_t token = id / topk;
+    const int64_t slot = id % topk;
+    const float w = weights[token * topk + slot];
+    const scalar_t* xrow = x + p * H;
+    float* arow = acc.data() + token * H;
+    for (int64_t h = 0; h < H; ++h) {
+      arow[h] += w * static_cast<float>(xrow[h]);
+    }
+  }
+  const int64_t total = num_tokens * H;
+  for (int64_t i = 0; i < total; ++i) {
+    y[i] = static_cast<scalar_t>(acc[static_cast<size_t>(i)]);
+  }
+}
+
+template <typename scalar_t, typename idx_t>
+__global__ void MoeSumReduceScatterKernel(const scalar_t* __restrict__ x,
+                                          const float* __restrict__ weights,
+                                          const idx_t* __restrict__ sorted_ids,
+                                          float* __restrict__ acc, int64_t padded_rows, int64_t H,
+                                          int64_t topk, int64_t num_tokens) {
+  constexpr int kThreads = 256;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int64_t num_assignments = num_tokens * topk;
+  for (int64_t p = blockIdx.x; p < padded_rows; p += gridDim.x) {
+    const int64_t id = static_cast<int64_t>(sorted_ids[p]);
+    if (id < 0 || id >= num_assignments) continue;
+    const int64_t token = id / topk;
+    const int64_t slot = id % topk;
+    const float w = weights[token * topk + slot];
+    const scalar_t* xrow = x + p * H;
+    float* arow = acc + token * H;
+    for (int64_t h = tid; h < H; h += kThreads) {
+      atomicAdd(&arow[h], w * static_cast<float>(xrow[h]));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// moe_topk_sum
+// ---------------------------------------------------------------------------
+template <typename scalar_t>
+void MoeTopkSumCpu(const scalar_t* x, const float* weights, scalar_t* y, int64_t rows,
+                   int64_t topk, int64_t H) {
+  for (int64_t r = 0; r < rows; ++r) {
+    const scalar_t* xrow = x + r * topk * H;
+    const float* wrow = weights + r * topk;
+    scalar_t* yrow = y + r * H;
+    for (int64_t h = 0; h < H; ++h) {
+      float acc = 0.0f;
+      for (int64_t j = 0; j < topk; ++j) {
+        acc += wrow[j] * static_cast<float>(xrow[j * H + h]);
+      }
+      yrow[h] = static_cast<scalar_t>(acc);
+    }
+  }
+}
+
+template <typename scalar_t>
+__global__ void MoeTopkSumKernel(const scalar_t* __restrict__ x,
+                                 const float* __restrict__ weights, scalar_t* __restrict__ y,
+                                 int64_t rows, int64_t topk, int64_t H) {
+  constexpr int kThreads = 256;
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const scalar_t* xrow = x + row * topk * H;
+    const float* wrow = weights + row * topk;
+    scalar_t* yrow = y + row * H;
+    for (int64_t h = tid; h < H; h += kThreads) {
+      float acc = 0.0f;
+      for (int64_t j = 0; j < topk; ++j) {
+        acc += wrow[j] * static_cast<float>(xrow[j * H + h]);
+      }
+      yrow[h] = static_cast<scalar_t>(acc);
+    }
+  }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+std::tuple<torch::Tensor, torch::Tensor> TopkSoftmax(const torch::Tensor& logits, int64_t k,
+                                                     bool normalize) {
+  TORCH_CHECK(logits.is_cpu() || logits.is_cuda(),
+              "tinyops.topk_softmax: expected a CPU or CUDA tensor, got device ", logits.device());
+  TORCH_CHECK(logits.scalar_type() == at::kFloat || logits.scalar_type() == at::kHalf ||
+                  logits.scalar_type() == at::kBFloat16,
+              "tinyops.topk_softmax: unsupported dtype ", logits.scalar_type(),
+              " (expected float32, float16 or bfloat16)");
+  TORCH_CHECK(logits.is_contiguous(), "tinyops.topk_softmax: logits must be contiguous");
+  TORCH_CHECK(logits.dim() >= 1, "tinyops.topk_softmax: logits must have at least 1 dimension");
+  const int64_t experts = logits.size(-1);
+  TORCH_CHECK(experts > 0, "tinyops.topk_softmax: expert dimension must be > 0");
+  TORCH_CHECK(k >= 1, "tinyops.topk_softmax: k must be >= 1, got ", k);
+  TORCH_CHECK(k <= experts, "tinyops.topk_softmax: k (", k, ") must be <= number of experts (",
+              experts, ")");
+  if (logits.is_cuda()) {
+    TORCH_CHECK(experts <= 12272,
+                "tinyops.topk_softmax: too many experts for CUDA shared memory (max 12272), got ",
+                experts);
+  }
+
+  std::vector<int64_t> out_shape(logits.sizes().begin(), logits.sizes().end());
+  out_shape.back() = k;
+  torch::Tensor weights = torch::empty(out_shape, logits.options().dtype(at::kFloat));
+  torch::Tensor ids = torch::empty(out_shape, logits.options().dtype(at::kInt));
+  const int64_t rows = logits.numel() / experts;
+  if (rows == 0) {
+    return {weights, ids};
+  }
+
+  if (logits.is_cuda()) {
+    const c10::cuda::CUDAGuard device_guard(logits.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, logits.scalar_type(), "topk_softmax_cuda", [&] {
+          LaunchTopkSoftmaxCuda<scalar_t>(logits.data_ptr<scalar_t>(),
+                                          weights.data_ptr<float>(), ids.data_ptr<int32_t>(), rows,
+                                          experts, k, normalize, stream);
+        });
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return {weights, ids};
+  }
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, logits.scalar_type(), "topk_softmax_cpu", [&] {
+        TopkSoftmaxCpu<scalar_t>(logits.data_ptr<scalar_t>(), weights.data_ptr<float>(),
+                                 ids.data_ptr<int32_t>(), rows, experts, k, normalize);
+      });
+  return {weights, ids};
+}
+
+torch::Tensor SharedExpertGate(const torch::Tensor& x, const torch::Tensor& weight,
+                               const torch::Tensor& out) {
+  TORCH_CHECK(x.is_cpu() || x.is_cuda(),
+              "tinyops.shared_expert_gate: expected a CPU or CUDA tensor, got device ", x.device());
+  TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf ||
+                  x.scalar_type() == at::kBFloat16,
+              "tinyops.shared_expert_gate: unsupported dtype ", x.scalar_type(),
+              " (expected float32, float16 or bfloat16)");
+  TORCH_CHECK(x.is_contiguous(), "tinyops.shared_expert_gate: x must be contiguous");
+  TORCH_CHECK(out.is_contiguous(), "tinyops.shared_expert_gate: out must be contiguous");
+  TORCH_CHECK(weight.is_contiguous(), "tinyops.shared_expert_gate: weight must be contiguous");
+  TORCH_CHECK(x.dim() >= 1, "tinyops.shared_expert_gate: x must have at least 1 dimension");
+  TORCH_CHECK(out.device() == x.device(),
+              "tinyops.shared_expert_gate: out must be on the same device as x");
+  TORCH_CHECK(weight.device() == x.device(),
+              "tinyops.shared_expert_gate: weight must be on the same device as x");
+  TORCH_CHECK(out.scalar_type() == x.scalar_type(),
+              "tinyops.shared_expert_gate: out must have the same dtype as x");
+  TORCH_CHECK(weight.scalar_type() == x.scalar_type(),
+              "tinyops.shared_expert_gate: weight must have the same dtype as x");
+  TORCH_CHECK(out.sizes().equals(x.sizes()),
+              "tinyops.shared_expert_gate: out shape ", out.sizes(), " must match x shape ",
+              x.sizes());
+  TORCH_CHECK(weight.dim() == 1, "tinyops.shared_expert_gate: weight must be 1-D");
+  const int64_t hidden = x.size(-1);
+  TORCH_CHECK(hidden > 0, "tinyops.shared_expert_gate: hidden dimension must be > 0");
+  TORCH_CHECK(weight.numel() == hidden,
+              "tinyops.shared_expert_gate: weight size ", weight.numel(),
+              " does not match hidden size ", hidden);
+
+  torch::Tensor y = torch::empty_like(out);
+  const int64_t rows = x.numel() / hidden;
+  if (rows == 0) {
+    return y;
+  }
+
+  if (x.is_cuda()) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "shared_expert_gate_cuda", [&] {
+          LaunchSharedExpertGateCuda<scalar_t>(x.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
+                                               out.data_ptr<scalar_t>(), y.data_ptr<scalar_t>(),
+                                               rows, hidden, stream);
+        });
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return y;
+  }
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, x.scalar_type(), "shared_expert_gate_cpu", [&] {
+        SharedExpertGateCpu<scalar_t>(x.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
+                                      out.data_ptr<scalar_t>(), y.data_ptr<scalar_t>(), rows,
+                                      hidden);
+      });
+  return y;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> MoeAlignBlockSize(
+    const torch::Tensor& topk_ids, int64_t num_experts, int64_t block_size) {
+  TORCH_CHECK(topk_ids.is_cpu() || topk_ids.is_cuda(),
+              "tinyops.moe_align_block_size: expected a CPU or CUDA tensor, got device ",
+              topk_ids.device());
+  TORCH_CHECK(topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong,
+              "tinyops.moe_align_block_size: topk_ids must be int32 or int64, got ",
+              topk_ids.scalar_type());
+  TORCH_CHECK(topk_ids.is_contiguous(),
+              "tinyops.moe_align_block_size: topk_ids must be contiguous");
+  TORCH_CHECK(num_experts >= 1,
+              "tinyops.moe_align_block_size: num_experts must be >= 1, got ", num_experts);
+  TORCH_CHECK(block_size >= 1,
+              "tinyops.moe_align_block_size: block_size must be >= 1, got ", block_size);
+  const int64_t num_assignments = topk_ids.numel();
+  TORCH_CHECK(num_assignments <= std::numeric_limits<int32_t>::max() - 1,
+              "tinyops.moe_align_block_size: too many assignments (", num_assignments, ")");
+  const int64_t max_padded = num_assignments + num_experts * (block_size - 1);
+  const int64_t max_blocks = CeilDiv(max_padded, block_size);
+  auto int_options = topk_ids.options().dtype(at::kInt);
+  torch::Tensor sorted_ids = torch::empty({max_blocks * block_size}, int_options);
+  torch::Tensor expert_ids = torch::empty({max_blocks}, int_options);
+  torch::Tensor num_post = torch::empty({1}, int_options);
+
+  if (topk_ids.is_cuda()) {
+    TORCH_CHECK(num_experts <= 4095,
+                "tinyops.moe_align_block_size: too many experts for CUDA shared memory (max "
+                "4095), got ",
+                num_experts);
+    const c10::cuda::CUDAGuard device_guard(topk_ids.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const bool ids64 = topk_ids.scalar_type() == at::kLong;
+    const size_t smem = static_cast<size_t>(num_experts) * 3 * sizeof(int32_t);
+    MoeAlignBlockSizeKernel<<<1, 256, smem, stream>>>(
+        topk_ids.data_ptr(), ids64, sorted_ids.data_ptr<int32_t>(),
+        expert_ids.data_ptr<int32_t>(), num_post.data_ptr<int32_t>(), num_assignments,
+        num_experts, block_size, max_blocks * block_size, max_blocks);
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return {sorted_ids, expert_ids, num_post};
+  }
+
+  if (topk_ids.scalar_type() == at::kInt) {
+    MoeAlignBlockSizeCpu<int32_t>(topk_ids.data_ptr<int32_t>(), sorted_ids.data_ptr<int32_t>(),
+                                  expert_ids.data_ptr<int32_t>(), num_post.data_ptr<int32_t>(),
+                                  num_assignments, num_experts, block_size,
+                                  max_blocks * block_size, max_blocks);
+  } else {
+    MoeAlignBlockSizeCpu<int64_t>(topk_ids.data_ptr<int64_t>(), sorted_ids.data_ptr<int32_t>(),
+                                  expert_ids.data_ptr<int32_t>(), num_post.data_ptr<int32_t>(),
+                                  num_assignments, num_experts, block_size,
+                                  max_blocks * block_size, max_blocks);
+  }
+  return {sorted_ids, expert_ids, num_post};
+}
+
+torch::Tensor MoePermute(const torch::Tensor& x, const torch::Tensor& sorted_token_ids,
+                         int64_t topk) {
+  TORCH_CHECK(x.is_cpu() || x.is_cuda(),
+              "tinyops.moe_permute: expected a CPU or CUDA tensor, got device ", x.device());
+  TORCH_CHECK(x.is_contiguous(), "tinyops.moe_permute: x must be contiguous");
+  TORCH_CHECK(x.dim() >= 1, "tinyops.moe_permute: x must have at least 1 dimension");
+  TORCH_CHECK(topk >= 1, "tinyops.moe_permute: topk must be >= 1, got ", topk);
+  TORCH_CHECK(sorted_token_ids.is_contiguous(),
+              "tinyops.moe_permute: sorted_token_ids must be contiguous");
+  TORCH_CHECK(sorted_token_ids.dim() == 1, "tinyops.moe_permute: sorted_token_ids must be 1-D");
+  TORCH_CHECK(sorted_token_ids.scalar_type() == at::kInt ||
+                  sorted_token_ids.scalar_type() == at::kLong,
+              "tinyops.moe_permute: sorted_token_ids must be int32 or int64, got ",
+              sorted_token_ids.scalar_type());
+  TORCH_CHECK(sorted_token_ids.device() == x.device(),
+              "tinyops.moe_permute: sorted_token_ids must be on the same device as x");
+
+  const int64_t num_tokens = x.size(0);
+  const int64_t padded_rows = sorted_token_ids.size(0);
+  const int64_t num_assignments = num_tokens * topk;
+  std::vector<int64_t> out_shape;
+  out_shape.reserve(static_cast<size_t>(x.dim()));
+  out_shape.push_back(padded_rows);
+  for (int64_t d = 1; d < x.dim(); ++d) {
+    out_shape.push_back(x.size(d));
+  }
+  torch::Tensor y = torch::empty(out_shape, x.options());
+  int64_t row_elems = 1;
+  for (int64_t d = 1; d < x.dim(); ++d) {
+    row_elems *= x.size(d);
+  }
+  const int64_t row_bytes = row_elems * x.element_size();
+  if (padded_rows == 0 || row_bytes == 0) {
+    return y;
+  }
+
+  if (x.is_cuda()) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    constexpr int64_t kMaxBlocks = 65535;
+    const unsigned int blocks = static_cast<unsigned int>(padded_rows < kMaxBlocks ? padded_rows
+                                                                                    : kMaxBlocks);
+    const bool vec_ok = row_bytes % 16 == 0 && IsAligned16(x.data_ptr()) && IsAligned16(y.data_ptr());
+    if (sorted_token_ids.scalar_type() == at::kInt) {
+      MoePermuteKernel<int32_t><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const uint8_t*>(x.data_ptr()),
+          sorted_token_ids.data_ptr<int32_t>(), reinterpret_cast<uint8_t*>(y.data_ptr()),
+          padded_rows, num_assignments, topk, row_bytes, vec_ok);
+    } else {
+      MoePermuteKernel<int64_t><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const uint8_t*>(x.data_ptr()),
+          sorted_token_ids.data_ptr<int64_t>(), reinterpret_cast<uint8_t*>(y.data_ptr()),
+          padded_rows, num_assignments, topk, row_bytes, vec_ok);
+    }
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return y;
+  }
+
+  if (sorted_token_ids.scalar_type() == at::kInt) {
+    MoePermuteCpu<int32_t>(reinterpret_cast<const uint8_t*>(x.data_ptr()),
+                           sorted_token_ids.data_ptr<int32_t>(),
+                           reinterpret_cast<uint8_t*>(y.data_ptr()), padded_rows, num_assignments,
+                           topk, row_bytes);
+  } else {
+    MoePermuteCpu<int64_t>(reinterpret_cast<const uint8_t*>(x.data_ptr()),
+                           sorted_token_ids.data_ptr<int64_t>(),
+                           reinterpret_cast<uint8_t*>(y.data_ptr()), padded_rows, num_assignments,
+                           topk, row_bytes);
+  }
+  return y;
+}
+
+torch::Tensor GroupedGemm(const torch::Tensor& x, const torch::Tensor& weight,
+                          const torch::Tensor& expert_ids, int64_t block_m,
+                          const std::optional<torch::Tensor>& bias,
+                          const std::optional<torch::Tensor>& num_rows) {
+  TORCH_CHECK(x.is_cpu() || x.is_cuda(),
+              "tinyops.grouped_gemm: expected a CPU or CUDA tensor, got device ", x.device());
+  TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf ||
+                  x.scalar_type() == at::kBFloat16,
+              "tinyops.grouped_gemm: unsupported dtype ", x.scalar_type(),
+              " (expected float32, float16 or bfloat16)");
+  TORCH_CHECK(x.is_contiguous(), "tinyops.grouped_gemm: x must be contiguous");
+  TORCH_CHECK(x.dim() == 2, "tinyops.grouped_gemm: x must be 2-D (M, K)");
+  TORCH_CHECK(weight.is_contiguous(), "tinyops.grouped_gemm: weight must be contiguous");
+  TORCH_CHECK(weight.dim() == 3, "tinyops.grouped_gemm: weight must be 3-D (E, N, K)");
+  TORCH_CHECK(weight.device() == x.device(),
+              "tinyops.grouped_gemm: weight must be on the same device as x");
+  TORCH_CHECK(weight.scalar_type() == x.scalar_type(),
+              "tinyops.grouped_gemm: weight must have the same dtype as x");
+  TORCH_CHECK(block_m >= 1, "tinyops.grouped_gemm: block_m must be >= 1, got ", block_m);
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  const int64_t E = weight.size(0);
+  const int64_t N = weight.size(1);
+  TORCH_CHECK(E >= 1, "tinyops.grouped_gemm: weight must have at least one expert");
+  TORCH_CHECK(weight.size(2) == K, "tinyops.grouped_gemm: weight K (", weight.size(2),
+              ") does not match x K (", K, ")");
+  const int64_t num_blocks = CeilDiv(M, block_m);
+  TORCH_CHECK(expert_ids.is_contiguous(), "tinyops.grouped_gemm: expert_ids must be contiguous");
+  TORCH_CHECK(expert_ids.dim() == 1, "tinyops.grouped_gemm: expert_ids must be 1-D");
+  TORCH_CHECK(expert_ids.device() == x.device(),
+              "tinyops.grouped_gemm: expert_ids must be on the same device as x");
+  TORCH_CHECK(expert_ids.scalar_type() == at::kInt || expert_ids.scalar_type() == at::kLong,
+              "tinyops.grouped_gemm: expert_ids must be int32 or int64, got ",
+              expert_ids.scalar_type());
+  TORCH_CHECK(expert_ids.numel() == num_blocks, "tinyops.grouped_gemm: expert_ids length (",
+              expert_ids.numel(), ") must equal ceil(M / block_m) = ", num_blocks);
+  if (bias.has_value()) {
+    const torch::Tensor& b = *bias;
+    TORCH_CHECK(b.is_contiguous(), "tinyops.grouped_gemm: bias must be contiguous");
+    TORCH_CHECK(b.dim() == 2, "tinyops.grouped_gemm: bias must be 2-D (E, N)");
+    TORCH_CHECK(b.device() == x.device(),
+                "tinyops.grouped_gemm: bias must be on the same device as x");
+    TORCH_CHECK(b.scalar_type() == x.scalar_type(),
+                "tinyops.grouped_gemm: bias must have the same dtype as x");
+    TORCH_CHECK(b.size(0) == E && b.size(1) == N, "tinyops.grouped_gemm: bias shape ", b.sizes(),
+                " does not match (E, N) = (", E, ", ", N, ")");
+  }
+
+  int64_t cpu_num_rows = M;
+  if (num_rows.has_value()) {
+    const torch::Tensor& nr = *num_rows;
+    TORCH_CHECK(nr.is_contiguous(), "tinyops.grouped_gemm: num_rows must be contiguous");
+    TORCH_CHECK(nr.numel() == 1, "tinyops.grouped_gemm: num_rows must hold exactly one value");
+    TORCH_CHECK(nr.device() == x.device(),
+                "tinyops.grouped_gemm: num_rows must be on the same device as x");
+    TORCH_CHECK(nr.scalar_type() == at::kInt || nr.scalar_type() == at::kLong,
+                "tinyops.grouped_gemm: num_rows must be int32 or int64, got ",
+                nr.scalar_type());
+    if (!x.is_cuda()) {
+      cpu_num_rows = nr.scalar_type() == at::kLong ? *nr.data_ptr<int64_t>()
+                                                    : static_cast<int64_t>(*nr.data_ptr<int32_t>());
+    }
+  }
+
+  torch::Tensor y = torch::empty({M, N}, x.options());
+  if (M == 0 || N == 0) {
+    return y;
+  }
+
+  if (x.is_cuda()) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const bool ids64 = expert_ids.scalar_type() == at::kLong;
+    const bool nr64 = num_rows.has_value() && num_rows->scalar_type() == at::kLong;
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "grouped_gemm_cuda", [&] {
+          if constexpr (!std::is_same_v<scalar_t, double>) {
+            LaunchGroupedGemmCuda<scalar_t>(
+                x.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
+                bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr, y.data_ptr<scalar_t>(), M,
+                N, K, E, block_m, expert_ids.data_ptr(), ids64,
+                num_rows.has_value() ? num_rows->data_ptr() : nullptr, nr64, stream);
+          }
+        });
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return y;
+  }
+
+  const bool ids64 = expert_ids.scalar_type() == at::kLong;
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, x.scalar_type(), "grouped_gemm_cpu", [&] {
+        GroupedGemmCpu<scalar_t>(x.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
+                                 bias.has_value() ? bias->data_ptr<scalar_t>() : nullptr,
+                                 y.data_ptr<scalar_t>(), M, N, K, E, block_m,
+                                 expert_ids.data_ptr(), ids64, cpu_num_rows);
+      });
+  return y;
+}
+
+torch::Tensor MoeSumReduce(const torch::Tensor& x, const torch::Tensor& topk_weights,
+                           const torch::Tensor& sorted_token_ids, int64_t topk,
+                           int64_t num_tokens) {
+  TORCH_CHECK(x.is_cpu() || x.is_cuda(),
+              "tinyops.moe_sum_reduce: expected a CPU or CUDA tensor, got device ", x.device());
+  TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf ||
+                  x.scalar_type() == at::kBFloat16,
+              "tinyops.moe_sum_reduce: unsupported dtype ", x.scalar_type(),
+              " (expected float32, float16 or bfloat16)");
+  TORCH_CHECK(x.is_contiguous(), "tinyops.moe_sum_reduce: x must be contiguous");
+  TORCH_CHECK(x.dim() == 2, "tinyops.moe_sum_reduce: x must be 2-D (M, H)");
+  TORCH_CHECK(topk >= 1, "tinyops.moe_sum_reduce: topk must be >= 1, got ", topk);
+  TORCH_CHECK(num_tokens >= 0, "tinyops.moe_sum_reduce: num_tokens must be >= 0, got ",
+              num_tokens);
+  TORCH_CHECK(topk_weights.is_contiguous(), "tinyops.moe_sum_reduce: topk_weights must be contiguous");
+  TORCH_CHECK(topk_weights.dim() == 2, "tinyops.moe_sum_reduce: topk_weights must be 2-D");
+  TORCH_CHECK(topk_weights.scalar_type() == at::kFloat,
+              "tinyops.moe_sum_reduce: topk_weights must be float32, got ",
+              topk_weights.scalar_type());
+  TORCH_CHECK(topk_weights.device() == x.device(),
+              "tinyops.moe_sum_reduce: topk_weights must be on the same device as x");
+  TORCH_CHECK(topk_weights.size(0) == num_tokens && topk_weights.size(1) == topk,
+              "tinyops.moe_sum_reduce: topk_weights shape ", topk_weights.sizes(),
+              " does not match (num_tokens, topk) = (", num_tokens, ", ", topk, ")");
+  TORCH_CHECK(sorted_token_ids.is_contiguous(),
+              "tinyops.moe_sum_reduce: sorted_token_ids must be contiguous");
+  TORCH_CHECK(sorted_token_ids.dim() == 1,
+              "tinyops.moe_sum_reduce: sorted_token_ids must be 1-D");
+  TORCH_CHECK(sorted_token_ids.scalar_type() == at::kInt ||
+                  sorted_token_ids.scalar_type() == at::kLong,
+              "tinyops.moe_sum_reduce: sorted_token_ids must be int32 or int64, got ",
+              sorted_token_ids.scalar_type());
+  TORCH_CHECK(sorted_token_ids.device() == x.device(),
+              "tinyops.moe_sum_reduce: sorted_token_ids must be on the same device as x");
+
+  const int64_t padded_rows = x.size(0);
+  const int64_t H = x.size(1);
+  TORCH_CHECK(sorted_token_ids.numel() == padded_rows,
+              "tinyops.moe_sum_reduce: sorted_token_ids length (", sorted_token_ids.numel(),
+              ") does not match x rows (", padded_rows, ")");
+  torch::Tensor y = torch::empty({num_tokens, H}, x.options());
+  if (num_tokens == 0 || H == 0) {
+    return y;
+  }
+
+  if (x.is_cuda()) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::Tensor acc = torch::zeros({num_tokens, H}, x.options().dtype(at::kFloat));
+    constexpr int64_t kMaxBlocks = 65535;
+    if (padded_rows > 0) {
+      const unsigned int blocks = static_cast<unsigned int>(
+          padded_rows < kMaxBlocks ? padded_rows : kMaxBlocks);
+      AT_DISPATCH_FLOATING_TYPES_AND2(
+          at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_scatter_cuda", [&] {
+            if constexpr (!std::is_same_v<scalar_t, double>) {
+              if (sorted_token_ids.scalar_type() == at::kInt) {
+                MoeSumReduceScatterKernel<scalar_t, int32_t><<<blocks, 256, 0, stream>>>(
+                    x.data_ptr<scalar_t>(), topk_weights.data_ptr<float>(),
+                    sorted_token_ids.data_ptr<int32_t>(), acc.data_ptr<float>(), padded_rows, H,
+                    topk, num_tokens);
+              } else {
+                MoeSumReduceScatterKernel<scalar_t, int64_t><<<blocks, 256, 0, stream>>>(
+                    x.data_ptr<scalar_t>(), topk_weights.data_ptr<float>(),
+                    sorted_token_ids.data_ptr<int64_t>(), acc.data_ptr<float>(), padded_rows, H,
+                    topk, num_tokens);
+              }
+            }
+          });
+    }
+    const int64_t total = num_tokens * H;
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_cast_cuda", [&] {
+          if constexpr (!std::is_same_v<scalar_t, double>) {
+            CastFloatToScalarKernel<scalar_t>
+                <<<NumBlocks(total), kThreadsPerBlock, 0, stream>>>(acc.data_ptr<float>(),
+                                                                    y.data_ptr<scalar_t>(), total);
+          }
+        });
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return y;
+  }
+
+  if (sorted_token_ids.scalar_type() == at::kInt) {
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_cpu", [&] {
+          MoeSumReduceCpu<scalar_t, int32_t>(x.data_ptr<scalar_t>(),
+                                             topk_weights.data_ptr<float>(),
+                                             sorted_token_ids.data_ptr<int32_t>(),
+                                             y.data_ptr<scalar_t>(), padded_rows, H, topk,
+                                             num_tokens);
+        });
+  } else {
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_cpu", [&] {
+          MoeSumReduceCpu<scalar_t, int64_t>(x.data_ptr<scalar_t>(),
+                                             topk_weights.data_ptr<float>(),
+                                             sorted_token_ids.data_ptr<int64_t>(),
+                                             y.data_ptr<scalar_t>(), padded_rows, H, topk,
+                                             num_tokens);
+        });
+  }
+  return y;
+}
+
+torch::Tensor MoeTopkSum(const torch::Tensor& x, const torch::Tensor& weights) {
+  TORCH_CHECK(x.is_cpu() || x.is_cuda(),
+              "tinyops.moe_topk_sum: expected a CPU or CUDA tensor, got device ", x.device());
+  TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf ||
+                  x.scalar_type() == at::kBFloat16,
+              "tinyops.moe_topk_sum: unsupported dtype ", x.scalar_type(),
+              " (expected float32, float16 or bfloat16)");
+  TORCH_CHECK(x.is_contiguous(), "tinyops.moe_topk_sum: x must be contiguous");
+  TORCH_CHECK(x.dim() >= 2, "tinyops.moe_topk_sum: x must have at least 2 dimensions (..., topk, H)");
+  TORCH_CHECK(weights.is_contiguous(), "tinyops.moe_topk_sum: weights must be contiguous");
+  TORCH_CHECK(weights.scalar_type() == at::kFloat,
+              "tinyops.moe_topk_sum: weights must be float32, got ", weights.scalar_type());
+  TORCH_CHECK(weights.device() == x.device(),
+              "tinyops.moe_topk_sum: weights must be on the same device as x");
+  const int64_t topk = x.size(-2);
+  const int64_t H = x.size(-1);
+  std::vector<int64_t> expected_w_shape;
+  expected_w_shape.reserve(static_cast<size_t>(x.dim()) - 1);
+  for (int64_t d = 0; d < x.dim() - 1; ++d) {
+    expected_w_shape.push_back(x.size(d));
+  }
+  TORCH_CHECK(weights.sizes().equals(expected_w_shape), "tinyops.moe_topk_sum: weights shape ",
+              weights.sizes(), " must match x shape without the last dim (", expected_w_shape, ")");
+  int64_t rows = 1;
+  for (int64_t d = 0; d < x.dim() - 2; ++d) {
+    rows *= x.size(d);
+  }
+  std::vector<int64_t> out_shape;
+  out_shape.reserve(static_cast<size_t>(x.dim()) - 1);
+  for (int64_t d = 0; d < x.dim() - 2; ++d) {
+    out_shape.push_back(x.size(d));
+  }
+  out_shape.push_back(H);
+  torch::Tensor y = torch::empty(out_shape, x.options());
+  if (rows == 0 || H == 0) {
+    return y;
+  }
+
+  if (x.is_cuda()) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    constexpr int64_t kMaxBlocks = 65535;
+    const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "moe_topk_sum_cuda", [&] {
+          if constexpr (!std::is_same_v<scalar_t, double>) {
+            MoeTopkSumKernel<scalar_t><<<blocks, 256, 0, stream>>>(
+                x.data_ptr<scalar_t>(), weights.data_ptr<float>(), y.data_ptr<scalar_t>(), rows,
+                topk, H);
+          }
+        });
+    TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+    return y;
+  }
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, x.scalar_type(), "moe_topk_sum_cpu", [&] {
+        MoeTopkSumCpu<scalar_t>(x.data_ptr<scalar_t>(), weights.data_ptr<float>(),
+                                y.data_ptr<scalar_t>(), rows, topk, H);
+      });
+  return y;
+}
+
+}  // namespace tinyops

@@ -28,6 +28,17 @@ from .linear_w4a8 import linear_w4a8
 from .linear_w8a8 import linear_w8a8
 from .masked_embedding_lookup import masked_embedding_lookup
 from .masked_scatter import masked_scatter
+from .moe import (
+    grouped_gemm,
+    grouped_gemm_w4a8,
+    grouped_gemm_w8a8,
+    moe_align_block_size,
+    moe_permute,
+    moe_sum_reduce,
+    moe_topk_sum,
+    shared_expert_gate,
+    topk_softmax,
+)
 from .mrope_cos_sin import mrope_cos_sin
 from .pack_rows import pack_rows, unpad
 from .paged_kv_write import paged_kv_write
@@ -79,8 +90,17 @@ __all__ = [
     "linear_w8a8",
     "masked_embedding_lookup",
     "masked_scatter",
+    "moe_align_block_size",
+    "moe_permute",
+    "moe_sum_reduce",
+    "moe_topk_sum",
+    "grouped_gemm",
+    "grouped_gemm_w4a8",
+    "grouped_gemm_w8a8",
     "mrope_cos_sin",
     "pack_rows",
+    "shared_expert_gate",
+    "topk_softmax",
     "pack_int4",
     "paged_kv_write",
     "patch_embed",

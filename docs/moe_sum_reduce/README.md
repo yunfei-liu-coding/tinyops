@@ -1,0 +1,68 @@
+# moe_sum_reduce 算子
+
+## 算子定义
+
+MoE 专家输出按 top-k 权重加权并 unpermute 归约回 token 顺序（配合 `moe_permute` 的重排顺序）：
+
+```
+moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens):
+  对每个 padded 行 p，id = sorted_token_ids[p]:
+    若 0 <= id < num_tokens * topk:
+      token = id // topk, slot = id % topk
+      out[token] += topk_weights[token, slot] * x[p]
+    否则跳过（padding sentinel / 负 id）
+  fp32 累加、单次舍入到 x.dtype
+```
+
+- `x`：contiguous `(P, H)`，float32 / float16 / bfloat16，CPU / CUDA（专家输出，padded 顺序）
+- `topk_weights`：contiguous float32 `(num_tokens, topk)`，同设备（与 `topk_softmax` 输出一致）
+- `sorted_token_ids`：contiguous int32 / int64 1-D `(P,)`，同设备，长度等于 `x.size(0)`
+- `topk >= 1`，`num_tokens >= 0`
+- 返回新分配的 `(num_tokens, H)`，同 `x` dtype/设备；输入不被修改
+- CUDA 用 fp32 `atomicAdd` 累加到临时缓冲，求和顺序未指定（数值误差在 fp32 舍入内）
+
+## 接口
+
+- C++/CUDA 实现：[csrc/ops/moe.cu](../../csrc/ops/moe.cu)（`MoeSumReduce`）
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)
+  - `torch.ops.tinyops.moe_sum_reduce(Tensor x, Tensor topk_weights, Tensor sorted_token_ids, int topk, int num_tokens) -> Tensor`
+- Python 封装：[tinyops/ops/moe.py](../../tinyops/ops/moe.py)
+  - `tinyops.moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens, *, stream=None) -> out`
+
+## 设计思路
+
+- **CPU**：分配 `num_tokens * H` 的 fp32 累加缓冲，遍历 padded 行做 `acc[token, h] += w * x[p, h]`，最后统一舍入到 `x.dtype`。
+- **CUDA**：
+  1. `torch::zeros` 分配 fp32 累加缓冲 `(num_tokens, H)`（fill kernel，图捕获安全）；
+  2. scatter-add kernel：每 padded 行一个 block（256 线程，grid-stride 覆盖行），按 `id / topk`、`id % topk` 取权重，对 `H` 维向量化循环做 `atomicAdd(&acc[token, h], w * x[p, h])`，跳过 sentinel / 负 id；
+  3. 类型转换 kernel（grid-stride，256 线程）把 fp32 缓冲舍入写回 `x.dtype`。
+  - 无 host 同步、兼容 CUDA Graph。
+- **校验**：`x` 2-D、浮点 dtype、contiguous、`topk_weights` float32 `(num_tokens, topk)`、`sorted_token_ids` 1-D int32/int64 且长度等于 `x.size(0)`、设备一致、`topk >= 1`、`num_tokens >= 0`。
+
+## 测试
+
+[tests/test_moe.py](../../tests/test_moe.py) 中 `moe_sum_reduce` 部分共 17 个用例：
+
+- CPU / CUDA × f32/f16/bf16：由 `topk_softmax` + `moe_align_block_size` 生成真实布局，与 `index_add_` 参考对比（含 padding 行）
+- 手工 padded 布局：混合 sentinel（`>= num_tokens * topk`）、负 id、int64 `sorted_token_ids`，并逐 token 核对加权结果
+- 空输入 `num_tokens=0`、非法输入（weights dtype/shape、ids 长度/dtype、x 非 2-D、`topk=0`、不支持的 dtype）
+- 完整 MoE 层端到端、CUDA Graph capture/replay
+
+## Benchmark
+
+- 设备：`NVIDIA GeForce RTX 3080 Ti`（80 SM，12 GB）
+- 配置：`hidden=2560, experts=64, topk=8, block_size=64`，`tokens ∈ {1, 8, 32, 128, 512}`，对比 torch eager `index_add_` 参考；脚本 [benchmark/moe_sum_reduce/benchmark.py](../../benchmark/moe_sum_reduce/benchmark.py)
+
+| dtype | tokens=1 ours (ms) | tokens=128 ours (ms) | tokens=512 ours (ms) | tokens=512 GB/s | speedup 范围 |
+|---|---:|---:|---:|---:|---:|
+| float32 | 0.0173 | 0.0314 | 0.1257 | 375.6 | 5.98–21.17x |
+| float16 | 0.0160 | 0.0238 | 0.0920 | 256.7 | 8.58–23.64x |
+| bfloat16 | 0.0170 | 0.0236 | 0.0896 | 263.4 | 9.48–23.87x |
+
+说明：相对 torch 多 kernel 参考（`nonzero`/掩码 + `index_add_` + cast）加速 6–24x；大 tokens 下受 fp32 临时缓冲读写与 `atomicAdd` 吞吐限制（有效带宽 250–375 GB/s），后续可考虑按 token 归并（无 atomic）或融合 cast 优化。完整数据见 [benchmark/moe_sum_reduce/benchmark_results.md](../../benchmark/moe_sum_reduce/benchmark_results.md)。
+
+### 复现
+
+```bash
+python benchmark/moe_sum_reduce/benchmark.py
+```

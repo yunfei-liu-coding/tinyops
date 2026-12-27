@@ -236,6 +236,83 @@ def _case_masked_scatter(device):
     return run
 
 
+def _case_topk_softmax(device):
+    def run(stream):
+        torch.manual_seed(0)
+        logits = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.topk_softmax(logits, 4, stream=stream)
+    return run
+
+
+def _case_shared_expert_gate(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(64, device=device, dtype=torch.bfloat16)
+        out = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.shared_expert_gate(x, weight, out, stream=stream)
+    return run
+
+
+def _case_moe_permute(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 16, device=device, dtype=torch.bfloat16)
+        sorted_ids = torch.tensor([5, 0, 12, 3, 8, 11], dtype=torch.int32, device=device)
+        return tinyops.moe_permute(x, sorted_ids, 3, stream=stream)
+    return run
+
+
+def _case_grouped_gemm(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(32, 16, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(3, 24, 16, device=device, dtype=torch.bfloat16)
+        expert_ids = torch.tensor([0, 2, 1, 0], dtype=torch.int32, device=device)
+        return tinyops.grouped_gemm(x, weight, expert_ids, 8, stream=stream)
+    return run
+
+
+def _case_grouped_gemm_w8a8(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x_q = torch.randint(-127, 128, (32, 32), dtype=torch.int8, device=device)
+        x_scale = torch.rand(32, device=device) * 0.02 + 0.001
+        w_q = torch.randint(-127, 128, (2, 24, 32), dtype=torch.int8, device=device)
+        w_scale = torch.rand(2, 24, device=device) * 0.02 + 0.001
+        expert_ids = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        return tinyops.grouped_gemm_w8a8(
+            x_q, x_scale, w_q, w_scale, expert_ids, 16, stream=stream
+        )
+    return run
+
+
+def _case_grouped_gemm_w4a8(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = (torch.randn(32, 64, device=device) * 0.5).to(torch.bfloat16)
+        w = (torch.randn(16, 64, device=device) * 0.5).to(torch.bfloat16)
+        qw, sc, qz = tinyops.quantize_awq_weight(w, 32)
+        x_q, x_scale = tinyops.quantize_per_token_group_int8(x, 32)
+        qweight = torch.stack([qw, qw.flip(1).contiguous()], dim=0).contiguous()
+        w_scales = torch.stack([sc.float().contiguous(), sc.float().contiguous()], dim=0)
+        w_qzeros = torch.stack([qz, qz], dim=0).contiguous()
+        expert_ids = torch.tensor([1, 0], dtype=torch.int32, device=device)
+        return tinyops.grouped_gemm_w4a8(
+            x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, 16, stream=stream
+        )
+    return run
+
+
+def _case_moe_topk_sum(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 3, 16, device=device, dtype=torch.bfloat16)
+        weights = torch.rand(4, 3, device=device)
+        return tinyops.moe_topk_sum(x, weights, stream=stream)
+    return run
+
+
 def _case_mrope_cos_sin(device):
     def run(stream):
         torch.manual_seed(0)
@@ -369,15 +446,22 @@ CASES = {
     "linear": _case_linear,
     "masked_embedding_lookup": _case_masked_embedding_lookup,
     "masked_scatter": _case_masked_scatter,
+    "moe_permute": _case_moe_permute,
+    "moe_topk_sum": _case_moe_topk_sum,
+    "grouped_gemm": _case_grouped_gemm,
+    "grouped_gemm_w4a8": _case_grouped_gemm_w4a8,
+    "grouped_gemm_w8a8": _case_grouped_gemm_w8a8,
     "mrope_cos_sin": _case_mrope_cos_sin,
     "pack_rows": _case_pack_rows,
     "patch_embed": _case_patch_embed,
     "rmsnorm": _case_rmsnorm,
     "rmsnorm_silu_mul": _case_rmsnorm_silu_mul,
+    "shared_expert_gate": _case_shared_expert_gate,
     "sigmoid_gate_mul": _case_sigmoid_gate_mul,
     "silu": _case_silu,
     "sinusoidal_time_embed": _case_sinusoidal_time_embed,
     "silu_and_mul": _case_silu_and_mul,
+    "topk_softmax": _case_topk_softmax,
     "unpad": _case_unpad,
     "vision_rope_cos_sin": _case_vision_rope_cos_sin,
 }
