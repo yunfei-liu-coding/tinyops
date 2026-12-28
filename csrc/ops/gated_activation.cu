@@ -154,21 +154,17 @@ void DispatchGatedActivationCpu(const scalar_t* x, scalar_t* out, int64_t rows, 
   }
 }
 
-}  // namespace
-
-torch::Tensor GatedActivation(const torch::Tensor& x, const std::string& activation) {
-  TORCH_CHECK(x.is_cpu() || x.is_cuda(),
-              "tinyops.gated_activation: expected a CPU or CUDA tensor, got device ", x.device());
+torch::Tensor GatedActivationImpl(const torch::Tensor& x, int act, const char* op_name) {
+  TORCH_CHECK(x.is_cpu() || x.is_cuda(), op_name, ": expected a CPU or CUDA tensor, got device ",
+              x.device());
   TORCH_CHECK(x.scalar_type() == at::kFloat || x.scalar_type() == at::kHalf ||
                   x.scalar_type() == at::kBFloat16,
-              "tinyops.gated_activation: unsupported dtype ", x.scalar_type(),
+              op_name, ": unsupported dtype ", x.scalar_type(),
               " (expected float32, float16 or bfloat16)");
-  TORCH_CHECK(x.is_contiguous(), "tinyops.gated_activation: x must be contiguous");
-  TORCH_CHECK(x.dim() >= 1, "tinyops.gated_activation: x must have at least 1 dimension");
+  TORCH_CHECK(x.is_contiguous(), op_name, ": x must be contiguous");
+  TORCH_CHECK(x.dim() >= 1, op_name, ": x must have at least 1 dimension");
   const int64_t fused = x.size(-1);
-  TORCH_CHECK(fused % 2 == 0, "tinyops.gated_activation: last dimension must be even, got ",
-              fused);
-  const int act = ParseActivation(activation);
+  TORCH_CHECK(fused % 2 == 0, op_name, ": last dimension must be even, got ", fused);
 
   std::vector<int64_t> out_sizes(x.sizes().begin(), x.sizes().end());
   const int64_t half = fused / 2;
@@ -182,21 +178,37 @@ torch::Tensor GatedActivation(const torch::Tensor& x, const std::string& activat
   if (x.is_cuda()) {
     const c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(
-        at::kHalf, at::kBFloat16, x.scalar_type(), "gated_activation_cuda", [&] {
-          DispatchGatedActivationCuda<scalar_t>(x.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(),
-                                                rows, half, act, stream);
-        });
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(),
+                                    "gated_activation_cuda", [&] {
+                                      DispatchGatedActivationCuda<scalar_t>(
+                                          x.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows,
+                                          half, act, stream);
+                                    });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
     return out;
   }
 
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::kHalf, at::kBFloat16, x.scalar_type(), "gated_activation_cpu", [&] {
-        DispatchGatedActivationCpu<scalar_t>(x.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(),
-                                             rows, half, act);
-      });
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(),
+                                  "gated_activation_cpu", [&] {
+                                    DispatchGatedActivationCpu<scalar_t>(
+                                        x.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows,
+                                        half, act);
+                                  });
   return out;
+}
+
+}  // namespace
+
+torch::Tensor GatedActivation(const torch::Tensor& x, const std::string& activation) {
+  return GatedActivationImpl(x, ParseActivation(activation), "tinyops.gated_activation");
+}
+
+torch::Tensor GeluAndMul(const torch::Tensor& x) {
+  return GatedActivationImpl(x, kActGelu, "tinyops.gelu_and_mul");
+}
+
+torch::Tensor GeluTanhAndMul(const torch::Tensor& x) {
+  return GatedActivationImpl(x, kActGeluTanh, "tinyops.gelu_tanh_and_mul");
 }
 
 }  // namespace tinyops

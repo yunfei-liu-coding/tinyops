@@ -19,6 +19,7 @@ def attention_prefill(
     sm_scale: Optional[float] = None,
     cu_seqlens_q: Optional[torch.Tensor] = None,
     cu_seqlens_k: Optional[torch.Tensor] = None,
+    sink: Optional[torch.Tensor] = None,
     stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """Scaled dot-product attention prefill with GQA and online softmax.
@@ -47,6 +48,11 @@ def attention_prefill(
     cu_seqlens_k : torch.Tensor, optional
         Optional int32/int64 ``(batch + 1,)`` cumulative key/value offsets for
         ragged inputs; defaults to ``cu_seqlens_q``.
+    sink : torch.Tensor, optional
+        Contiguous float32 tensor ``(Hq,)`` of attention-sink logits (natural
+        log scale). The sink joins the softmax denominator as one extra logit
+        with a zero value:
+        ``out = sum_j exp(s_j) v_j / (sum_j exp(s_j) + exp(sink[hq]))``.
     stream : torch.cuda.Stream, optional
         CUDA stream to enqueue the kernel on; ``None`` (default) uses the
         current stream. Must belong to the same device as ``q``.
@@ -68,4 +74,5 @@ def attention_prefill(
         float(sm_scale),
         cu_seqlens_q,
         cu_seqlens_k,
+        sink,
     )

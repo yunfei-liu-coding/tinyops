@@ -46,6 +46,16 @@ torch::Tensor GeluTanh(const torch::Tensor& x);
 torch::Tensor GatedActivation(const torch::Tensor& x, const std::string& activation);
 
 /*!
+ * \brief Gated GELU: y = gelu(x[..., :N]) * x[..., N:] (exact erf GELU).
+ */
+torch::Tensor GeluAndMul(const torch::Tensor& x);
+
+/*!
+ * \brief Gated GELU (tanh approximation): y = gelu_tanh(x[..., :N]) * x[..., N:].
+ */
+torch::Tensor GeluTanhAndMul(const torch::Tensor& x);
+
+/*!
  * \brief Separate-input SwiGLU: y = silu(gate) * up.
  * \param gate Contiguous floating point tensor (float32/float16/bfloat16) on CPU or CUDA.
  * \param up Contiguous tensor with the same shape, dtype and device as gate.
@@ -536,12 +546,15 @@ torch::Tensor Linear(const torch::Tensor& x, const torch::Tensor& weight,
  * \param sm_scale Scale applied to q @ k^T before softmax.
  * \param cu_seqlens_q Optional int32/int64 (B + 1,) ragged query offsets.
  * \param cu_seqlens_k Optional int32/int64 (B + 1,) ragged key/value offsets.
+ * \param sink Optional contiguous float32 (Hq,) attention-sink logits: a virtual
+ *        key added to the softmax denominator (no value contribution).
  * \return A newly allocated tensor with q's shape, dtype and device.
  */
 torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
                                const torch::Tensor& v, bool is_causal, double sm_scale,
                                const std::optional<torch::Tensor>& cu_seqlens_q,
-                               const std::optional<torch::Tensor>& cu_seqlens_k);
+                               const std::optional<torch::Tensor>& cu_seqlens_k,
+                               const std::optional<torch::Tensor>& sink);
 
 /*!
  * \brief Vision patch embedding with non-overlapping kernels (kernel == stride).
@@ -687,13 +700,17 @@ torch::Tensor CuSeqlensFromGrid(const torch::Tensor& grid_thw);
  * \param seq_lens Contiguous int32/int64 (B,) valid KV length per sequence.
  * \param sm_scale Scale applied to q @ k^T before softmax.
  * \param k_new,v_new Optional contiguous (B, Hk, D) tensors with q's dtype/device.
+ * \param sink Optional contiguous float32 (Hq,) attention-sink logits: a virtual
+ *        key added to the softmax denominator (no value contribution), applied
+ *        once after all keys of a row are merged.
  * \return A newly allocated tensor with q's shape/dtype/device.
  */
 torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cache,
                               const torch::Tensor& v_cache, const torch::Tensor& block_table,
                               const torch::Tensor& seq_lens, double sm_scale,
                               const std::optional<torch::Tensor>& k_new,
-                              const std::optional<torch::Tensor>& v_new);
+                              const std::optional<torch::Tensor>& v_new,
+                              const std::optional<torch::Tensor>& sink);
 
 /*!
  * \brief Scatter-write several layers' K/V tokens into paged KV caches at once.
@@ -1556,6 +1573,31 @@ std::tuple<torch::Tensor, torch::Tensor> FusedQkNormRope(
     const torch::Tensor& positions, double eps, bool is_neox_style, int64_t rotary_dim);
 
 /*!
+ * \brief Fused RMSNorm + SiLU: y = cast_T(silu(x * rsqrt(mean(x^2)+eps) * weight)).
+ * x: (..., H) f32/f16/bf16/f64; weight: (H,) same dtype. Returns same dtype/shape.
+ */
+torch::Tensor FusedRmsnormSilu(const torch::Tensor& x, const torch::Tensor& weight, double eps);
+
+/*!
+ * \brief Per-row RMSNorm followed by sigmoid gate:
+ * y = cast_T(x * rsqrt(mean(x^2)+eps) * sigmoid(gate)).
+ * x/gate: same shape/dtype/device (f32/f16/bf16/f64), contiguous.
+ */
+torch::Tensor RmsnormSigmoidGate(const torch::Tensor& x, const torch::Tensor& gate, double eps);
+
+/*!
+ * \brief Gated residual RMSNorm (flashinfer-compatible):
+ *   v = branch * (weight + gain_center)  (if weight is provided)
+ *   out = alpha * residual + beta * (v * rsqrt(mean(v^2) + eps))
+ * branch: (..., H) f32/f16/bf16; residual: same shape f32/f16/bf16 (output dtype);
+ * weight: optional (H,) same dtype as branch; alpha/beta: (H,) float32.
+ */
+torch::Tensor GatedResidualRmsnorm(const torch::Tensor& branch, const torch::Tensor& residual,
+                                   const std::optional<torch::Tensor>& weight,
+                                   const torch::Tensor& alpha, const torch::Tensor& beta,
+                                   double eps, double gain_center);
+
+/*!
  * \brief Row-wise softmax / log_softmax over the last dimension.
  * x: (..., V) contiguous f32/f16/bf16/f64. Returns fp32 (..., V).
  */
@@ -1609,6 +1651,92 @@ torch::Tensor SamplingFromProbs(const torch::Tensor& probs, const torch::Tensor&
  */
 torch::Tensor SamplingFromLogits(const torch::Tensor& logits,
                                  const torch::Tensor& uniform_samples, double temperature);
+
+/*!
+ * \brief Per-row (max, logsumexp - max) over the last dimension, fp32 outputs
+ * with shape x.shape[:-1]. Keeping the two terms separate preserves precision
+ * for shifted logits.
+ */
+std::tuple<torch::Tensor, torch::Tensor> RowLogsumexp(const torch::Tensor& x);
+
+/*!
+ * \brief Chain speculative sampling with explicit uniform samples.
+ * draft_probs: (B, S, V); draft_token_ids: (B, S) int32/int64; target_probs:
+ * (B, S+1, V); uniform_samples: contiguous fp32 with B * (S+1) elements
+ * (first S acceptance coins per request, final one for the sampled token).
+ * Returns (output_token_ids int32 (B, S+1), accepted_token_num int32 (B,),
+ * emitted_draft_token_num int32 (B,)). Rejected tail slots are -1.
+ */
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ChainSpeculativeSampling(
+    const torch::Tensor& draft_probs, const torch::Tensor& draft_token_ids,
+    const torch::Tensor& target_probs, const torch::Tensor& uniform_samples);
+
+/*!
+ * \brief Merge two partial attention (V, S) states (flashinfer base-2 LSE).
+ *
+ * s_a/s_b are base-2 logsumexp values (float32):
+ *   m = max(s_a, s_b), ea = 2^(s_a - m), eb = 2^(s_b - m),
+ *   v_merged = (v_a * ea + v_b * eb) / (ea + eb),
+ *   s_merged = m + log2(ea + eb).
+ * Both -inf inputs yield v_merged = 0 and s_merged = -inf.
+ * v_a/v_b: contiguous (S, H, D) f32/f16/bf16; s_a/s_b: contiguous fp32 (S, H).
+ * Returns (v_merged same dtype/shape as v_a, s_merged fp32 (S, H)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> MergeState(const torch::Tensor& v_a,
+                                                    const torch::Tensor& s_a,
+                                                    const torch::Tensor& v_b,
+                                                    const torch::Tensor& s_b);
+
+/*!
+ * \brief In-place merge of (v, s) with (v_other, s_other).
+ * mask: optional contiguous bool/int32/int64 (S,) on the same device; rows with
+ * mask == 0 are left unchanged.
+ */
+void MergeStateInPlace(torch::Tensor v, torch::Tensor s, const torch::Tensor& v_other,
+                       const torch::Tensor& s_other, const std::optional<torch::Tensor>& mask);
+
+/*!
+ * \brief Merge K partial attention states along dim 1.
+ * v: contiguous (S, K, H, D) f32/f16/bf16; s: contiguous fp32 (S, K, H).
+ * Returns (v_merged (S, H, D), s_merged fp32 (S, H)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> MergeStates(const torch::Tensor& v,
+                                                     const torch::Tensor& s);
+
+/*!
+ * \brief FlashInfer-compatible paged KV cache append.
+ *
+ * For each token i in [0, nnz): b = batch_indices[i], pos = positions[i],
+ * page_iter = kv_indptr[b] + pos / page_size, entry = pos % page_size,
+ * phys = kv_indices[page_iter], then writes append_key/value[i, h, :] into
+ * cache[phys, entry, h, :] (NHD) or cache[phys, h, entry, :] (HND).
+ * append_key/value: contiguous (nnz, H, D) f32/f16/bf16; k_cache/v_cache:
+ * 4-D (last dim contiguous, arbitrary strides; NHD shape (pages, page_size, H, D),
+ * HND shape (pages, H, page_size, D)); indices int32/int64.
+ * kv_layout: 0 = NHD, 1 = HND. kv_last_page_len is validated for length only.
+ */
+void AppendPagedKvCache(const torch::Tensor& append_key, const torch::Tensor& append_value,
+                        const torch::Tensor& batch_indices, const torch::Tensor& positions,
+                        const torch::Tensor& k_cache, const torch::Tensor& v_cache,
+                        const torch::Tensor& kv_indices, const torch::Tensor& kv_indptr,
+                        const torch::Tensor& kv_last_page_len, int64_t kv_layout);
+
+/*!
+ * \brief SGLang/vLLM-compatible reshape-and-cache write.
+ *
+ * key/value: contiguous (T, H, D) f32/f16/bf16; key_cache/value_cache:
+ * (num_blocks, block_size, H, D) with last dim contiguous (arbitrary strides);
+ * slot_mapping: contiguous int32/int64 (T,), negative slots are skipped;
+ * swa_slot_mapping: optional contiguous int32/int64 (num_slots,), remaps the
+ * slot before the negative check (slot_mapping must be non-negative then).
+ * When k_scale/v_scale != 1, values are divided by the scale before casting to
+ * the cache dtype (cache dtype may be float8_e4m3fn, or match key/value).
+ */
+void ReshapeAndCacheFlash(const torch::Tensor& key, const torch::Tensor& value,
+                          const torch::Tensor& key_cache, const torch::Tensor& value_cache,
+                          const torch::Tensor& slot_mapping,
+                          const std::optional<torch::Tensor>& swa_slot_mapping, double k_scale,
+                          double v_scale);
 
 }  // namespace tinyops
 

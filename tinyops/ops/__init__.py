@@ -21,7 +21,13 @@ from .fp8 import (
     per_token_group_quant_fp8,
 )
 from .fused_hc_head import fused_hc_head
-from .fused_norm import fused_add_rmsnorm, fused_qk_norm_rope
+from .fused_norm import (
+    fused_add_rmsnorm,
+    fused_qk_norm_rope,
+    fused_rmsnorm_silu,
+    gated_residual_rmsnorm,
+    rmsnorm_sigmoid_gate,
+)
 from .fused_qwen4 import (
     fused_hc_mix,
     fused_qk_gemma_rmsnorm_rope_gate,
@@ -45,7 +51,7 @@ from .qsa import (
     sparse_gqa_decode,
     sparse_gqa_prefill,
 )
-from .gated_activation import gated_activation
+from .gated_activation import gelu_and_mul, gelu_tanh_and_mul, gated_activation
 from .gated_residual import gated_residual
 from .gelu import gelu
 from .gelu_tanh import gelu_tanh
@@ -62,6 +68,7 @@ from .linear_w4a8 import linear_w4a8
 from .linear_w8a8 import linear_w8a8
 from .masked_embedding_lookup import masked_embedding_lookup
 from .masked_scatter import masked_scatter
+from .merge_state import merge_state, merge_state_in_place, merge_states
 from .moe import (
     fused_experts,
     grouped_gemm,
@@ -81,6 +88,7 @@ from .moe import (
 from .mrope_cos_sin import mrope_cos_sin
 from .pack_rows import pack_rows, unpad
 from .paged_kv_write import paged_kv_write
+from .paged_kv_cache import append_paged_kv_cache, reshape_and_cache_flash
 from .patch_embed import patch_embed
 from .qwen4_ngram_hash import qwen4_ngram_hash
 from .qwen4_gate import qwen4_gate_reduce, qwen4_gate_value
@@ -94,8 +102,10 @@ from .quantize import (
 )
 from .sampling import (
     argmax,
+    chain_speculative_sampling,
     log_softmax,
     min_p_renorm_prob,
+    row_logsumexp,
     sampling_from_logits,
     sampling_from_probs,
     softmax,
@@ -137,6 +147,9 @@ __all__ = [
     "fused_hc_head",
     "fused_add_rmsnorm",
     "fused_qk_norm_rope",
+    "fused_rmsnorm_silu",
+    "rmsnorm_sigmoid_gate",
+    "gated_residual_rmsnorm",
     "fused_hc_mix",
     "fused_qk_gemma_rmsnorm_rope_gate",
     "fused_qkvzba_split_reshape_cat",
@@ -157,6 +170,8 @@ __all__ = [
     "sparse_gqa_decode",
     "sparse_gqa_prefill",
     "gated_activation",
+    "gelu_and_mul",
+    "gelu_tanh_and_mul",
     "gated_residual",
     "gelu",
     "gelu_tanh",
@@ -174,6 +189,9 @@ __all__ = [
     "linear_w8a8",
     "masked_embedding_lookup",
     "masked_scatter",
+    "merge_state",
+    "merge_state_in_place",
+    "merge_states",
     "moe_align_block_size",
     "moe_permute",
     "moe_sum_reduce",
@@ -192,6 +210,8 @@ __all__ = [
     "topk_softmax",
     "pack_int4",
     "paged_kv_write",
+    "append_paged_kv_cache",
+    "reshape_and_cache_flash",
     "patch_embed",
     "qwen4_ngram_hash",
     "qwen4_gate_value",
@@ -214,6 +234,8 @@ __all__ = [
     "min_p_renorm_prob",
     "sampling_from_probs",
     "sampling_from_logits",
+    "row_logsumexp",
+    "chain_speculative_sampling",
     "rmsnorm",
     "rmsnorm_silu_mul",
     "rmsnorm_silu_mul_quant",

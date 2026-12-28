@@ -232,3 +232,166 @@ def test_fused_norm_non_default_stream():
     torch.testing.assert_close(ro, ref_r, rtol=0, atol=0)
     torch.testing.assert_close(qo, ref_q, rtol=0, atol=0)
     torch.testing.assert_close(ko, ref_k, rtol=0, atol=0)
+
+
+# --------------------------------------------------------------------------- #
+# fused_rmsnorm_silu / rmsnorm_sigmoid_gate / gated_residual_rmsnorm
+# --------------------------------------------------------------------------- #
+def _ref_fused_rmsnorm_silu(x, weight, eps):
+    xf = x.float()
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    normed = xf * inv * weight.float()
+    return (normed * torch.sigmoid(normed)).to(x.dtype)
+
+
+def _ref_rmsnorm_sigmoid_gate(x, gate, eps):
+    xf = x.float()
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (xf * inv * torch.sigmoid(gate.float())).to(x.dtype)
+
+
+def _ref_gated_residual_rmsnorm(branch, residual, weight, alpha, beta, eps, gain_center):
+    v = branch.float()
+    if weight is not None:
+        v = v * (weight.float() + gain_center)
+    inv = torch.rsqrt(v.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (alpha * residual.float() + beta * (v * inv)).to(residual.dtype)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(4, 32), (2, 3, 64), (7, 17)])
+def test_fused_rmsnorm_silu(device, dtype, shape):
+    torch.manual_seed(20)
+    x = torch.randn(*shape, device=device, dtype=dtype)
+    w = torch.randn(shape[-1], device=device, dtype=dtype)
+    y = tinyops.fused_rmsnorm_silu(x, w, 1e-6)
+    ref = _ref_fused_rmsnorm_silu(x, w, 1e-6)
+    assert y.shape == x.shape and y.dtype == dtype and y.device == x.device
+    torch.testing.assert_close(y, ref, **TOLERANCES[dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(4, 32), (2, 3, 64), (7, 17)])
+def test_rmsnorm_sigmoid_gate(device, dtype, shape):
+    torch.manual_seed(21)
+    x = torch.randn(*shape, device=device, dtype=dtype)
+    gate = torch.randn(*shape, device=device, dtype=dtype)
+    y = tinyops.rmsnorm_sigmoid_gate(x, gate, 1e-5)
+    ref = _ref_rmsnorm_sigmoid_gate(x, gate, 1e-5)
+    assert y.shape == x.shape and y.dtype == dtype and y.device == x.device
+    torch.testing.assert_close(y, ref, **TOLERANCES[dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "branch_dtype,residual_dtype",
+    [
+        (torch.float32, torch.float32),
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("shape", [(4, 32), (2, 3, 64)])
+def test_gated_residual_rmsnorm(device, branch_dtype, residual_dtype, shape):
+    torch.manual_seed(22)
+    branch = torch.randn(*shape, device=device, dtype=branch_dtype)
+    residual = torch.randn(*shape, device=device, dtype=residual_dtype)
+    weight = torch.randn(shape[-1], device=device, dtype=branch_dtype)
+    alpha = torch.randn(shape[-1], device=device, dtype=torch.float32)
+    beta = torch.randn(shape[-1], device=device, dtype=torch.float32)
+    for w, gc in [(None, 0.0), (weight, 1.0), (weight, 0.0)]:
+        y = tinyops.gated_residual_rmsnorm(branch, residual, w, alpha, beta, 1e-6, gc)
+        ref = _ref_gated_residual_rmsnorm(branch, residual, w, alpha, beta, 1e-6, gc)
+        assert y.shape == branch.shape and y.dtype == residual_dtype and y.device == branch.device
+        tol = TOLERANCES[torch.float32 if residual_dtype == torch.float32 else residual_dtype]
+        torch.testing.assert_close(y, ref, **tol)
+
+
+def test_fused_norm_ext_double_and_empty():
+    torch.manual_seed(23)
+    x = torch.randn(3, 16, dtype=torch.float64)
+    w = torch.randn(16, dtype=torch.float64)
+    y = tinyops.fused_rmsnorm_silu(x, w, 1e-6)
+    ref = _ref_fused_rmsnorm_silu(x, w, 1e-6)
+    torch.testing.assert_close(y, ref, rtol=1e-6, atol=1e-6)
+    g = torch.randn(3, 16, dtype=torch.float64)
+    y2 = tinyops.rmsnorm_sigmoid_gate(x, g, 1e-5)
+    ref2 = _ref_rmsnorm_sigmoid_gate(x, g, 1e-5)
+    torch.testing.assert_close(y2, ref2, rtol=1e-6, atol=1e-6)
+
+    ex = torch.empty(0, 16)
+    ew = torch.randn(16)
+    assert tinyops.fused_rmsnorm_silu(ex, ew).shape == (0, 16)
+    assert tinyops.rmsnorm_sigmoid_gate(ex, ex).shape == (0, 16)
+    alpha = torch.randn(16)
+    beta = torch.randn(16)
+    assert tinyops.gated_residual_rmsnorm(ex, ex, None, alpha, beta).shape == (0, 16)
+
+
+def test_fused_norm_ext_validation():
+    x = torch.randn(2, 8)
+    w = torch.randn(8)
+    with pytest.raises(RuntimeError, match="tinyops.fused_rmsnorm_silu"):
+        tinyops.fused_rmsnorm_silu(x, w[:4], 1e-6)
+    with pytest.raises(RuntimeError, match="tinyops.fused_rmsnorm_silu"):
+        tinyops.fused_rmsnorm_silu(x.t(), w, 1e-6)
+    with pytest.raises(RuntimeError, match="tinyops.fused_rmsnorm_silu"):
+        tinyops.fused_rmsnorm_silu(x, w, -1.0)
+    with pytest.raises(RuntimeError, match="tinyops.rmsnorm_sigmoid_gate"):
+        tinyops.rmsnorm_sigmoid_gate(x, torch.randn(2, 4), 1e-5)
+    with pytest.raises(RuntimeError, match="tinyops.rmsnorm_sigmoid_gate"):
+        tinyops.rmsnorm_sigmoid_gate(x, x.half(), 1e-5)
+
+    alpha = torch.randn(8)
+    beta = torch.randn(8)
+    with pytest.raises(RuntimeError, match="tinyops.gated_residual_rmsnorm"):
+        tinyops.gated_residual_rmsnorm(x, x[:, :4], None, alpha, beta)
+    with pytest.raises(RuntimeError, match="tinyops.gated_residual_rmsnorm"):
+        tinyops.gated_residual_rmsnorm(x, x, w, alpha.half(), beta)
+    with pytest.raises(RuntimeError, match="tinyops.gated_residual_rmsnorm"):
+        tinyops.gated_residual_rmsnorm(x, x, w, alpha, beta[:4])
+    with pytest.raises(RuntimeError, match="tinyops.gated_residual_rmsnorm"):
+        tinyops.gated_residual_rmsnorm(x, x, w.half(), alpha, beta)
+
+
+@requires_cuda
+def test_fused_norm_ext_cuda_graph_and_stream():
+    device = "cuda:0"
+    torch.manual_seed(24)
+    x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+    w = torch.randn(32, device=device, dtype=torch.bfloat16)
+    gate = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+    branch = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+    residual = torch.randn(4, 32, device=device, dtype=torch.float32)
+    alpha = torch.randn(32, device=device)
+    beta = torch.randn(32, device=device)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        y1 = tinyops.fused_rmsnorm_silu(x, w, 1e-6)
+        y2 = tinyops.rmsnorm_sigmoid_gate(x, gate, 1e-5)
+        y3 = tinyops.gated_residual_rmsnorm(branch, residual, w, alpha, beta, 1e-6, 1.0)
+    x.copy_(torch.randn_like(x))
+    branch.copy_(torch.randn_like(branch))
+    residual.copy_(torch.randn_like(residual))
+    g.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(y1, tinyops.fused_rmsnorm_silu(x, w, 1e-6), rtol=0, atol=0)
+    torch.testing.assert_close(y2, tinyops.rmsnorm_sigmoid_gate(x, gate, 1e-5), rtol=0, atol=0)
+    torch.testing.assert_close(
+        y3, tinyops.gated_residual_rmsnorm(branch, residual, w, alpha, beta, 1e-6, 1.0),
+        rtol=0, atol=0,
+    )
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        s1 = tinyops.fused_rmsnorm_silu(x, w, 1e-6, stream=s)
+        s2 = tinyops.rmsnorm_sigmoid_gate(x, gate, 1e-5, stream=s)
+        s3 = tinyops.gated_residual_rmsnorm(branch, residual, w, alpha, beta, 1e-6, 1.0, stream=s)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(s1, y1, rtol=0, atol=0)
+    torch.testing.assert_close(s2, y2, rtol=0, atol=0)
+    torch.testing.assert_close(s3, y3, rtol=0, atol=0)

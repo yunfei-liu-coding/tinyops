@@ -21,6 +21,9 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("gelu_tanh(Tensor x) -> Tensor");
   // Gated activation: y = act(x[..., :N]) * x[..., N:], act in {silu, gelu, gelu_tanh}
   m.def("gated_activation(Tensor x, str activation) -> Tensor");
+  // Gated GELU (exact) and gated GELU (tanh approximation)
+  m.def("gelu_and_mul(Tensor x) -> Tensor");
+  m.def("gelu_tanh_and_mul(Tensor x) -> Tensor");
   // Separate-input SwiGLU: y = silu(gate) * up
   m.def("silu_and_mul(Tensor gate, Tensor up) -> Tensor");
   // Embedding lookup: out[..., :] = weight[indices[..., :], :]
@@ -100,7 +103,7 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("linear(Tensor x, Tensor weight, Tensor? bias) -> Tensor");
   // GQA attention prefill (padded & ragged)
   m.def("attention_prefill(Tensor q, Tensor k, Tensor v, bool is_causal, float sm_scale, "
-        "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k) -> Tensor");
+        "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? sink=None) -> Tensor");
   // Gated DeltaNet core: returns [out] or [out, final_state]
   m.def("attention_gdn(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b, Tensor a_log, "
         "Tensor dt_bias, float scale, bool use_qk_l2norm, float l2norm_eps, "
@@ -128,7 +131,8 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("cu_seqlens_from_grid(Tensor grid_thw) -> Tensor");
   // Paged-KV GQA decode attention (split-K, CUDA Graph compatible)
   m.def("attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, "
-        "Tensor seq_lens, float sm_scale, Tensor? k_new=None, Tensor? v_new=None) -> Tensor");
+        "Tensor seq_lens, float sm_scale, Tensor? k_new=None, Tensor? v_new=None, "
+        "Tensor? sink=None) -> Tensor");
   // Batched scatter write of per-layer K/V tokens into paged KV caches (one kernel)
   m.def("paged_kv_write(Tensor k_cache, Tensor v_cache, Tensor[] ks, Tensor[] vs, "
         "int[] layer_ids, Tensor block_ids, Tensor offsets) -> ()");
@@ -214,6 +218,10 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("fused_qk_norm_rope(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, "
         "Tensor cos_sin_cache, Tensor positions, float eps=1e-6, bool is_neox_style=True, "
         "int rotary_dim=0) -> (Tensor, Tensor)");
+  m.def("fused_rmsnorm_silu(Tensor x, Tensor weight, float eps=1e-6) -> Tensor");
+  m.def("rmsnorm_sigmoid_gate(Tensor x, Tensor gate, float eps=1e-5) -> Tensor");
+  m.def("gated_residual_rmsnorm(Tensor branch, Tensor residual, Tensor? weight, Tensor alpha, "
+        "Tensor beta, float eps=1e-6, float gain_center=0.0) -> Tensor");
   // Logits post-processing and sampling pipeline
   m.def("softmax(Tensor x) -> Tensor");
   m.def("log_softmax(Tensor x) -> Tensor");
@@ -225,6 +233,22 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("sampling_from_probs(Tensor probs, Tensor uniform_samples) -> Tensor");
   m.def("sampling_from_logits(Tensor logits, Tensor uniform_samples, float temperature=1.0) "
         "-> Tensor");
+  m.def("row_logsumexp(Tensor x) -> (Tensor, Tensor)");
+  m.def("chain_speculative_sampling(Tensor draft_probs, Tensor draft_token_ids, "
+        "Tensor target_probs, Tensor uniform_samples) -> (Tensor, Tensor, Tensor)");
+  // Merge partial attention (V, S) states (flashinfer base-2 LSE semantics)
+  m.def("merge_state(Tensor v_a, Tensor s_a, Tensor v_b, Tensor s_b) -> (Tensor, Tensor)");
+  m.def("merge_state_in_place(Tensor v, Tensor s, Tensor v_other, Tensor s_other, "
+        "Tensor? mask=None) -> ()");
+  m.def("merge_states(Tensor v, Tensor s) -> (Tensor, Tensor)");
+  // Paged KV cache writes (flashinfer / sglang compatible)
+  m.def("append_paged_kv_cache(Tensor append_key, Tensor append_value, "
+        "Tensor batch_indices, Tensor positions, Tensor k_cache, Tensor v_cache, "
+        "Tensor kv_indices, Tensor kv_indptr, Tensor kv_last_page_len, "
+        "int kv_layout=0) -> ()");
+  m.def("reshape_and_cache_flash(Tensor key, Tensor value, Tensor key_cache, "
+        "Tensor value_cache, Tensor slot_mapping, Tensor? swa_slot_mapping=None, "
+        "float k_scale=1.0, float v_scale=1.0) -> ()");
   // QSA indexer Q prep: GemmaRMSNorm + M-RoPE + raw-K / position store
   m.def("qsa_index_q_norm_rope_store(Tensor qk, Tensor positions, Tensor cos_sin_cache, "
         "Tensor axis_map, Tensor weight, Tensor cache_loc, Tensor key_state_buffer, "
@@ -294,6 +318,8 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("gelu", &tinyops::Gelu);
   m.impl("gelu_tanh", &tinyops::GeluTanh);
   m.impl("gated_activation", &tinyops::GatedActivation);
+  m.impl("gelu_and_mul", &tinyops::GeluAndMul);
+  m.impl("gelu_tanh_and_mul", &tinyops::GeluTanhAndMul);
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
@@ -369,6 +395,9 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("fused_experts", &tinyops::FusedExperts);
   m.impl("fused_add_rmsnorm", &tinyops::FusedAddRmsnorm);
   m.impl("fused_qk_norm_rope", &tinyops::FusedQkNormRope);
+  m.impl("fused_rmsnorm_silu", &tinyops::FusedRmsnormSilu);
+  m.impl("rmsnorm_sigmoid_gate", &tinyops::RmsnormSigmoidGate);
+  m.impl("gated_residual_rmsnorm", &tinyops::GatedResidualRmsnorm);
   m.impl("softmax", &SoftmaxOp);
   m.impl("log_softmax", &tinyops::LogSoftmax);
   m.impl("argmax", &tinyops::Argmax);
@@ -378,6 +407,13 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("min_p_renorm_prob", &tinyops::MinPRenormProb);
   m.impl("sampling_from_probs", &tinyops::SamplingFromProbs);
   m.impl("sampling_from_logits", &tinyops::SamplingFromLogits);
+  m.impl("row_logsumexp", &tinyops::RowLogsumexp);
+  m.impl("chain_speculative_sampling", &tinyops::ChainSpeculativeSampling);
+  m.impl("merge_state", &tinyops::MergeState);
+  m.impl("merge_state_in_place", &tinyops::MergeStateInPlace);
+  m.impl("merge_states", &tinyops::MergeStates);
+  m.impl("append_paged_kv_cache", &tinyops::AppendPagedKvCache);
+  m.impl("reshape_and_cache_flash", &tinyops::ReshapeAndCacheFlash);
   m.impl("qsa_index_q_norm_rope_store", &tinyops::QsaIndexQNormRopeStore);
   m.impl("qsa_index_k_compress_store", &tinyops::QsaIndexKCompressStore);
   m.impl("qsa_mqa_logits", &tinyops::QsaMqaLogits);
@@ -408,6 +444,8 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("gelu", &tinyops::Gelu);
   m.impl("gelu_tanh", &tinyops::GeluTanh);
   m.impl("gated_activation", &tinyops::GatedActivation);
+  m.impl("gelu_and_mul", &tinyops::GeluAndMul);
+  m.impl("gelu_tanh_and_mul", &tinyops::GeluTanhAndMul);
   m.impl("silu_and_mul", &tinyops::SiluAndMul);
   m.impl("embedding", &tinyops::Embedding);
   m.impl("rmsnorm_silu_mul", &tinyops::RmsNormSiluMul);
@@ -483,6 +521,9 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("fused_experts", &tinyops::FusedExperts);
   m.impl("fused_add_rmsnorm", &tinyops::FusedAddRmsnorm);
   m.impl("fused_qk_norm_rope", &tinyops::FusedQkNormRope);
+  m.impl("fused_rmsnorm_silu", &tinyops::FusedRmsnormSilu);
+  m.impl("rmsnorm_sigmoid_gate", &tinyops::RmsnormSigmoidGate);
+  m.impl("gated_residual_rmsnorm", &tinyops::GatedResidualRmsnorm);
   m.impl("softmax", &SoftmaxOp);
   m.impl("log_softmax", &tinyops::LogSoftmax);
   m.impl("argmax", &tinyops::Argmax);
@@ -492,6 +533,13 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("min_p_renorm_prob", &tinyops::MinPRenormProb);
   m.impl("sampling_from_probs", &tinyops::SamplingFromProbs);
   m.impl("sampling_from_logits", &tinyops::SamplingFromLogits);
+  m.impl("row_logsumexp", &tinyops::RowLogsumexp);
+  m.impl("chain_speculative_sampling", &tinyops::ChainSpeculativeSampling);
+  m.impl("merge_state", &tinyops::MergeState);
+  m.impl("merge_state_in_place", &tinyops::MergeStateInPlace);
+  m.impl("merge_states", &tinyops::MergeStates);
+  m.impl("append_paged_kv_cache", &tinyops::AppendPagedKvCache);
+  m.impl("reshape_and_cache_flash", &tinyops::ReshapeAndCacheFlash);
   m.impl("qsa_index_q_norm_rope_store", &tinyops::QsaIndexQNormRopeStore);
   m.impl("qsa_index_k_compress_store", &tinyops::QsaIndexKCompressStore);
   m.impl("qsa_mqa_logits", &tinyops::QsaMqaLogits);

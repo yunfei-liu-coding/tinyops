@@ -16,13 +16,16 @@ y = act(gate) * up
 - 输入 `x`：contiguous 张量，shape `(..., 2 * N)`
 - 输出：新分配张量，shape `(..., N)`，dtype / device 与 `x` 相同
 - 舍入边界：与参考实现一致，`act(gate)` 先舍入回输入 dtype 再与 `up` 相乘
+- 另提供固定激活的便捷算子（复用同一实现/kernel）：
+  - `gelu_and_mul(x) -> gelu(x[..., :N]) * x[..., N:]`（精确 erf GELU）
+  - `gelu_tanh_and_mul(x) -> gelu_tanh(x[..., :N]) * x[..., N:]`（tanh 近似）
 
 ## 接口
 
 - C++/CUDA 实现：[csrc/ops/gated_activation.cu](../../csrc/ops/gated_activation.cu)
 - 共享激活函数头文件：[csrc/include/tinyops/activation.h](../../csrc/include/tinyops/activation.h)
-- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.gated_activation(Tensor x, str activation) -> Tensor`
-- Python 封装：[tinyops/ops/gated_activation.py](../../tinyops/ops/gated_activation.py)，对外暴露 `tinyops.gated_activation(x, activation="silu")`
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.gated_activation(Tensor x, str activation) -> Tensor`、`torch.ops.tinyops.gelu_and_mul(Tensor x) -> Tensor`、`torch.ops.tinyops.gelu_tanh_and_mul(Tensor x) -> Tensor`
+- Python 封装：[tinyops/ops/gated_activation.py](../../tinyops/ops/gated_activation.py)，对外暴露 `tinyops.gated_activation(x, activation="silu")`、`tinyops.gelu_and_mul(x)`、`tinyops.gelu_tanh_and_mul(x)`
 
 ## 设计思路
 
@@ -37,9 +40,10 @@ y = act(gate) * up
 
 ## 测试
 
-[tests/test_gated_activation.py](../../tests/test_gated_activation.py) 覆盖（共 133 个用例）：
+[tests/test_gated_activation.py](../../tests/test_gated_activation.py) 覆盖（共 185 个用例）：
 
 - `2 device × 3 dtype × 3 activation × 6 shape`（含 `(7, 6)` 奇数 half、`(5, 130)` 尾部路径、`(2, 3, 1024)`、`(1024, 8192)` 等），与 `F.silu / F.gelu / F.gelu(approximate="tanh")` 组合参考对比
+- `gelu_and_mul` / `gelu_tanh_and_mul`：`2 device × 3 dtype × 4 shape`，含非法输入与空张量、CUDA Graph 与非默认 stream
 - 默认 activation 为 `silu`、空张量（最后一维为 0 / 前导维为 0）、非连续输入、不支持的 dtype
 - 非法输入：0-d、奇数最后一维、不支持的 activation 名称
 - `torch.ops.tinyops.gated_activation` 命名空间直调

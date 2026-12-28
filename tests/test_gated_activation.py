@@ -114,6 +114,70 @@ def test_torch_ops_namespace():
 requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA device not available")
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(2, 2), (7, 6), (5, 130), (2, 3, 1024)], ids=str)
+def test_gelu_and_mul(device, dtype, shape):
+    torch.manual_seed(6)
+    x = (torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    x_before = x.clone()
+    y = tinyops.gelu_and_mul(x)
+    ref = _reference(x, "gelu")
+    assert y.shape == ref.shape and y.dtype == dtype and y.device == x.device
+    torch.testing.assert_close(y, ref, **TOLERANCES[dtype])
+    torch.testing.assert_close(x, x_before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(2, 2), (7, 6), (5, 130), (2, 3, 1024)], ids=str)
+def test_gelu_tanh_and_mul(device, dtype, shape):
+    torch.manual_seed(7)
+    x = (torch.randn(shape, dtype=torch.float32, device=device) * 2.0).to(dtype)
+    x_before = x.clone()
+    y = tinyops.gelu_tanh_and_mul(x)
+    ref = _reference(x, "gelu_tanh")
+    assert y.shape == ref.shape and y.dtype == dtype and y.device == x.device
+    torch.testing.assert_close(y, ref, **TOLERANCES[dtype])
+    torch.testing.assert_close(x, x_before, rtol=0, atol=0)
+
+
+def test_gelu_and_mul_validation():
+    with pytest.raises(RuntimeError, match="tinyops.gelu_and_mul"):
+        tinyops.gelu_and_mul(torch.randn(4, 7))
+    with pytest.raises(RuntimeError, match="tinyops.gelu_and_mul"):
+        tinyops.gelu_and_mul(torch.randn(4, 16).int())
+    with pytest.raises(RuntimeError, match="tinyops.gelu_tanh_and_mul"):
+        tinyops.gelu_tanh_and_mul(torch.randn(4, 16).t())
+    y = tinyops.gelu_and_mul(torch.empty(0, 8))
+    assert y.shape == (0, 4)
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_gelu_and_mul_cuda_graph_and_stream(dtype):
+    device = "cuda:0"
+    torch.manual_seed(8)
+    x = (torch.randn(8, 64, device=device) * 2.0).to(dtype)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        y = tinyops.gelu_and_mul(x)
+        yt = tinyops.gelu_tanh_and_mul(x)
+    x.copy_((torch.randn_like(x.float()) * 2.0).to(dtype))
+    g.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(y, tinyops.gelu_and_mul(x), rtol=0, atol=0)
+    torch.testing.assert_close(yt, tinyops.gelu_tanh_and_mul(x), rtol=0, atol=0)
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        ys = tinyops.gelu_and_mul(x, stream=s)
+        yts = tinyops.gelu_tanh_and_mul(x, stream=s)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(ys, y, rtol=0, atol=0)
+    torch.testing.assert_close(yts, yt, rtol=0, atol=0)
+
+
 @requires_cuda
 @pytest.mark.parametrize("dtype", DTYPES, ids=str)
 @pytest.mark.parametrize("activation", ACTIVATIONS)

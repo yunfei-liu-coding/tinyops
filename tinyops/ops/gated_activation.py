@@ -38,3 +38,17 @@ def gated_activation(
         device as ``x``.
     """
     return call_with_stream(stream, _ext.get_namespace().gated_activation, x, activation)
+
+
+def gelu_and_mul(
+    x: torch.Tensor, *, stream: Optional[torch.cuda.Stream] = None
+) -> torch.Tensor:
+    """Gated exact GELU: ``gelu(x[..., :N]) * x[..., N:]``."""
+    return call_with_stream(stream, _ext.get_namespace().gelu_and_mul, x)
+
+
+def gelu_tanh_and_mul(
+    x: torch.Tensor, *, stream: Optional[torch.cuda.Stream] = None
+) -> torch.Tensor:
+    """Gated tanh-approximate GELU: ``gelu_tanh(x[..., :N]) * x[..., N:]``."""
+    return call_with_stream(stream, _ext.get_namespace().gelu_tanh_and_mul, x)

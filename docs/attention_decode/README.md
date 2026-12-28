@@ -16,12 +16,19 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 - 输入：`q (B, Hq, D)`、`k_cache/v_cache (num_blocks, Hk, block_size, D)`、`block_table (B, max_blocks)` int32/int64、`seq_lens (B,)` int32/int64，全部 contiguous 且同设备
 - 输出：新分配 `(B, Hq, D)`，dtype / device 同 `q`
 - `seq_len == 0` 的序列输出全 0
+- 可选 `sink`（contiguous fp32 `(Hq,)`）：注意力 sink logit（自然对数尺度），作为无 value 的虚拟 key 参与 softmax 分母：
+
+  ```
+  out[b, hq] = sum_j exp(s_j) v_j / (sum_j exp(s_j) + exp(sink[hq]))
+  ```
+
+  在行内所有 key 合并完成后统一应用一次（split-K 在 reduce kernel 中应用），`sink = -inf` 等价于不传；`seq_len == 0` 时输出仍为 0
 
 ## 接口
 
 - C++/CUDA 实现：[csrc/ops/attention_decode.cu](../../csrc/ops/attention_decode.cu)
-- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float sm_scale, Tensor? k_new=None, Tensor? v_new=None) -> Tensor`
-- Python 封装：[tinyops/ops/attention_decode.py](../../tinyops/ops/attention_decode.py)，对外暴露 `tinyops.attention_decode(q, k_cache, v_cache, block_table, seq_lens, *, sm_scale=None, k_new=None, v_new=None)`（默认 `sm_scale = 1 / sqrt(D)`）
+- PyTorch 自定义算子注册：[csrc/tinyops.cpp](../../csrc/tinyops.cpp)，注册为 `torch.ops.tinyops.attention_decode(Tensor q, Tensor k_cache, Tensor v_cache, Tensor block_table, Tensor seq_lens, float sm_scale, Tensor? k_new=None, Tensor? v_new=None, Tensor? sink=None) -> Tensor`
+- Python 封装：[tinyops/ops/attention_decode.py](../../tinyops/ops/attention_decode.py)，对外暴露 `tinyops.attention_decode(q, k_cache, v_cache, block_table, seq_lens, *, sm_scale=None, k_new=None, v_new=None, sink=None)`（默认 `sm_scale = 1 / sqrt(D)`）
 
 ## 设计思路
 
@@ -35,6 +42,7 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 - **warp 合并**：各 warp 的 `(m, l, o)` 写入共享内存（`sM` / `sL` / `sO[kWarps*kD]`，≤ 4 KB），warp 0 用数值稳定的 `exp(m_w - M)` 合并并归一化；`num_splits == 1` 时直接写回输出，否则写 fp32 partial。
 - **split-K**：host 按静态容量 `max_blocks * block_size` 与 `B*Hq` 选择 `num_splits`（目标 ~`4 × SM` 个 CTA，上限 32，每 split 至少 ~128 token）；每个 CTA 的 token 范围由**设备端** `seq_lens` 计算（`chunk = ceil(seq_len / num_splits)`），因此 `seq_lens` / `block_table` 变化时同一 CUDA Graph 可直接 replay。
 - **reduce kernel**：`num_splits > 1` 时，`AttentionDecodeReduceKernel<T, kD>` 每 `(b, hq)` 一个 block 合并 partial（fp32，`M = max(m_s)`，`L = sum(l_s * exp(m_s - M))`），输出时一次性舍入回输入 dtype。
+- **attention sink**：`sink` 非空时，在单 split 的 warp 0 归并后（或 reduce kernel 合并全部 partial 后）执行一次 sink 合并：`M2 = max(M, sink[hq])`、`key_scale = exp(M - M2)`、`sink_w = exp(sink - M2)`、`L_final = L * key_scale + sink_w`，输出 `acc * key_scale / L_final`（`M` 与 `sink` 均为 `-inf` 或 `L_final == 0` 时输出 0，无 NaN）；partial 缓冲不携带 sink，多 split 路径无需额外写回。
 - **内存**：split-K partial 张量（`partial_o (S,B,Hq,D)`、`partial_m/l (S,B,Hq)` fp32）在 op 内部分配，PyTorch caching allocator 在 CUDA Graph capture 下可复用。
 - **CUDA 调度**：`CUDAGuard` + 当前 stream，无 host 同步；`block_table` / `seq_lens` 的取值合法性由调用方保证（不逐元素检查以保持 CUDA Graph 兼容），CPU 路径会检查 `seq_len` 范围。
 
@@ -44,14 +52,15 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 
 ## 测试
 
-[tests/test_attention_decode.py](../../tests/test_attention_decode.py) 覆盖（共 160 个用例）：
+[tests/test_attention_decode.py](../../tests/test_attention_decode.py) 覆盖（共 213 个用例）：
 
 - `2 device × 3 dtype × 4 head_dim (32/64/128/256) × 3 配置`：
   - GQA（`Hq=8, Hk=2`，含 `seq_len=0`）、MHA + 非 2 的幂 `block_size=7`、split-K（`seq_len=500`，容量 512 触发 4 splits）
 - `k_new` / `v_new` 路径：`2 device × 3 dtype × 2 head_dim × 3 配置`（含 `seq_len=1` 只有新 token、split-K），以及与“先把新 token 写入 cache 再读 cache”结果一致的交叉验证
 - `block_table` / `seq_lens` 的 int32/int64 组合、`sm_scale` 覆盖、全空序列、乱序物理块映射
 - CPU `seq_len` 越界 / `seq_len=0` 配 `k_new` 报错、输入校验（维度、head_dim、GQA、dtype、设备、形状、contiguous、sm_scale、`k_new/v_new` 成对与形状）
-- `torch.ops.tinyops.attention_decode`、CUDA Graph（capture 后修改 `seq_lens` / `block_table` / cache / `q` 多次 replay，含 `k_new/v_new` 版本）、非默认 stream
+- `torch.ops.tinyops.attention_decode`、CUDA Graph（capture 后修改 `seq_lens` / `block_table` / cache / `q` 多次 replay，含 `k_new/v_new` 与 `sink` 版本）、非默认 stream
+- attention sink：`2 device × 3 dtype × 2 head_dim × 3 配置`（含 split-K 多 partial 路径与 `seq_len=0`）；`-inf` sink 等价无 sink、超大正 sink 输出趋零且无 NaN、逐 head 混合值；与 `k_new/v_new` 组合；`sink` 形状 / dtype / contiguous / 设备校验；`sink` CUDA Graph capture/replay；`tests/test_stream_arg.py` 新增 `attention_decode_sink` 显式 `stream=` 用例
 
 ## Benchmark
 

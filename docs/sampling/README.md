@@ -59,6 +59,27 @@ temperature <= 0: argmax(logits)
 
 - 输出：int32 `(rows, 1)`
 
+### `row_logsumexp`
+
+```
+mx[r] = max_d x[r, d]
+log_sum[r] = log(sum_d exp(x[r, d] - mx[r]))
+```
+
+- 输出两个 **float32** 张量 `(mx, log_sum)`，shape 均为 `x.shape[:-1]`
+- 与直接返回单个 `logsumexp` 不同，保留 `(max, logsumexp - max)` 两项可让调用方按
+  `logprob = (x - max) - log_sum` 计算，避免大偏移 logits 下把小项舍入掉；全 NaN 行输出 NaN，全 `-inf` 行输出 `(-inf, 0)`
+
+### `chain_speculative_sampling`
+
+链式投机采样（对应 flashinfer `chain_speculative_sampling` / sglang speculative chain），显式传入均匀样本以保证确定性：
+
+- `draft_probs`：`(B, S, V)`；`draft_token_ids`：`(B, S)` int32/int64；`target_probs`：`(B, S+1, V)`（比 draft 多一行 bonus）
+- `uniform_samples`：contiguous float32，元素数 `B * (S + 1)`；每行前 `S` 个用于逐步接受判定，最后一个用于最终采样
+- 逐请求顺序判定：`i = 0..S-1` 中 `u_i * draft_probs[b, i, id] < target_probs[b, i, id]` 则接受；遇到首个拒绝位置 `pos` 时，用 `max(target_probs[b, pos] - draft_probs[b, pos], 0)` 作为残差分布做逆 CDF 采样；若全部接受则从 `target_probs[b, S]` 采样 bonus token；`pos` 之后填 `-1`
+- 返回 `(output_token_ids int32 (B, S+1), accepted_token_num int32 (B,), emitted_draft_token_num int32 (B,))`：前者为独立判定下可接受的 draft token 总数（包含前缀拒绝后的后续位置），后者为最终输出的 draft token 前缀长度（不含采样/ bonus token）；非法 draft id 视为拒绝
+- 残差总质量退化到 0 时回退到 `target_probs[b, pos]` 采样；`S = 0` 时直接采样 `target_probs[:, 0]`，计数为 0
+
 ## 接口
 
 - C++/CUDA 实现：[csrc/ops/sampling.cu](../../csrc/ops/sampling.cu)
@@ -75,45 +96,53 @@ tinyops.top_p_renorm_probs(probs, topp, *, stream=None) -> Tensor
 tinyops.min_p_renorm_prob(probs, min_p, *, stream=None) -> Tensor
 tinyops.sampling_from_probs(probs, uniform_samples, *, stream=None) -> Tensor
 tinyops.sampling_from_logits(logits, uniform_samples, temperature=1.0, *, stream=None) -> Tensor
+tinyops.row_logsumexp(x, *, stream=None) -> (max, log_sum)
+tinyops.chain_speculative_sampling(
+    draft_probs, draft_token_ids, target_probs, uniform_samples, *, stream=None
+) -> (output_token_ids, accepted_token_num, emitted_draft_token_num)
 ```
 
 ## 设计思路
 
-- **校验**：CPU/CUDA、dtype、contiguous、`dim >= 1`、`V > 0`；`top_k` 校验 `1 <= k <= V`；`min_p ∈ [0, 1]`；`uniform_samples` 为同设备 contiguous fp32 且元素数等于 `rows`；`topk >= 1`。
+- **校验**：CPU/CUDA、dtype、contiguous、`dim >= 1`、`V > 0`；`top_k` 校验 `1 <= k <= V`；`min_p ∈ [0, 1]`；`uniform_samples` 为同设备 contiguous fp32 且元素数等于 `rows`；`topk >= 1`；`chain_speculative_sampling` 校验 `(B,S,V)/(B,S)/(B,S+1,V)` shape、dtype、设备、`draft_token_ids` 为 int32/int64 且 contiguous、`uniform_samples` 为 contiguous fp32 且元素数 `B*(S+1)`。
 - **CUDA 实现**（每个 block 处理一行，256 threads，8 warp）：
-  - `SoftmaxKernel`：两遍 block 归约（max、sum exp），直接写 fp32；`log_softmax` 同 kernel 复用。
-  - `ArgmaxKernel`：每线程跨步扫描维护 `(value, index)`（并列取小索引），warp shuffle + shared 归约。
-  - `TopKKernel`：dynamic shared 位图标记已选元素，迭代 `k` 次 block argmax 选出降序 top-k；输出直接写全局 `values/indices`，不依赖排序库。
-  - `TopKRenormKernel`：与 `TopKKernel` 相同的位图迭代选择，随后 block 求和并写回归一化概率；`topk >= V` 在 host 侧直接 `copy_`。
+  - `SoftmaxKernel`：两遍 block 归约（max、sum exp），直接写 fp32；`log_softmax` 同 kernel 复用。`V >= 16384` 时走 split-V 两阶段路径：`SoftmaxPartialKernel` 按 `chunk=2048/4096`（rows<=16 用 2048，否则 4096）在 `(rows * chunks)` 个 block 上并行计算每块 `(max, sum_exp)`，`SoftmaxFinalizeKernel` 合并 partial 得到全局 max/sum 并归一化输出，提升小 batch 的 SM 利用率。
+  - `RowLogsumexpKernel`：每行单 block，先求 max 并检测 NaN，再求 `sum exp(x - max)`；写出 `(max, log(sum))`，对 `±inf`/NaN 做稳定处理。
+  - `ArgmaxKernel` / `TopK1Kernel`：每线程跨步扫描维护 `(value, index)`（并列取小索引），warp shuffle + shared 归约。
+  - `TopKRadixKernel`：对 fp32 值做保序 uint32 位键变换（`-0/+0` 归一为同键），用 4 轮 8-bit radix histogram 选出第 k 大阈值键；再收集严格大于阈值的元素和阈值并列元素（并列超过 k 时用 per-tile warp ballot 按索引升序取前若干），最后用 shared bitonic sort 输出降序 `(value, index)`；`k == 1` 走专用 `TopK1Kernel`，`k > 1024` 回退原 `TopKKernel` 位图迭代路径。
+  - `TopKRenormRadixKernel`：复用同一 radix 阈值/候选收集逻辑，用 shared 位图标记选中的 top-k 索引，再 block 归约求和并写回归一化概率；`topk >= V` 在 host 侧直接 `copy_`，`topk > 1024` 回退 `TopKRenormKernel`。
   - `TopPRenormKernel`：为避免 `O(V log V)` 排序，使用 **非负 float 位序单调性** 做 32 轮二分，找满足 `sum_{p >= t} p >= topp * sum` 的最大阈值 `t`；对 `p == t` 的并列项按索引升序用 256 线程分块前缀和（Hillis-Steele block scan）补齐到目标累计和，再归一化。复杂度 `O(32 * V / 256)`，适合大词表。
   - `MinPRenormKernel`：block 求 `max(p)`，阈值 `min_p * max`，筛选后 block 归约求和并归一化。
   - `SamplingFromProbsKernel` / `SamplingFromLogitsKernel`：每个线程负责连续 chunk（`ceil(V/256)`），计算 chunk 和并用 block inclusive scan 得到前缀；定位包含 `target = u * total` 的 chunk 后在该线程内顺序扫描找到首个 `acc > target` 的索引；`u = 1` 或无满足时回退到最后一个正值索引。`sampling_from_logits` 在同一 kernel 内先做 max 归约再计算 `exp((x - max) / temperature)`，避免物化概率张量；`temperature <= 0` 走 argmax 分支。
-  - 所有 kernel 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步；`top_k` / `top_k_renorm_probs` 位图 dynamic shared 超过 48 KB 时调用 `cudaFuncSetAttribute`。
+  - `ChainSpeculativeSamplingKernel`：thread 0 串行完成每请求的接受/拒绝链与前缀输出，并统计独立接受数和实际输出前缀长度；随后全 block 协作对 `max(target - draft, 0)` 残差分布（全接受时为 `target[b, S]`）做一次 block 前缀和逆 CDF 采样，写入拒绝位置/ bonus token，尾部填 `-1`。
+  - 所有 kernel 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步；`TopKKernel` / `TopKRenormKernel` / `TopKRenormRadixKernel` 的动态 shared 位图超过 48 KB 时调用 `cudaFuncSetAttribute`。
 - **CPU 路径**：逐行实现；`top_k` / renorm 使用 `std::partial_sort`（`top_k`）或排序（`top_p`）匹配并列规则；采样用双精度累加。
 - **与 `fused_sampler` 的关系**：`fused_sampler` 仍是单算子 Gumbel-max 融合采样（repetition penalty → temperature → top-k → top-p → 采样）；本组算子提供可组合的 logits / probs 管线与确定性逆 CDF 采样（显式 `uniform_samples` 便于测试与投机采样复用）。
 
 ## 测试
 
-[tests/test_sampling.py](../../tests/test_sampling.py) 共 162 个用例：
+[tests/test_sampling.py](../../tests/test_sampling.py) 共 213 个用例：
 
-- `softmax` / `log_softmax`：`2 device × 3 dtype × 3 shape`（1-D / 2-D / 3-D 非 2 次幂词表）；
+- `softmax` / `log_softmax`：`2 device × 3 dtype × 3 shape`（1-D / 2-D / 3-D 非 2 次幂词表）；CUDA 大词表 split-V 路径 `3 dtype × shape ∈ {(1,20000),(8,20000),(40,20000)}`；
 - `argmax`：`2 device × 3 dtype` + 并列取最小索引、全相等、全负；
-- `top_k`：`2 device × 3 dtype × 2 shape × k∈{1,5}`，并列与 `k == V`；
-- `top_k_renorm_probs`：`2 device × 3 dtype × topk∈{1,5,32}`（含 `topk >= V` 拷贝路径）；
+- `top_k`：`2 device × 3 dtype × 2 shape × k∈{1,5}`，并列与 `k == V`；CUDA 大词表 radix 路径 `V=20000, k=50`；大量重复值（`k < equal_count` 触发 tile ballot）与 `-0/+0` 并列；
+- `top_k_renorm_probs`：`2 device × 3 dtype × topk∈{1,5,32}`（含 `topk >= V` 拷贝路径）及并列行；
 - `top_p_renorm_probs`：`2 device × 3 dtype × topp∈{0,0.3,0.6,0.9,1.0}`，并列与全零行；
 - `min_p_renorm_prob`：`2 device × 3 dtype × min_p∈{0,0.1,0.5,1.0}`；
 - `sampling_from_probs`：显式分布 + `u ∈ {0,0.1,0.25,0.45,0.55,0.9,1.0}` 边界（含 `u=0` 与 `u=1` 回退）；
 - `sampling_from_logits`：与 `softmax + sampling_from_probs` 对比、`temperature ∈ {0, -1, 0.5, 1.0, 2.0}`；
-- 空 rows、完整非法输入校验（dtype、contiguous、0-d、k 范围、min_p 范围、uniform_samples 元素数/dtype/contiguous）；
-- CUDA Graph capture/replay（`softmax` + `top_k` + `top_p_renorm_probs` + `sampling_from_logits` 入图）、非默认 CUDA stream；
-- [tests/test_stream_arg.py](../../tests/test_stream_arg.py) 增加 9 个采样/管线算子的显式 `stream=` 用例。
+- `row_logsumexp`：`2 device × 3 dtype × 3 shape`、大偏移/全相等/double CPU、大词表与 NaN/`-inf` 行、空 rows 与校验；
+- `chain_speculative_sampling`：手写接受/拒绝示例、全接受 bonus、前缀拒绝但独立接受计数、`S=0`、非法 draft id、`2 device × 3 dtype` 随机分布对比参考实现、空 batch 与完整校验；
+- 空 rows、完整非法输入校验（dtype、contiguous、0-d、k 范围、min_p 范围、uniform_samples 元素数/dtype/contiguous、chain 输入 shape/dtype/设备）；
+- CUDA Graph capture/replay（`softmax` + `top_k` + `top_p_renorm_probs` + `sampling_from_logits` 以及大词表 split softmax / `row_logsumexp` / `chain_speculative_sampling`）、非默认 CUDA stream；
+- [tests/test_stream_arg.py](../../tests/test_stream_arg.py) 增加 11 个采样/管线算子的显式 `stream=` 用例（含 `row_logsumexp`、`chain_speculative_sampling`）。
 
 ## Benchmark
 
 - 设备：`NVIDIA GeForce RTX 3080 Ti`（80 SM，12 GB，理论带宽 912 GB/s）
 - dtype：`float32` / `float16` / `bfloat16`
 - 词表 `V = 151936`，`rows ∈ {1, 8, 32, 128}`，`top_k=50`、`top_p=0.9`、`min_p=0.1`
-- 基线：`torch.softmax` / `torch.log_softmax`、`torch.topk`、sort+cumsum 的 top-p 组合实现、mask+renorm 的 min-p 组合实现、`softmax + torch.multinomial`
+- 基线：`torch.softmax` / `torch.log_softmax`、`torch.topk`、sort+cumsum 的 top-p 组合实现、mask+renorm 的 min-p 组合实现、`softmax + torch.multinomial`、`amax + logsumexp`；另测 `chain_speculative_sampling`（B=rows, S=2）延迟
 
 ![softmax benchmark](../../benchmark/sampling/benchmark.png)
 
@@ -121,9 +150,11 @@ tinyops.sampling_from_logits(logits, uniform_samples, temperature=1.0, *, stream
 
 完整数据见 [benchmark_results.md](../../benchmark/sampling/benchmark_results.md)。关键观察（`V = 151936`）：
 
-- `softmax` / `log_softmax` 为每行一个 256-thread block 的两遍归约，小 batch（rows=1/8/32）受单 block 串行读取与 block 同步限制（fp32 rows=1 约 0.41 ms vs torch 0.07 ms），rows=128 fp32 约 0.67 ms（231 GB/s，torch 的 0.57x）；后续可改为 split-V 多 block 归约；
-- `top_k` 当前用位图迭代选择（每个 k 做一轮 block argmax），`k=50` 时 rows=1/8/32 约 7.2–15.6 ms，显著慢于 `torch.topk`（0.21–0.53 ms），大 batch 下差距缩小；后续可改 warp-level bitonic / radix 选择；
-- `top_p_renorm_probs` 在 rows>=8 时与 sort+cumsum 基线相当或更快（1.08–1.13x），`min_p_renorm_prob` 在 rows=32 时约 2.89x，`sampling_from_logits` 在 rows=1/8/32 约 1.18–2.20x（融合 temperature softmax 与逆 CDF 采样，避免物化概率与 multinomial 中间步骤）；小 batch 吞吐仍受单 block/行限制，后续可做 split-V 与融合 top-k/top-p 采样。
+- `softmax` / `log_softmax`：split-V 路径使小 batch 从 0.41 ms 降到约 0.020–0.022 ms（rows=1 fp32，快于 torch 的 0.051 ms），rows=128 fp32 约 0.378 ms（与 torch 0.380 ms 持平），fp16/bf16 rows=128 约 0.278 ms（torch 0.523 ms，1.9x）；
+- `top_k`：radix-select 路径使 `k=50` 从 7–15 ms 降到约 0.53 ms（rows=1/8）与 1.0–1.05 ms（rows=32/128），相比旧实现约 14–15x 提升；仍慢于 `torch.topk`（0.12–0.85 ms，约 1.2–4.4x），后续可通过 multi-block split-V radix 进一步提升小 batch；
+- `top_p_renorm_probs` 在 rows>=8 与 sort+cumsum 基线相当或更快（fp32 rows=128 约 1.46x），`min_p_renorm_prob` 与 `sampling_from_logits` 在大 rows 保持优势（`sampling_from_logits` rows=128 约 1.8x）；fp16/bf16 的 top_p 因单 block/行读取 fp16 较慢，仍有优化空间；
+- `row_logsumexp`：fp32 rows=1/8/32/128 约 0.045/0.046/0.089/0.188 ms，对比 torch 组合实现 0.071/0.092/0.240/0.743 ms（最高 3.9x）；fp16/bf16 因标量读取较慢，小 batch 慢于 torch，大 rows 仍有优势（rows=128 约 2.3x）；
+- `chain_speculative_sampling`（B=rows, S=2）：B=1/8/32/128 约 0.14/0.20/0.26/0.99 ms（fp32），延迟主要来自最终残差/目标分布的逆 CDF 扫描。
 
 ### 复现
 

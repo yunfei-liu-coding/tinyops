@@ -423,3 +423,354 @@ def test_sampling_non_default_stream():
     torch.testing.assert_close(mp, ref_mp, rtol=0, atol=0)
     torch.testing.assert_close(sp, ref_sp, rtol=0, atol=0)
     torch.testing.assert_close(sl, ref_sl, rtol=0, atol=0)
+
+
+# --------------------------------------------------------------------------- #
+# split-V softmax / radix top-k paths
+# --------------------------------------------------------------------------- #
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(1, 20000), (8, 20000), (40, 20000)])
+def test_softmax_large_vocab_split(dtype, shape):
+    torch.manual_seed(11)
+    x = torch.randn(*shape, device="cuda:0", dtype=dtype)
+    out = tinyops.softmax(x)
+    ref = torch.softmax(x.float(), dim=-1)
+    assert out.dtype == torch.float32 and out.shape == x.shape
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(out.sum(dim=-1), torch.ones(shape[:-1], device="cuda:0"))
+    lout = tinyops.log_softmax(x)
+    lref = torch.log_softmax(x.float(), dim=-1)
+    torch.testing.assert_close(lout, lref, rtol=1e-4, atol=1e-4)
+
+
+@requires_cuda
+def test_top_k_large_vocab_radix():
+    torch.manual_seed(12)
+    x = torch.randn(2, 20000, device="cuda:0")
+    vals, idx = tinyops.top_k(x, 50)
+    ref_v, ref_i = torch.topk(x, 50, dim=-1)
+    torch.testing.assert_close(vals, ref_v, rtol=0, atol=0)
+    torch.testing.assert_close(idx, ref_i.to(torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_top_k_radix_ties_and_many_duplicates(device):
+    x = torch.zeros(2, 300, device=device)
+    vals, idx = tinyops.top_k(x, 50)
+    assert vals.shape == (2, 50) and idx.shape == (2, 50)
+    expected = torch.arange(50, dtype=torch.int32).expand(2, 50)
+    torch.testing.assert_close(idx.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(vals.cpu(), torch.zeros(2, 50), rtol=0, atol=0)
+
+    mixed = torch.tensor([[5.0] * 80 + [4.0] * 10 + [1.0] * 10], device=device)
+    vals2, idx2 = tinyops.top_k(mixed, 90)
+    ref_v, ref_i = _ref_top_k(mixed, 90)
+    torch.testing.assert_close(vals2.cpu(), ref_v, rtol=0, atol=0)
+    torch.testing.assert_close(idx2.cpu(), ref_i, rtol=0, atol=0)
+
+    neg_zero = torch.tensor([[0.0, -0.0, 1.0, -0.0, 1.0]], device=device)
+    vals3, idx3 = tinyops.top_k(neg_zero, 4)
+    ref_v3, ref_i3 = _ref_top_k(neg_zero, 4)
+    torch.testing.assert_close(vals3.cpu(), ref_v3, rtol=0, atol=0)
+    torch.testing.assert_close(idx3.cpu(), ref_i3, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_top_k_renorm_ties(device):
+    probs = torch.tensor(
+        [[0.25, 0.25, 0.25, 0.25], [0.0, 0.0, 0.0, 0.0], [0.5, 0.25, 0.25, 0.0]],
+        device=device,
+    )
+    out = tinyops.top_k_renorm_probs(probs, 2)
+    ref = _ref_top_k_renorm(probs, 2).cpu()
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-6, atol=1e-6)
+
+
+# --------------------------------------------------------------------------- #
+# row_logsumexp
+# --------------------------------------------------------------------------- #
+def _ref_row_logsumexp(x):
+    xf = x.float().cpu()
+    mx = xf.max(dim=-1).values
+    lse = torch.logsumexp(xf, dim=-1)
+    return mx, lse - mx
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(8,), (4, 32), (2, 3, 17)])
+def test_row_logsumexp(device, dtype, shape):
+    torch.manual_seed(13)
+    x = torch.randn(*shape, device=device, dtype=dtype)
+    out_max, out_logsum = tinyops.row_logsumexp(x)
+    ref_max, ref_logsum = _ref_row_logsumexp(x)
+    assert out_max.dtype == torch.float32 and out_logsum.dtype == torch.float32
+    assert out_max.shape == shape[:-1] and out_logsum.shape == shape[:-1]
+    tol = TOLERANCES[dtype]
+    torch.testing.assert_close(out_max.cpu(), ref_max, rtol=0, atol=0)
+    torch.testing.assert_close(out_logsum.cpu(), ref_logsum, rtol=tol["rtol"], atol=tol["atol"])
+    logits = x.float() - out_max.unsqueeze(-1) - out_logsum.unsqueeze(-1)
+    torch.testing.assert_close(logits, torch.log_softmax(x.float(), dim=-1), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_row_logsumexp_shifted_and_double(device):
+    x = torch.tensor([[1000.0, 1001.0, 999.0], [-50.0, -50.0, -50.0]], device=device)
+    out_max, out_logsum = tinyops.row_logsumexp(x)
+    ref_max, ref_logsum = _ref_row_logsumexp(x)
+    torch.testing.assert_close(out_max.cpu(), ref_max, rtol=0, atol=0)
+    torch.testing.assert_close(out_logsum.cpu(), ref_logsum, rtol=1e-5, atol=1e-5)
+    xd = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.double)
+    mx, ls = tinyops.row_logsumexp(xd)
+    ref_mx, ref_ls = _ref_row_logsumexp(xd)
+    torch.testing.assert_close(mx.cpu(), ref_mx, rtol=0, atol=0)
+    torch.testing.assert_close(ls.cpu(), ref_ls, rtol=1e-5, atol=1e-5)
+
+
+@requires_cuda
+def test_row_logsumexp_large_vocab_and_nan():
+    torch.manual_seed(14)
+    x = torch.randn(2, 20000, device="cuda:0", dtype=torch.bfloat16)
+    mx, ls = tinyops.row_logsumexp(x)
+    ref_mx, ref_ls = _ref_row_logsumexp(x)
+    torch.testing.assert_close(mx.cpu(), ref_mx, rtol=0, atol=0)
+    torch.testing.assert_close(ls.cpu(), ref_ls, rtol=2e-2, atol=2e-2)
+    bad = torch.tensor([[1.0, float("nan"), 2.0]], device="cuda:0")
+    bmx, bls = tinyops.row_logsumexp(bad)
+    assert torch.isnan(bmx).all() and torch.isnan(bls).all()
+    neg_inf = torch.tensor([[float("-inf"), float("-inf")]], device="cuda:0")
+    imx, ils = tinyops.row_logsumexp(neg_inf)
+    assert torch.isneginf(imx).all() and (ils == 0).all()
+
+
+def test_row_logsumexp_empty_and_validation():
+    x = torch.empty(0, 8)
+    mx, ls = tinyops.row_logsumexp(x)
+    assert mx.shape == (0,) and ls.shape == (0,)
+    with pytest.raises(RuntimeError, match="tinyops.row_logsumexp"):
+        tinyops.row_logsumexp(torch.randn(2, 8).int())
+    with pytest.raises(RuntimeError, match="tinyops.row_logsumexp"):
+        tinyops.row_logsumexp(torch.tensor(1.0))
+    with pytest.raises(RuntimeError, match="tinyops.row_logsumexp"):
+        tinyops.row_logsumexp(torch.randn(2, 8).t())
+
+
+# --------------------------------------------------------------------------- #
+# chain_speculative_sampling
+# --------------------------------------------------------------------------- #
+def _ref_chain_speculative_sampling(draft_probs, draft_token_ids, target_probs, uniforms):
+    B, S, V = draft_probs.shape
+    dp = draft_probs.float().cpu()
+    tp = target_probs.float().cpu()
+    ids = draft_token_ids.cpu()
+    u = uniforms.float().cpu().reshape(B, S + 1)
+    out = torch.full((B, S + 1), -1, dtype=torch.int32)
+    accepted = torch.zeros(B, dtype=torch.int32)
+    emitted = torch.zeros(B, dtype=torch.int32)
+    for b in range(B):
+        pos = S
+        indep = 0
+        prefix = True
+        for i in range(S):
+            tok = int(ids[b, i])
+            valid = 0 <= tok < V
+            uu = min(max(float(u[b, i]), 0.0), 1.0)
+            p = float(dp[b, i, tok]) if valid else 0.0
+            q = float(tp[b, i, tok]) if valid else 0.0
+            accept = valid and (uu * p < q)
+            if accept:
+                indep += 1
+                if prefix:
+                    out[b, i] = tok
+            elif prefix:
+                pos = i
+                prefix = False
+        if prefix:
+            pos = S
+        accepted[b] = indep
+        emitted[b] = pos
+        if pos == S:
+            vals = tp[b, S].clamp_min(0.0).double()
+        else:
+            vals = (tp[b, pos] - dp[b, pos]).clamp_min(0.0).double()
+            if float(vals.sum()) <= 0.0:
+                vals = tp[b, pos].clamp_min(0.0).double()
+        total = float(vals.sum())
+        uu = min(max(float(u[b, S]), 0.0), 1.0)
+        target_u = uu * total
+        chosen = -1
+        if total > 0.0:
+            acc = 0.0
+            for d in range(V):
+                acc += float(vals[d])
+                if acc > target_u:
+                    chosen = d
+                    break
+        if chosen < 0:
+            chosen = 0
+            for d in range(V):
+                if float(vals[d]) > 0.0:
+                    chosen = d
+        out[b, pos] = chosen
+    return out, accepted, emitted
+
+
+def _chain_handcrafted(device, dtype=torch.float32):
+    draft_probs = torch.tensor(
+        [[[0.1, 0.2, 0.3, 0.4], [0.2, 0.3, 0.4, 0.1]]], device=device, dtype=dtype
+    )
+    draft_ids = torch.tensor([[2, 1]], device=device, dtype=torch.int32)
+    target_probs = torch.tensor(
+        [[[0.0, 0.1, 0.6, 0.3], [1.0, 0.0, 0.0, 0.0], [0.7, 0.1, 0.1, 0.1]]],
+        device=device,
+        dtype=dtype,
+    )
+    uniforms = torch.tensor([[0.5, 0.5, 0.0]], device=device)
+    return draft_probs, draft_ids, target_probs, uniforms
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_chain_speculative_sampling_handcrafted(device):
+    dp, ids, tp, u = _chain_handcrafted(device)
+    out, acc, emit = tinyops.chain_speculative_sampling(dp, ids, tp, u)
+    assert out.dtype == torch.int32 and acc.dtype == torch.int32 and emit.dtype == torch.int32
+    torch.testing.assert_close(out.cpu(), torch.tensor([[2, 0, -1]], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(acc.cpu(), torch.tensor([1], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(emit.cpu(), torch.tensor([1], dtype=torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_chain_speculative_sampling_all_accepted_and_independent_count(device):
+    # All draft tokens accepted -> bonus token sampled from target[S].
+    dp = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], device=device)
+    ids = torch.tensor([[0, 1]], device=device, dtype=torch.int32)
+    tp = torch.tensor(
+        [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]], device=device
+    )
+    u = torch.tensor([[0.5, 0.5, 0.2]], device=device)
+    out, acc, emit = tinyops.chain_speculative_sampling(dp, ids, tp, u)
+    torch.testing.assert_close(out.cpu(), torch.tensor([[0, 1, 2]], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(acc.cpu(), torch.tensor([2], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(emit.cpu(), torch.tensor([2], dtype=torch.int32), rtol=0, atol=0)
+
+    # Reject at position 0, but position 1 would be independently accepted.
+    dp2 = torch.tensor([[[0.5, 0.5], [0.5, 0.5]]], device=device)
+    ids2 = torch.tensor([[0, 1]], device=device, dtype=torch.int32)
+    tp2 = torch.tensor([[[0.0, 1.0], [0.0, 1.0], [1.0, 0.0]]], device=device)
+    u2 = torch.tensor([[0.5, 0.5, 0.0]], device=device)
+    out2, acc2, emit2 = tinyops.chain_speculative_sampling(dp2, ids2, tp2, u2)
+    torch.testing.assert_close(out2.cpu(), torch.tensor([[1, -1, -1]], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(acc2.cpu(), torch.tensor([1], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(emit2.cpu(), torch.tensor([0], dtype=torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_chain_speculative_sampling_zero_draft_and_invalid_ids(device):
+    torch.manual_seed(15)
+    dp = torch.empty(2, 0, 5, device=device)
+    ids = torch.empty(2, 0, device=device, dtype=torch.int64)
+    tp = torch.softmax(torch.randn(2, 1, 5, device=device), dim=-1)
+    u = torch.tensor([[0.0], [0.99]], device=device)
+    out, acc, emit = tinyops.chain_speculative_sampling(dp, ids, tp, u)
+    assert out.shape == (2, 1) and acc.shape == (2,) and emit.shape == (2,)
+    torch.testing.assert_close(acc.cpu(), torch.zeros(2, dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(emit.cpu(), torch.zeros(2, dtype=torch.int32), rtol=0, atol=0)
+    assert (out.cpu() >= 0).all() and (out.cpu() < 5).all()
+
+    dp2 = torch.tensor([[[0.5, 0.5], [0.5, 0.5]]], device=device)
+    ids2 = torch.tensor([[-1, 2]], device=device, dtype=torch.int64)
+    tp2 = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]], device=device)
+    u2 = torch.tensor([[0.0, 0.0, 0.0]], device=device)
+    out2, acc2, emit2 = tinyops.chain_speculative_sampling(dp2, ids2, tp2, u2)
+    torch.testing.assert_close(out2.cpu(), torch.tensor([[0, -1, -1]], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(acc2.cpu(), torch.tensor([0], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(emit2.cpu(), torch.tensor([0], dtype=torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_chain_speculative_sampling_random(device, dtype):
+    torch.manual_seed(16)
+    B, S, V = 3, 4, 23
+    dp = torch.softmax(torch.randn(B, S, V, device=device), dim=-1).to(dtype)
+    tp = torch.softmax(torch.randn(B, S + 1, V, device=device), dim=-1).to(dtype)
+    ids = torch.randint(0, V, (B, S), device=device, dtype=torch.int32)
+    uniforms = torch.linspace(0.05, 0.95, B * (S + 1), device=device).reshape(B, S + 1)
+    out, acc, emit = tinyops.chain_speculative_sampling(dp, ids, tp, uniforms)
+    ref_out, ref_acc, ref_emit = _ref_chain_speculative_sampling(dp, ids, tp, uniforms)
+    torch.testing.assert_close(out.cpu(), ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(acc.cpu(), ref_acc, rtol=0, atol=0)
+    torch.testing.assert_close(emit.cpu(), ref_emit, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_chain_speculative_sampling_empty_and_validation(device):
+    dp = torch.empty(0, 2, 5, device=device)
+    ids = torch.empty(0, 2, device=device, dtype=torch.int32)
+    tp = torch.empty(0, 3, 5, device=device)
+    u = torch.empty(0, device=device)
+    out, acc, emit = tinyops.chain_speculative_sampling(dp, ids, tp, u)
+    assert out.shape == (0, 3) and acc.shape == (0,) and emit.shape == (0,)
+
+    dp2 = torch.softmax(torch.randn(1, 2, 4, device=device), dim=-1)
+    ids2 = torch.zeros(1, 2, device=device, dtype=torch.int32)
+    tp2 = torch.softmax(torch.randn(1, 3, 4, device=device), dim=-1)
+    u2 = torch.zeros(1, 3, device=device)
+    with pytest.raises(RuntimeError, match="tinyops.chain_speculative_sampling"):
+        tinyops.chain_speculative_sampling(dp2, ids2, tp2[:, :2], u2)
+    with pytest.raises(RuntimeError, match="tinyops.chain_speculative_sampling"):
+        tinyops.chain_speculative_sampling(dp2, ids2.float(), tp2, u2)
+    with pytest.raises(RuntimeError, match="tinyops.chain_speculative_sampling"):
+        tinyops.chain_speculative_sampling(dp2, ids2, tp2, u2[:, :2].contiguous())
+    with pytest.raises(RuntimeError, match="tinyops.chain_speculative_sampling"):
+        tinyops.chain_speculative_sampling(dp2, ids2, tp2, u2.double())
+    with pytest.raises(RuntimeError, match="tinyops.chain_speculative_sampling"):
+        tinyops.chain_speculative_sampling(dp2, ids2.t(), tp2, u2)
+
+
+@requires_cuda
+def test_new_sampling_ops_cuda_graph_and_stream():
+    device = "cuda:0"
+    torch.manual_seed(17)
+    x = torch.randn(3, 20000, device=device)
+    dp = torch.softmax(torch.randn(2, 2, 17, device=device), dim=-1)
+    tp = torch.softmax(torch.randn(2, 3, 17, device=device), dim=-1)
+    ids = torch.tensor([[1, 2], [3, 4]], device=device, dtype=torch.int32)
+    u = torch.tensor([[0.2, 0.4, 0.6], [0.1, 0.3, 0.5]], device=device)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        sm = tinyops.softmax(x)
+        lse_max, lse_log = tinyops.row_logsumexp(x)
+        vals, idx = tinyops.top_k(x, 8)
+        out, acc, emit = tinyops.chain_speculative_sampling(dp, ids, tp, u)
+    x.copy_(torch.randn_like(x))
+    g.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(sm, tinyops.softmax(x), rtol=0, atol=0)
+    torch.testing.assert_close(lse_max, tinyops.row_logsumexp(x)[0], rtol=0, atol=0)
+    torch.testing.assert_close(lse_log, tinyops.row_logsumexp(x)[1], rtol=0, atol=0)
+    rvals, ridx = tinyops.top_k(x, 8)
+    torch.testing.assert_close(vals, rvals, rtol=0, atol=0)
+    torch.testing.assert_close(idx, ridx, rtol=0, atol=0)
+    rout, racc, remit = tinyops.chain_speculative_sampling(dp, ids, tp, u)
+    torch.testing.assert_close(out, rout, rtol=0, atol=0)
+    torch.testing.assert_close(acc, racc, rtol=0, atol=0)
+    torch.testing.assert_close(emit, remit, rtol=0, atol=0)
+
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        sm2 = tinyops.softmax(x, stream=s)
+        mx2, ls2 = tinyops.row_logsumexp(x, stream=s)
+        v2, i2 = tinyops.top_k(x, 8, stream=s)
+        o2, a2, e2 = tinyops.chain_speculative_sampling(dp, ids, tp, u, stream=s)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(sm2, tinyops.softmax(x), rtol=0, atol=0)
+    torch.testing.assert_close(mx2, lse_max, rtol=0, atol=0)
+    torch.testing.assert_close(ls2, lse_log, rtol=0, atol=0)
+    torch.testing.assert_close(v2, rvals, rtol=0, atol=0)
+    torch.testing.assert_close(i2, ridx, rtol=0, atol=0)
+    torch.testing.assert_close(o2, rout, rtol=0, atol=0)
+    torch.testing.assert_close(a2, racc, rtol=0, atol=0)
+    torch.testing.assert_close(e2, remit, rtol=0, atol=0)

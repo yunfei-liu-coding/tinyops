@@ -20,6 +20,7 @@ def attention_decode(
     sm_scale: Optional[float] = None,
     k_new: Optional[torch.Tensor] = None,
     v_new: Optional[torch.Tensor] = None,
+    sink: Optional[torch.Tensor] = None,
     stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """Paged KV-cache decode attention with GQA and split-K.
@@ -63,6 +64,12 @@ def attention_decode(
         Contiguous ``(B, Hk, D)`` current-token K/V with the same dtype and
         device as ``q``; must be given together. When set, the cache holds
         tokens ``[0, seq_lens[b] - 1)`` and ``seq_lens[b]`` must be ``>= 1``.
+    sink : torch.Tensor, optional
+        Contiguous float32 tensor ``(Hq,)`` of attention-sink logits (natural
+        log scale). The sink is a virtual key that contributes
+        ``exp(sink[hq])`` to the softmax denominator but has no value, so
+        ``out = sum_j exp(s_j) v_j / (sum_j exp(s_j) + exp(sink[hq]))``.
+        It is merged once after all keys of a row (including in split-K).
     stream : torch.cuda.Stream, optional
         CUDA stream to enqueue the kernel on; ``None`` (default) uses the
         current stream. Must belong to the same device as ``q``.
@@ -85,4 +92,5 @@ def attention_decode(
         float(sm_scale),
         k_new,
         v_new,
+        sink,
     )

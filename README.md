@@ -9,7 +9,7 @@
 ```bash
 pip install ninja pytest            # 依赖：CUDA 版 PyTorch + 匹配的 CUDA Toolkit
 python -c "import tinyops"          # 首次导入自动用 ninja 增量编译扩展（产物在 build/）
-python -m pytest -q                 # 运行全部测试（7586 个用例）
+python -m pytest -q                 # 运行全部测试（8096 个用例）
 ```
 
 ```python
@@ -42,6 +42,8 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `gelu` | `gelu(x) -> y` | 精确 GELU（erf） | [docs/gelu](docs/gelu/README.md) |
 | `gelu_tanh` | `gelu_tanh(x) -> y` | tanh 近似 GELU | [docs/gelu_tanh](docs/gelu_tanh/README.md) |
 | `gated_activation` | `gated_activation(x, activation="silu") -> y` | 门控激活（`act(gate) * up`，GeGLU 等） | [docs/gated_activation](docs/gated_activation/README.md) |
+| `gelu_and_mul` | `gelu_and_mul(x) -> y` | 精确 GELU 门控（`gelu(gate) * up`） | [docs/gated_activation](docs/gated_activation/README.md) |
+| `gelu_tanh_and_mul` | `gelu_tanh_and_mul(x) -> y` | tanh 近似 GELU 门控 | [docs/gated_activation](docs/gated_activation/README.md) |
 | `silu_and_mul` | `silu_and_mul(gate, up) -> y` | 分离输入 SwiGLU | [docs/silu_and_mul](docs/silu_and_mul/README.md) |
 | `sigmoid_gate_mul` | `sigmoid_gate_mul(x, gate) -> y` | Sigmoid 输出门控 | [docs/sigmoid_gate_mul](docs/sigmoid_gate_mul/README.md) |
 | `sigmoid_gate_mul_quant` | `sigmoid_gate_mul_quant(x, gate) -> (q, scale)` | 融合 Sigmoid 门控 + per-token int8 量化 | [docs/sigmoid_gate_mul_quant](docs/sigmoid_gate_mul_quant/README.md) |
@@ -123,6 +125,9 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `fused_sampler` | `fused_sampler(logits, penalty_mask=None, repetition_penalty=0.0, temperature=1.0, topk=0, topp=0.0, gumbel_noise=None, seed=0) -> ids` | 融合采样（repetition penalty → temperature → top-k → top-p → Gumbel-max / argmax） | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
 | `fused_add_rmsnorm` | `fused_add_rmsnorm(x, residual, weight, eps=1e-6) -> (normed, residual_out)` | 融合残差相加 + RMSNorm（fp32 未舍入和做 norm，residual 舍入回 dtype） | [docs/fused_norm](docs/fused_norm/README.md) |
 | `fused_qk_norm_rope` | `fused_qk_norm_rope(q, k, q_weight, k_weight, cos_sin_cache, positions, eps=1e-6, is_neox_style=True, rotary_dim=None) -> (q_out, k_out)` | Q/K per-head RMSNorm + RoPE（NeoX / GPT-J，支持 partial rotary） | [docs/fused_norm](docs/fused_norm/README.md) |
+| `fused_rmsnorm_silu` | `fused_rmsnorm_silu(x, weight, eps=1e-6) -> y` | RMSNorm + SiLU 融合（flashinfer 语义） | [docs/fused_norm](docs/fused_norm/README.md) |
+| `rmsnorm_sigmoid_gate` | `rmsnorm_sigmoid_gate(x, gate, eps=1e-5) -> y` | 逐行 RMSNorm + sigmoid gate（flashinfer 语义） | [docs/fused_norm](docs/fused_norm/README.md) |
+| `gated_residual_rmsnorm` | `gated_residual_rmsnorm(branch, residual, weight, alpha, beta, eps=1e-6, gain_center=0.0) -> out` | 门控残差 RMSNorm（混合精度，flashinfer 语义） | [docs/fused_norm](docs/fused_norm/README.md) |
 | `softmax` | `softmax(x) -> probs` | 行 softmax（最后一维，fp32 输出） | [docs/sampling](docs/sampling/README.md) |
 | `log_softmax` | `log_softmax(x) -> log_probs` | 行 log-softmax（fp32 输出） | [docs/sampling](docs/sampling/README.md) |
 | `argmax` | `argmax(x) -> indices` | 行 argmax（int32，并列取小索引） | [docs/sampling](docs/sampling/README.md) |
@@ -132,11 +137,18 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `min_p_renorm_prob` | `min_p_renorm_prob(probs, min_p) -> probs` | min-p 截断并重归一化概率 | [docs/sampling](docs/sampling/README.md) |
 | `sampling_from_probs` | `sampling_from_probs(probs, uniform_samples) -> ids` | 确定性逆 CDF 概率采样（int32 `(rows, 1)`） | [docs/sampling](docs/sampling/README.md) |
 | `sampling_from_logits` | `sampling_from_logits(logits, uniform_samples, temperature=1.0) -> ids` | temperature softmax + 逆 CDF 采样（`temperature <= 0` 为 argmax） | [docs/sampling](docs/sampling/README.md) |
+| `row_logsumexp` | `row_logsumexp(x) -> (max, log_sum)` | 行 `(max, logsumexp - max)`（fp32，shape `x.shape[:-1]`） | [docs/sampling](docs/sampling/README.md) |
+| `chain_speculative_sampling` | `chain_speculative_sampling(draft_probs, draft_token_ids, target_probs, uniform_samples) -> (ids, accepted, emitted)` | 链式投机采样（显式均匀样本，残差逆 CDF 采样，尾部 `-1`） | [docs/sampling](docs/sampling/README.md) |
 | `moe_sum_reduce` | `moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens) -> out` | top-k 加权 unpermute 归约回 token 顺序 | [docs/moe_sum_reduce](docs/moe_sum_reduce/README.md) |
 | `moe_topk_sum` | `moe_topk_sum(x, weights) -> out` | 沿 top-k 维加权求和 | [docs/moe_topk_sum](docs/moe_topk_sum/README.md) |
-| `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None) -> out` | GQA causal/non-causal attention prefill（padded/ragged） | [docs/attention_prefill](docs/attention_prefill/README.md) |
-| `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None, *, k_new=None, v_new=None) -> out` | paged KV cache GQA decode attention（split-K；可选当前 token 直读） | [docs/attention_decode](docs/attention_decode/README.md) |
+| `attention_prefill` | `attention_prefill(q, k, v, is_causal=True, sm_scale=None, cu_seqlens_q=None, cu_seqlens_k=None, sink=None) -> out` | GQA causal/non-causal attention prefill（padded/ragged，可选 attention sink） | [docs/attention_prefill](docs/attention_prefill/README.md) |
+| `attention_decode` | `attention_decode(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None, *, k_new=None, v_new=None, sink=None) -> out` | paged KV cache GQA decode attention（split-K；可选当前 token 直读与 attention sink） | [docs/attention_decode](docs/attention_decode/README.md) |
 | `paged_kv_write` | `paged_kv_write(k_cache, v_cache, ks, vs, block_ids, offsets, *, layer_ids=None) -> None` | 多层 K/V 批量 scatter 写入 paged KV cache（单 kernel） | [docs/paged_kv_write](docs/paged_kv_write/README.md) |
+| `append_paged_kv_cache` | `append_paged_kv_cache(append_key, append_value, batch_indices, positions, paged_kv_cache, kv_indices, kv_indptr, kv_last_page_len, kv_layout="NHD") -> None` | flashinfer 语义 ragged K/V 追加写入 paged KV cache（NHD/HND） | [docs/paged_kv_cache](docs/paged_kv_cache/README.md) |
+| `reshape_and_cache_flash` | `reshape_and_cache_flash(key, value, key_cache, value_cache, slot_mapping, swa_slot_mapping=None, k_scale=None, v_scale=None) -> None` | sglang/vLLM 语义 slot 映射写入（负 slot 跳过、可选 fp8 cache） | [docs/paged_kv_cache](docs/paged_kv_cache/README.md) |
+| `merge_state` | `merge_state(v_a, s_a, v_b, s_b) -> (v_merged, s_merged)` | 合并两路注意力 `(V, S)` 状态（base-2 LSE，flashinfer 语义） | [docs/merge_state](docs/merge_state/README.md) |
+| `merge_state_in_place` | `merge_state_in_place(v, s, v_other, s_other, mask=None) -> None` | 原地合并注意力状态（支持 bool/int32/int64 mask 跳过行） | [docs/merge_state](docs/merge_state/README.md) |
+| `merge_states` | `merge_states(v, s) -> (v_merged, s_merged)` | 沿 K 维合并多路注意力状态（`(S,K,H,D)`） | [docs/merge_state](docs/merge_state/README.md) |
 | `patch_embed` | `patch_embed(x, weight, bias=None) -> y` | 视觉 patch embedding（展平 patches / 2-D 图像） | [docs/patch_embed](docs/patch_embed/README.md) |
 | `bilinear_pos_embed` | `bilinear_pos_embed(pos_weight, indices, weights) -> y` | 双线性位置编码 gather | [docs/bilinear_pos_embed](docs/bilinear_pos_embed/README.md) |
 | `masked_scatter` | `masked_scatter(input, mask, source) -> y` | 按行掩码注入 source 行 | [docs/masked_scatter](docs/masked_scatter/README.md) |
@@ -165,7 +177,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 python -m pytest -q
 ```
 
-共 7586 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
+共 8096 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
 
 ## 目录结构
 

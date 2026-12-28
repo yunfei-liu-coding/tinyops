@@ -11,6 +11,7 @@ out = tinyops.attention_prefill(
     sm_scale=None,          # 默认 1 / sqrt(D)
     cu_seqlens_q=None,      # ragged 3-D 输入必填，int32 / int64 (B + 1,)
     cu_seqlens_k=None,      # 可选，默认与 cu_seqlens_q 相同
+    sink=None,              # 可选 attention sink logits，fp32 (Hq,)
 )
 ```
 
@@ -20,6 +21,7 @@ out = tinyops.attention_prefill(
 - **dtype / 设备**：float32 / float16 / bfloat16，CPU / CUDA，需 contiguous。
 - **head_dim**：32 / 64 / 72 / 128 / 256（`D = 72` 对应 Qwen3-VL 视觉塔 `hidden 1152 / 16 heads`；Tensor Core 路径将 `D` 零填充到 `kDPad = ceil(D/16)*16 = 80`，fp32 SIMT 路径按 `kDPerLane = ceil(D/32) = 3` 做边界保护）。
 - **causal**：key 位置 `j` 对 query 位置 `i` 可见当且仅当 `j <= i + (k_len - q_len)`（长度不等时按右下角对齐，与 FlashAttention varlen 一致）。
+- **attention sink**：可选 `sink`（contiguous fp32 `(Hq,)`，自然对数尺度）作为无 value 的虚拟 key 加入 softmax 分母：`out = sum_j exp(s_j) v_j / (sum_j exp(s_j) + exp(sink[hq]))`；在 epilogue 归一化阶段应用一次（fp32 SIMT 路径用 `__expf`，Tensor Core 路径的 `m/l` 为 base-2 logit，将 `sink * log2(e)` 后合并）；`sink = -inf` 等价于不传。
 
 ## CUDA 实现（[attention_prefill.cu](file:///d:/work2027/tinyops/csrc/ops/attention_prefill.cu)）
 
@@ -50,10 +52,10 @@ CPU 路径为逐 query 的 fp32 参考实现（padded / ragged 均支持）。
 ## 测试
 
 ```bash
-python -m pytest tests/test_attention_prefill.py -q   # 453 passed
+python -m pytest tests/test_attention_prefill.py -q   # 500 passed
 ```
 
-覆盖：padded / ragged × f32/f16/bf16 × `D ∈ {32,64,72,128,256}` × causal/non-causal、GQA、非对齐长度（1/17/33/96）、`cu_seqlens` int32/int64、q/k 长度不等（右下角 causal）、零长度序列、`sm_scale` 覆盖、Qwen3-VL 视觉塔 `D=72` 每帧 block-diagonal non-causal attention（16 heads、多帧 `cu_seqlens`）、`torch.ops.tinyops.attention_prefill`、输入校验、CUDA Graph、非默认 stream。
+覆盖：padded / ragged × f32/f16/bf16 × `D ∈ {32,64,72,128,256}` × causal/non-causal、GQA、非对齐长度（1/17/33/96）、`cu_seqlens` int32/int64、q/k 长度不等（右下角 causal）、零长度序列、`sm_scale` 覆盖、Qwen3-VL 视觉塔 `D=72` 每帧 block-diagonal non-causal attention（16 heads、多帧 `cu_seqlens`）、`torch.ops.tinyops.attention_prefill`、输入校验、CUDA Graph、非默认 stream；attention sink：padded（`D ∈ {64,128}` × causal/non-causal）与 ragged（含零长度序列）参考对比、`-inf` sink 等价无 sink / 超大正 sink 输出趋零且无 NaN / 逐 head 混合值、`sink` 形状/dtype/contiguous/设备校验、`sink` CUDA Graph capture/replay、`tests/test_stream_arg.py` 新增 `attention_prefill_sink` 显式 `stream=` 用例。
 
 ## 性能
 

@@ -96,3 +96,42 @@ def sampling_from_logits(
     return call_with_stream(
         stream, _ext.get_namespace().sampling_from_logits, logits, uniform_samples, temperature
     )
+
+
+def row_logsumexp(
+    x: torch.Tensor, *, stream: Optional[torch.cuda.Stream] = None
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-row ``(max, logsumexp - max)`` over the last dim, as fp32.
+
+    Outputs have shape ``x.shape[:-1]``. Keeping the two terms separate preserves
+    precision for shifted logits when computing ``(x - max) - log_sum``.
+    """
+    return call_with_stream(stream, _ext.get_namespace().row_logsumexp, x)
+
+
+def chain_speculative_sampling(
+    draft_probs: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    target_probs: torch.Tensor,
+    uniform_samples: torch.Tensor,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chain speculative sampling with explicit uniform samples.
+
+    ``draft_probs`` is ``(B, S, V)``, ``draft_token_ids`` is ``(B, S)`` int32/int64,
+    ``target_probs`` is ``(B, S+1, V)``, and ``uniform_samples`` is contiguous fp32
+    with ``B * (S + 1)`` elements (``S`` acceptance coins per request followed by
+    one coin for the final sampled token).
+
+    Returns ``(output_token_ids (B, S+1) int32, accepted_token_num (B,),
+    emitted_draft_token_num (B,))``; rejected tail slots are padded with ``-1``.
+    """
+    return call_with_stream(
+        stream,
+        _ext.get_namespace().chain_speculative_sampling,
+        draft_probs,
+        draft_token_ids,
+        target_probs,
+        uniform_samples,
+    )

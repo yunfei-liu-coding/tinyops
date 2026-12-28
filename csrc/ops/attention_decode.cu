@@ -36,6 +36,7 @@ struct AttentionDecodeParams {
   bool sl_is64;
   bool has_new;
   float sm_scale;
+  const float* sink;
 };
 
 // One CTA per (split, query head, batch). Each warp independently streams a
@@ -151,6 +152,19 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
       scale_w[w] = sw;
       L += sL[w] * sw;
     }
+    // Attention sink: a virtual key with logit ``sink[hq]`` that contributes to
+    // the softmax denominator but has no value. Applied once after the row's
+    // keys are merged; the multi-split path applies it in the reduce kernel.
+    float out_scale = 1.f;
+    float out_denom = L;
+    if (p.num_splits == 1 && p.sink != nullptr) {
+      const float sv = p.sink[hq];
+      const float M2 = fmaxf(M, sv);
+      const float key_scale = (M > -INFINITY && M2 > -INFINITY) ? __expf(M - M2) : 0.f;
+      const float sink_w = (sv > -INFINITY && M2 > -INFINITY) ? __expf(sv - M2) : 0.f;
+      out_scale = key_scale;
+      out_denom = L * key_scale + sink_w;
+    }
     const int64_t key = (static_cast<int64_t>(split) * p.B + b) * p.Hq + hq;
     // Single partials buffer: per (split, b, hq) slot of kD + 2 floats holding
     // the partial output, max (at +kD) and sum (at +kD + 1).
@@ -169,7 +183,8 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
         acc += sO[w * kD + d] * scale_w[w];
       }
       if (p.num_splits == 1) {
-        out[out_base + d] = ScalarConv<T>::FromFloat(L > 0.f ? acc / L : 0.f);
+        out[out_base + d] = ScalarConv<T>::FromFloat(
+            out_denom > 0.f ? acc * out_scale / out_denom : 0.f);
       } else {
         partials[key * kPartialStride + d] = acc;
       }
@@ -179,7 +194,8 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
 
 template <typename T, int kD>
 __global__ void AttentionDecodeReduceKernel(const float* __restrict__ partials,
-                                            T* __restrict__ out, int num_splits, int B, int Hq) {
+                                            T* __restrict__ out, int num_splits, int B, int Hq,
+                                            const float* __restrict__ sink) {
   constexpr int kPartialStride = kD + 2;
   const int hq = static_cast<int>(blockIdx.x);
   const int b = static_cast<int>(blockIdx.y);
@@ -195,6 +211,16 @@ __global__ void AttentionDecodeReduceKernel(const float* __restrict__ partials,
     const float w = (ms > -INFINITY && M > -INFINITY) ? __expf(ms - M) : 0.f;
     L += partials[(s * stride + key) * kPartialStride + kD + 1] * w;
   }
+  float key_scale = 1.f;
+  float L_final = L;
+  if (sink != nullptr) {
+    const float sv = sink[hq];
+    const float M2 = fmaxf(M, sv);
+    const float ks = (M > -INFINITY && M2 > -INFINITY) ? __expf(M - M2) : 0.f;
+    const float sink_w = (sv > -INFINITY && M2 > -INFINITY) ? __expf(sv - M2) : 0.f;
+    key_scale = ks;
+    L_final = L * ks + sink_w;
+  }
   const int64_t out_base = key * kD;
   for (int d = static_cast<int>(threadIdx.x); d < kD; d += static_cast<int>(blockDim.x)) {
     float acc = 0.f;
@@ -203,7 +229,8 @@ __global__ void AttentionDecodeReduceKernel(const float* __restrict__ partials,
       const float w = (ms > -INFINITY && M > -INFINITY) ? __expf(ms - M) : 0.f;
       acc += partials[(s * stride + key) * kPartialStride + d] * w;
     }
-    out[out_base + d] = ScalarConv<T>::FromFloat(L > 0.f ? acc / L : 0.f);
+    out[out_base + d] =
+        ScalarConv<T>::FromFloat(L_final > 0.f ? acc * key_scale / L_final : 0.f);
   }
 }
 
@@ -222,7 +249,7 @@ void LaunchAttentionDecodeForD(const T* q, const T* k_cache, const T* v_cache, c
   if (p.num_splits > 1) {
     const dim3 rgrid(static_cast<unsigned int>(p.Hq), static_cast<unsigned int>(p.B));
     AttentionDecodeReduceKernel<T, kD><<<rgrid, 128, 0, stream>>>(
-        partials, out, p.num_splits, p.B, p.Hq);
+        partials, out, p.num_splits, p.B, p.Hq, p.sink);
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
   }
 }
@@ -266,7 +293,8 @@ template <typename scalar_t>
 void AttentionDecodeCpu(const torch::Tensor& q, const torch::Tensor& k_cache,
                         const torch::Tensor& v_cache, const scalar_t* k_new,
                         const scalar_t* v_new, const torch::Tensor& block_table,
-                        const torch::Tensor& seq_lens, torch::Tensor& out, float sm_scale) {
+                        const torch::Tensor& seq_lens, torch::Tensor& out, float sm_scale,
+                        const float* sink) {
   const int64_t B = q.size(0);
   const int64_t Hq = q.size(1);
   const int64_t D = q.size(2);
@@ -317,8 +345,18 @@ void AttentionDecodeCpu(const torch::Tensor& q, const torch::Tensor& k_cache,
         scores[static_cast<size_t>(j)] = e;
         sum += e;
       }
+      float key_scale = 1.f;
+      float total = sum;
+      if (sink != nullptr) {
+        const float sv = sink[hq];
+        const float m_new = std::max(mx, sv);
+        key_scale = (mx > -INFINITY && m_new > -INFINITY) ? std::exp(mx - m_new) : 0.f;
+        const float sink_w =
+            (sv > -INFINITY && m_new > -INFINITY) ? std::exp(sv - m_new) : 0.f;
+        total = sum * key_scale + sink_w;
+      }
       std::fill(acc.begin(), acc.end(), 0.f);
-      if (sum > 0.f) {
+      if (total > 0.f) {
         for (int64_t j = 0; j < seq_len; ++j) {
           const scalar_t* vrow;
           if (v_new != nullptr && j == seq_len - 1) {
@@ -329,7 +367,7 @@ void AttentionDecodeCpu(const torch::Tensor& q, const torch::Tensor& k_cache,
             const int64_t off = j % block_size;
             vrow = vp + ((phys * Hk + hkv) * block_size + off) * D;
           }
-          const float w = scores[static_cast<size_t>(j)] / sum;
+          const float w = scores[static_cast<size_t>(j)] * key_scale / total;
           for (int64_t d = 0; d < D; ++d) {
             acc[static_cast<size_t>(d)] += w * static_cast<float>(vrow[d]);
           }
@@ -349,7 +387,8 @@ torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cac
                               const torch::Tensor& v_cache, const torch::Tensor& block_table,
                               const torch::Tensor& seq_lens, double sm_scale,
                               const std::optional<torch::Tensor>& k_new,
-                              const std::optional<torch::Tensor>& v_new) {
+                              const std::optional<torch::Tensor>& v_new,
+                              const std::optional<torch::Tensor>& sink) {
   TORCH_CHECK(q.is_cpu() || q.is_cuda(),
               "tinyops.attention_decode: expected a CPU or CUDA tensor, got device ", q.device());
   TORCH_CHECK(q.dim() == 3, "tinyops.attention_decode: q must be 3-D (B, Hq, D), got ",
@@ -418,6 +457,16 @@ torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cac
       TORCH_CHECK(t->is_contiguous(), "tinyops.attention_decode: k_new / v_new must be contiguous");
     }
   }
+  const bool has_sink = sink.has_value() && sink->defined();
+  if (has_sink) {
+    TORCH_CHECK(sink->dim() == 1 && sink->size(0) == Hq,
+                "tinyops.attention_decode: sink must be 1-D (Hq,), got ", sink->sizes());
+    TORCH_CHECK(sink->scalar_type() == at::kFloat,
+                "tinyops.attention_decode: sink must be float32, got ", sink->scalar_type());
+    TORCH_CHECK(sink->device() == q.device(),
+                "tinyops.attention_decode: sink must be on the same device as q");
+    TORCH_CHECK(sink->is_contiguous(), "tinyops.attention_decode: sink must be contiguous");
+  }
 
   torch::Tensor out = torch::empty_like(q);
   if (out.numel() == 0) {
@@ -430,8 +479,9 @@ torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cac
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_decode_cpu", [&] {
       const scalar_t* kn = has_new ? k_new->data_ptr<scalar_t>() : nullptr;
       const scalar_t* vn = has_new ? v_new->data_ptr<scalar_t>() : nullptr;
+      const float* sink_ptr = has_sink ? sink->data_ptr<float>() : nullptr;
       AttentionDecodeCpu<scalar_t>(q, k_cache, v_cache, kn, vn, block_table, seq_lens, out,
-                                   static_cast<float>(sm_scale));
+                                   static_cast<float>(sm_scale), sink_ptr);
     });
     return out;
   }
@@ -479,6 +529,7 @@ torch::Tensor AttentionDecode(const torch::Tensor& q, const torch::Tensor& k_cac
   params.sl_is64 = seq_lens.scalar_type() == at::kLong;
   params.has_new = has_new;
   params.sm_scale = static_cast<float>(sm_scale);
+  params.sink = has_sink ? sink->data_ptr<float>() : nullptr;
 
   torch::Tensor partials;
   float* pp = nullptr;

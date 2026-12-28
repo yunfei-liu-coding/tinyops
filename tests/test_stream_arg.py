@@ -47,6 +47,19 @@ def _case_attention_decode(device):
     return run
 
 
+def _case_attention_decode_sink(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(1, 4, 64, device=device, dtype=torch.bfloat16)
+        kc = torch.randn(4, 2, 8, 64, device=device, dtype=torch.bfloat16)
+        vc = torch.randn(4, 2, 8, 64, device=device, dtype=torch.bfloat16)
+        bt = torch.tensor([[0, 1]], device=device, dtype=torch.int32)
+        seq = torch.tensor([12], device=device, dtype=torch.int32)
+        sink = torch.randn(4, device=device, dtype=torch.float32)
+        return tinyops.attention_decode(q, kc, vc, bt, seq, sink=sink, stream=stream)
+    return run
+
+
 def _case_attention_gdn(device):
     def run(stream):
         torch.manual_seed(0)
@@ -68,6 +81,17 @@ def _case_attention_prefill(device):
         k = torch.randn(1, 2, 8, 32, device=device, dtype=torch.bfloat16)
         v = torch.randn(1, 2, 8, 32, device=device, dtype=torch.bfloat16)
         return tinyops.attention_prefill(q, k, v, stream=stream)
+    return run
+
+
+def _case_attention_prefill_sink(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(1, 4, 8, 32, device=device, dtype=torch.bfloat16)
+        k = torch.randn(1, 2, 8, 32, device=device, dtype=torch.bfloat16)
+        v = torch.randn(1, 2, 8, 32, device=device, dtype=torch.bfloat16)
+        sink = torch.randn(4, device=device, dtype=torch.float32)
+        return tinyops.attention_prefill(q, k, v, sink=sink, stream=stream)
     return run
 
 
@@ -136,6 +160,22 @@ def _case_gated_activation(device):
         torch.manual_seed(0)
         x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
         return tinyops.gated_activation(x, "gelu", stream=stream)
+    return run
+
+
+def _case_gelu_and_mul(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.gelu_and_mul(x, stream=stream)
+    return run
+
+
+def _case_gelu_tanh_and_mul(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+        return tinyops.gelu_tanh_and_mul(x, stream=stream)
     return run
 
 
@@ -954,6 +994,38 @@ def _case_fused_qk_norm_rope(device):
     return run
 
 
+def _case_fused_rmsnorm_silu(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        w = torch.randn(32, device=device, dtype=torch.bfloat16)
+        return tinyops.fused_rmsnorm_silu(x, w, stream=stream)
+    return run
+
+
+def _case_rmsnorm_sigmoid_gate(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        gate = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.rmsnorm_sigmoid_gate(x, gate, stream=stream)
+    return run
+
+
+def _case_gated_residual_rmsnorm(device):
+    def run(stream):
+        torch.manual_seed(0)
+        branch = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        residual = torch.randn(4, 32, device=device, dtype=torch.float32)
+        weight = torch.randn(32, device=device, dtype=torch.bfloat16)
+        alpha = torch.randn(32, device=device, dtype=torch.float32)
+        beta = torch.randn(32, device=device, dtype=torch.float32)
+        return tinyops.gated_residual_rmsnorm(
+            branch, residual, weight, alpha, beta, stream=stream
+        )
+    return run
+
+
 def _case_softmax(device):
     def run(stream):
         torch.manual_seed(0)
@@ -1028,12 +1100,100 @@ def _case_sampling_from_logits(device):
     return run
 
 
+def _case_row_logsumexp(device):
+    def run(stream):
+        torch.manual_seed(0)
+        x = torch.randn(4, 32, device=device, dtype=torch.bfloat16)
+        return tinyops.row_logsumexp(x, stream=stream)
+    return run
+
+
+def _case_chain_speculative_sampling(device):
+    def run(stream):
+        torch.manual_seed(0)
+        dp = torch.softmax(torch.randn(2, 3, 17, device=device), dim=-1)
+        tp = torch.softmax(torch.randn(2, 4, 17, device=device), dim=-1)
+        ids = torch.tensor([[1, 2, 3], [4, 5, 6]], device=device, dtype=torch.int32)
+        u = torch.tensor(
+            [[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]], device=device, dtype=torch.float32
+        )
+        return tinyops.chain_speculative_sampling(dp, ids, tp, u, stream=stream)
+    return run
+
+
+def _case_merge_state(device):
+    def run(stream):
+        torch.manual_seed(0)
+        va = torch.randn(4, 2, 16, device=device, dtype=torch.bfloat16)
+        sa = torch.randn(4, 2, device=device, dtype=torch.float32)
+        vb = torch.randn(4, 2, 16, device=device, dtype=torch.bfloat16)
+        sb = torch.randn(4, 2, device=device, dtype=torch.float32)
+        return tinyops.merge_state(va, sa, vb, sb, stream=stream)
+    return run
+
+
+def _case_merge_state_in_place(device):
+    def run(stream):
+        torch.manual_seed(0)
+        v = torch.randn(4, 2, 16, device=device, dtype=torch.bfloat16)
+        s = torch.randn(4, 2, device=device, dtype=torch.float32)
+        vo = torch.randn(4, 2, 16, device=device, dtype=torch.bfloat16)
+        so = torch.randn(4, 2, device=device, dtype=torch.float32)
+        mask = torch.tensor([True, False, True, True], device=device)
+        tinyops.merge_state_in_place(v, s, vo, so, mask, stream=stream)
+        return v, s
+    return run
+
+
+def _case_merge_states(device):
+    def run(stream):
+        torch.manual_seed(0)
+        v = torch.randn(4, 3, 2, 16, device=device, dtype=torch.bfloat16)
+        s = torch.randn(4, 3, 2, device=device, dtype=torch.float32)
+        return tinyops.merge_states(v, s, stream=stream)
+    return run
+
+
+def _case_append_paged_kv_cache(device):
+    def run(stream):
+        torch.manual_seed(0)
+        k_cache = torch.zeros(4, 4, 2, 16, device=device, dtype=torch.bfloat16)
+        v_cache = torch.zeros(4, 4, 2, 16, device=device, dtype=torch.bfloat16)
+        ak = torch.randn(3, 2, 16, device=device, dtype=torch.bfloat16)
+        av = torch.randn(3, 2, 16, device=device, dtype=torch.bfloat16)
+        b = torch.tensor([0, 0, 1], device=device, dtype=torch.int32)
+        p = torch.tensor([0, 1, 0], device=device, dtype=torch.int32)
+        ki = torch.tensor([1, 3, 0], device=device, dtype=torch.int32)
+        kp = torch.tensor([0, 2, 3], device=device, dtype=torch.int32)
+        kl = torch.tensor([2, 1], device=device, dtype=torch.int32)
+        tinyops.append_paged_kv_cache(
+            ak, av, b, p, (k_cache, v_cache), ki, kp, kl, "NHD", stream=stream
+        )
+        return k_cache, v_cache
+    return run
+
+
+def _case_reshape_and_cache_flash(device):
+    def run(stream):
+        torch.manual_seed(0)
+        key = torch.randn(3, 2, 16, device=device, dtype=torch.bfloat16)
+        value = torch.randn(3, 2, 16, device=device, dtype=torch.bfloat16)
+        k_cache = torch.zeros(4, 4, 2, 16, device=device, dtype=torch.bfloat16)
+        v_cache = torch.zeros(4, 4, 2, 16, device=device, dtype=torch.bfloat16)
+        slots = torch.tensor([0, 5, -1], device=device, dtype=torch.int32)
+        tinyops.reshape_and_cache_flash(key, value, k_cache, v_cache, slots, stream=stream)
+        return k_cache, v_cache
+    return run
+
+
 CASES = {
     "adarmsnorm": _case_adarmsnorm,
     "apply_rope": _case_apply_rope,
     "attention_decode": _case_attention_decode,
+    "attention_decode_sink": _case_attention_decode_sink,
     "attention_gdn": _case_attention_gdn,
     "attention_prefill": _case_attention_prefill,
+    "attention_prefill_sink": _case_attention_prefill_sink,
     "bilinear_pos_embed": _case_bilinear_pos_embed,
     "causal_conv": _case_causal_conv,
     "causal_conv_decode": _case_causal_conv_decode,
@@ -1046,6 +1206,8 @@ CASES = {
     "flow_update": _case_flow_update,
     "fused_hc_head": _case_fused_hc_head,
     "gated_activation": _case_gated_activation,
+    "gelu_and_mul": _case_gelu_and_mul,
+    "gelu_tanh_and_mul": _case_gelu_tanh_and_mul,
     "gated_residual": _case_gated_residual,
     "gelu": _case_gelu,
     "gelu_tanh": _case_gelu_tanh,
@@ -1116,6 +1278,9 @@ CASES = {
     "fused_qkvzba_split_reshape_cat": _case_fused_qkvzba_split_reshape_cat,
     "fused_sampler": _case_fused_sampler,
     "fused_add_rmsnorm": _case_fused_add_rmsnorm,
+    "fused_rmsnorm_silu": _case_fused_rmsnorm_silu,
+    "rmsnorm_sigmoid_gate": _case_rmsnorm_sigmoid_gate,
+    "gated_residual_rmsnorm": _case_gated_residual_rmsnorm,
     "fused_qk_norm_rope": _case_fused_qk_norm_rope,
     "softmax": _case_softmax,
     "log_softmax": _case_log_softmax,
@@ -1126,6 +1291,13 @@ CASES = {
     "min_p_renorm_prob": _case_min_p_renorm_prob,
     "sampling_from_probs": _case_sampling_from_probs,
     "sampling_from_logits": _case_sampling_from_logits,
+    "row_logsumexp": _case_row_logsumexp,
+    "chain_speculative_sampling": _case_chain_speculative_sampling,
+    "merge_state": _case_merge_state,
+    "merge_state_in_place": _case_merge_state_in_place,
+    "merge_states": _case_merge_states,
+    "append_paged_kv_cache": _case_append_paged_kv_cache,
+    "reshape_and_cache_flash": _case_reshape_and_cache_flash,
 }
 
 

@@ -8,6 +8,8 @@ float16 / bfloat16 logits:
 - ``top_p_renorm_probs(0.9)`` vs a PyTorch sort+cumsum composite
 - ``min_p_renorm_prob(0.1)`` vs a PyTorch mask+renorm composite
 - ``sampling_from_logits`` vs ``softmax + torch.multinomial``
+- ``row_logsumexp`` vs ``amax + logsumexp`` (reported as separate terms)
+- ``chain_speculative_sampling`` latency (B=rows, S=2)
 
 Writes ``benchmark_results.md``, ``benchmark.png`` (softmax bandwidth) and
 ``benchmark_pipeline.png`` (latency across the pipeline).
@@ -91,14 +93,32 @@ def measure(device, dtype, rows):
     tp = tinyops.top_p_renorm_probs(probs, TOPP)
     mp = tinyops.min_p_renorm_prob(probs, MIN_P)
     samp = tinyops.sampling_from_logits(logits, uniforms, 1.0)
+    lse_max, lse_log = tinyops.row_logsumexp(logits)
+    ref_max = logits.float().max(dim=-1).values
+    ref_log = torch.logsumexp(logits.float(), dim=-1) - ref_max
     torch.testing.assert_close(sm, torch.softmax(logits.float(), dim=-1), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(lsm, torch.log_softmax(logits.float(), dim=-1), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(lse_max, ref_max, rtol=0, atol=0)
+    torch.testing.assert_close(lse_log, ref_log, rtol=2e-2, atol=2e-2)
     ref_v, ref_i = torch.topk(logits.float(), TOPK, dim=-1)
     torch.testing.assert_close(tk_v, ref_v, rtol=0, atol=0)
     torch.testing.assert_close(tk_i.long(), ref_i, rtol=0, atol=0)
     torch.testing.assert_close(tp, torch_top_p_renorm(probs, TOPP), rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(mp, torch_min_p_renorm(probs, MIN_P), rtol=2e-2, atol=2e-2)
     assert samp.shape == (rows, 1) and samp.dtype == torch.int32
+
+    # Chain speculative sampling with S=2 draft tokens (B = rows).
+    spec_s = 2
+    draft_probs = torch.softmax(
+        torch.randn(rows, spec_s, VOCAB, device=device), dim=-1
+    ).to(dtype)
+    target_probs = torch.softmax(
+        torch.randn(rows, spec_s + 1, VOCAB, device=device), dim=-1
+    ).to(dtype)
+    draft_ids = torch.randint(0, VOCAB, (rows, spec_s), device=device, dtype=torch.int32)
+    chain_u = torch.full((rows, spec_s + 1), 0.5, device=device, dtype=torch.float32)
+    chain_out = tinyops.chain_speculative_sampling(draft_probs, draft_ids, target_probs, chain_u)
+    assert chain_out[0].shape == (rows, spec_s + 1)
 
     numel = rows * VOCAB
     elem = logits.element_size()
@@ -124,6 +144,19 @@ def measure(device, dtype, rows):
         return torch.multinomial(p, 1)
 
     t_samp_torch = bench_ms(torch_sampling, warmup, rep)
+    t_lse = bench_ms(lambda: tinyops.row_logsumexp(logits), warmup, rep)
+
+    def torch_lse():
+        xf = logits.float()
+        mx = xf.max(dim=-1).values
+        return mx, torch.logsumexp(xf, dim=-1) - mx
+
+    t_lse_torch = bench_ms(torch_lse, warmup, rep)
+    t_chain = bench_ms(
+        lambda: tinyops.chain_speculative_sampling(draft_probs, draft_ids, target_probs, chain_u),
+        warmup,
+        rep,
+    )
 
     return dict(
         rows=rows,
@@ -141,6 +174,9 @@ def measure(device, dtype, rows):
         t_mp_torch=t_mp_torch,
         t_samp=t_samp,
         t_samp_torch=t_samp_torch,
+        t_lse=t_lse,
+        t_lse_torch=t_lse_torch,
+        t_chain=t_chain,
         # aliases for write_results / plot_bandwidth
         t_ours=t_sm,
         bw_ours=sm_bytes / (t_sm * 1e-3) / 1e9,
@@ -172,7 +208,8 @@ def main() -> None:
                 f"(torch {r['t_sm_torch']:.4f})  top_k={r['t_tk']:.4f} ms "
                 f"(torch {r['t_tk_torch']:.4f})  top_p={r['t_tp']:.4f} ms "
                 f"(torch {r['t_tp_torch']:.4f})  sample={r['t_samp']:.4f} ms "
-                f"(torch {r['t_samp_torch']:.4f})"
+                f"(torch {r['t_samp_torch']:.4f})  lse={r['t_lse']:.4f} ms "
+                f"(torch {r['t_lse_torch']:.4f})  chain={r['t_chain']:.4f} ms"
             )
 
     write_results(
@@ -195,6 +232,7 @@ def main() -> None:
         ("top_p_renorm_probs", "t_tp", "t_tp_torch"),
         ("min_p_renorm_prob", "t_mp", "t_mp_torch"),
         ("sampling_from_logits", "t_samp", "t_samp_torch"),
+        ("row_logsumexp", "t_lse", "t_lse_torch"),
     ]
     for name, _ in DTYPES:
         lines += [
@@ -210,6 +248,16 @@ def main() -> None:
                     f"| {r[base_k] / r[ours_k]:.2f}x |"
                 )
         lines.append("")
+    lines += [
+        "## Chain speculative sampling latency (B=rows, S=2, vocab=151936)",
+        "",
+        "| dtype | rows | tinyops (ms) |",
+        "|---|---:|---:|",
+    ]
+    for name, _ in DTYPES:
+        for r in results[name]:
+            lines.append(f"| {name} | {r['rows']:,} | {r['t_chain']:.4f} |")
+    lines.append("")
     md_path = BENCH_DIR / "benchmark_results.md"
     md_path.write_text(md_path.read_text(encoding="utf-8") + "\n".join(lines) + "\n", encoding="utf-8")
 

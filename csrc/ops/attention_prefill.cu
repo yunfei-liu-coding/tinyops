@@ -104,6 +104,7 @@ struct AttentionPrefillParams {
   bool is_causal;
   bool idx_is64;
   float sm_scale;
+  const float* sink;
 };
 
 // ---------------------------------------------------------------------------
@@ -537,7 +538,17 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
     if (q_local_start + row >= q_len) {
       continue;
     }
-    const float inv_l = (l[r] > 0.f) ? (1.f / l[r]) : 0.f;
+    float out_scale = 1.f;
+    float denom = l[r];
+    if (p.sink != nullptr) {
+      const float sv = p.sink[hq];
+      const float m2 = fmaxf(m[r], sv);
+      const float ks = (m[r] > -INFINITY && m2 > -INFINITY) ? __expf(m[r] - m2) : 0.f;
+      const float sw = (sv > -INFINITY && m2 > -INFINITY) ? __expf(sv - m2) : 0.f;
+      out_scale = ks;
+      denom = l[r] * ks + sw;
+    }
+    const float inv_l = (denom > 0.f) ? (out_scale / denom) : 0.f;
     T* dst = o_base + static_cast<int64_t>(row) * o_row_stride + lane * kDPerLane;
     if constexpr (kIsFloat) {
       if constexpr (kDPerLane == 1) {
@@ -1025,8 +1036,22 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
   }
 
   // ---- epilogue: normalize and write out ----
-  const float inv0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
-  const float inv1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
+  float inv0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
+  float inv1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
+  if (p.sink != nullptr) {
+    // m/l are base-2 logits in this kernel; convert the natural-log sink.
+    const float sv = p.sink[q_head] * 1.4426950408889634f;
+    const float m2_0 = fmaxf(m0, sv);
+    const float ks0 = (m0 > -INFINITY && m2_0 > -INFINITY) ? exp2f(m0 - m2_0) : 0.f;
+    const float sw0 = (sv > -INFINITY && m2_0 > -INFINITY) ? exp2f(sv - m2_0) : 0.f;
+    const float l2_0 = l0 * ks0 + sw0;
+    inv0 = (l2_0 > 0.f) ? (ks0 / l2_0) : 0.f;
+    const float m2_1 = fmaxf(m1, sv);
+    const float ks1 = (m1 > -INFINITY && m2_1 > -INFINITY) ? exp2f(m1 - m2_1) : 0.f;
+    const float sw1 = (sv > -INFINITY && m2_1 > -INFINITY) ? exp2f(sv - m2_1) : 0.f;
+    const float l2_1 = l1 * ks1 + sw1;
+    inv1 = (l2_1 > 0.f) ? (ks1 / l2_1) : 0.f;
+  }
   if (q_pos0 < q_len) {
     T* dst = o_base + static_cast<int64_t>(q_row0) * o_row_stride;
 #pragma unroll
@@ -1166,7 +1191,7 @@ template <typename scalar_t>
 void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                          torch::Tensor& out, bool is_causal, float sm_scale,
                          const std::optional<torch::Tensor>& cu_q,
-                         const std::optional<torch::Tensor>& cu_k) {
+                         const std::optional<torch::Tensor>& cu_k, const float* sink) {
   const scalar_t* qp = q.data_ptr<scalar_t>();
   const scalar_t* kp = k.data_ptr<scalar_t>();
   const scalar_t* vp = v.data_ptr<scalar_t>();
@@ -1211,10 +1236,20 @@ void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const t
           scores[static_cast<size_t>(j)] = e;
           sum += e;
         }
+        float key_scale = 1.f;
+        float total = sum;
+        if (sink != nullptr) {
+          const float sv = sink[hq];
+          const float m_new = std::max(mx, sv);
+          key_scale = (mx > -INFINITY && m_new > -INFINITY) ? std::exp(mx - m_new) : 0.f;
+          const float sink_w =
+              (sv > -INFINITY && m_new > -INFINITY) ? std::exp(sv - m_new) : 0.f;
+          total = sum * key_scale + sink_w;
+        }
         std::fill(acc.begin(), acc.end(), 0.f);
-        if (sum > 0.f) {
+        if (total > 0.f) {
           for (int64_t j = 0; j < k_max; ++j) {
-            const float w = scores[static_cast<size_t>(j)] / sum;
+            const float w = scores[static_cast<size_t>(j)] * key_scale / total;
             const scalar_t* vrow = vbase + j * kv_row_stride;
             for (int64_t d = 0; d < D; ++d) {
               acc[static_cast<size_t>(d)] += w * static_cast<float>(vrow[d]);
@@ -1291,7 +1326,8 @@ void CheckCuSeqlens(const std::optional<torch::Tensor>& t, const char* name,
 torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
                                const torch::Tensor& v, bool is_causal, double sm_scale,
                                const std::optional<torch::Tensor>& cu_seqlens_q,
-                               const std::optional<torch::Tensor>& cu_seqlens_k) {
+                               const std::optional<torch::Tensor>& cu_seqlens_k,
+                               const std::optional<torch::Tensor>& sink) {
   TORCH_CHECK(q.dim() == 3 || q.dim() == 4,
               "attention_prefill: q must be 4-D (B, Hq, Sq, D) or 3-D (Tq, Hq, D)");
   TORCH_CHECK(k.dim() == q.dim() && v.dim() == q.dim(),
@@ -1339,6 +1375,17 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
     TORCH_CHECK(k.size(2) == v.size(2), "attention_prefill: k and v must have the same seq length");
   }
 
+  const bool has_sink = sink.has_value() && sink->defined();
+  if (has_sink) {
+    TORCH_CHECK(sink->dim() == 1 && sink->size(0) == Hq,
+                "attention_prefill: sink must be 1-D (Hq,), got ", sink->sizes());
+    TORCH_CHECK(sink->scalar_type() == at::kFloat,
+                "attention_prefill: sink must be float32, got ", sink->scalar_type());
+    TORCH_CHECK(sink->device() == q.device(),
+                "attention_prefill: sink must be on the same device as q");
+    TORCH_CHECK(sink->is_contiguous(), "attention_prefill: sink must be contiguous");
+  }
+
   torch::Tensor out = torch::empty_like(q);
   if (out.numel() == 0) {
     return out;
@@ -1346,19 +1393,22 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
 
   const int64_t group = Hq / Hk;
   if (q.is_cpu()) {
+    const float* sink_ptr = has_sink ? sink->data_ptr<float>() : nullptr;
     if (is_ragged) {
       AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_prefill_cpu",
                                       [&] {
                                         AttentionPrefillCpu<scalar_t>(q, k, v, out, is_causal,
                                                                       static_cast<float>(sm_scale),
-                                                                      cu_seqlens_q, cu_seqlens_k);
+                                                                      cu_seqlens_q, cu_seqlens_k,
+                                                                      sink_ptr);
                                       });
     } else {
       AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_prefill_cpu",
                                       [&] {
                                         AttentionPrefillCpu<scalar_t>(q, k, v, out, is_causal,
                                                                       static_cast<float>(sm_scale),
-                                                                      std::nullopt, std::nullopt);
+                                                                      std::nullopt, std::nullopt,
+                                                                      sink_ptr);
                                       });
     }
     return out;
@@ -1380,6 +1430,7 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
   params.is_causal = is_causal;
   params.idx_is64 = is_ragged && (cu_seqlens_q->scalar_type() == at::kLong);
   params.sm_scale = static_cast<float>(sm_scale);
+  params.sink = has_sink ? sink->data_ptr<float>() : nullptr;
 
   const void* cu_q_ptr = is_ragged ? cu_seqlens_q->data_ptr() : nullptr;
   const void* cu_k_ptr = (is_ragged && cu_seqlens_k.has_value()) ? cu_seqlens_k->data_ptr() : nullptr;

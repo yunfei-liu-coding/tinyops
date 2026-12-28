@@ -29,7 +29,8 @@ def _gather(cache, bt_row, seq_len, block_size):
     return sel.gather(2, idx).squeeze(2)  # (L, Hk, D)
 
 
-def _ref(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None, k_new=None, v_new=None):
+def _ref(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None, k_new=None, v_new=None,
+         sink=None):
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(q.shape[-1])
     B, Hq, _ = q.shape
@@ -51,7 +52,12 @@ def _ref(q, k_cache, v_cache, block_table, seq_lens, sm_scale=None, k_new=None, 
         k = k.repeat_interleave(group, dim=1)
         v = v.repeat_interleave(group, dim=1)
         scores = torch.einsum("hd,lhd->hl", q[b].float(), k) * sm_scale
-        p = torch.softmax(scores, dim=-1)
+        if sink is not None:
+            sink_col = sink.float().unsqueeze(-1)
+            scores = torch.cat([scores, sink_col], dim=-1)
+            p = torch.softmax(scores, dim=-1)[:, :-1]
+        else:
+            p = torch.softmax(scores, dim=-1)
         out[b] = torch.einsum("hl,lhd->hd", p, v).to(q.dtype)
     return out
 
@@ -366,3 +372,124 @@ def test_attention_decode_non_default_stream(dtype):
         y = tinyops.attention_decode(q, kc, vc, bt, seq)
     stream.synchronize()
     torch.testing.assert_close(y, _ref(q, kc, vc, bt, seq), **TOL[dtype])
+
+
+# --------------------------------------------------------------------------- #
+# attention sink
+# --------------------------------------------------------------------------- #
+def _make_sink(hq, device, seed=7):
+    torch.manual_seed(seed)
+    return torch.randn(hq, device=device, dtype=torch.float32)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("head_dim", [32, 128])
+@pytest.mark.parametrize("config", CONFIGS, ids=CONFIG_IDS)
+def test_attention_decode_sink(device, dtype, head_dim, config):
+    b, hq, hk, block_size, max_blocks, num_blocks, seq_lens = config
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, head_dim, block_size, max_blocks, num_blocks, seq_lens
+    )
+    sink = _make_sink(hq, device)
+    y = tinyops.attention_decode(q, kc, vc, bt, seq, sink=sink)
+    assert y.shape == q.shape and y.dtype == dtype
+    torch.testing.assert_close(y, _ref(q, kc, vc, bt, seq, sink=sink), **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_attention_decode_sink_extremes(device, dtype):
+    b, hq, hk, block_size, max_blocks, num_blocks, seq_lens = CONFIGS[0]
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, 64, block_size, max_blocks, num_blocks, seq_lens
+    )
+    # -inf sink behaves like no sink.
+    sink_neg = torch.full((hq,), -math.inf, device=device, dtype=torch.float32)
+    y_neg = tinyops.attention_decode(q, kc, vc, bt, seq, sink=sink_neg)
+    y_none = tinyops.attention_decode(q, kc, vc, bt, seq)
+    torch.testing.assert_close(y_neg, y_none, **TOL[dtype])
+    # Huge positive sink dominates the denominator -> near-zero output.
+    sink_big = torch.full((hq,), 1e4, device=device, dtype=torch.float32)
+    y_big = tinyops.attention_decode(q, kc, vc, bt, seq, sink=sink_big)
+    assert torch.isfinite(y_big).all()
+    torch.testing.assert_close(y_big, torch.zeros_like(y_big), **TOL[dtype])
+    # Mixed per-head values (including row with seq_len == 0).
+    sink = torch.tensor(
+        [3.0, -2.0, 0.0, 8.0, 1.5, -4.0, 2.5, 0.5], device=device, dtype=torch.float32
+    )
+    assert sink.numel() == hq
+    y = tinyops.attention_decode(q, kc, vc, bt, seq, sink=sink)
+    torch.testing.assert_close(y, _ref(q, kc, vc, bt, seq, sink=sink), **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_attention_decode_sink_with_new_token(device, dtype):
+    b, hq, hk, block_size, max_blocks, num_blocks, seq_lens = NEW_TOKEN_CONFIGS[0]
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, 64, block_size, max_blocks, num_blocks, seq_lens
+    )
+    k_new, v_new = _make_new_tokens(q, hk, dtype)
+    sink = _make_sink(hq, device, seed=8)
+    y = tinyops.attention_decode(q, kc, vc, bt, seq, k_new=k_new, v_new=v_new, sink=sink)
+    torch.testing.assert_close(
+        y, _ref(q, kc, vc, bt, seq, k_new=k_new, v_new=v_new, sink=sink), **TOL[dtype]
+    )
+
+
+def test_attention_decode_sink_validation():
+    q, kc, vc, bt, seq = _make_inputs("cpu", torch.float32, 2, 4, 2, 32, 8, 2, 8, [5, 9])
+    with pytest.raises(RuntimeError, match="sink must be 1-D"):
+        tinyops.attention_decode(q, kc, vc, bt, seq, sink=torch.zeros(2, 2))
+    with pytest.raises(RuntimeError, match="sink must be 1-D"):
+        tinyops.attention_decode(q, kc, vc, bt, seq, sink=torch.zeros(3))
+    with pytest.raises(RuntimeError, match="sink must be float32"):
+        tinyops.attention_decode(q, kc, vc, bt, seq, sink=torch.zeros(4, dtype=torch.float16))
+    with pytest.raises(RuntimeError, match="sink must be contiguous"):
+        tinyops.attention_decode(
+            q, kc, vc, bt, seq, sink=torch.zeros(8)[::2]
+        )
+
+
+@requires_cuda
+def test_attention_decode_sink_device_mismatch():
+    q, kc, vc, bt, seq = _make_inputs("cpu", torch.float32, 2, 4, 2, 32, 8, 2, 8, [5, 9])
+    with pytest.raises(RuntimeError, match="sink must be on the same device"):
+        tinyops.attention_decode(
+            q.cuda(), kc.cuda(), vc.cuda(), bt.cuda(), seq.cuda(), sink=torch.zeros(4)
+        )
+
+
+@requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_attention_decode_sink_cuda_graph(dtype):
+    device = torch.device("cuda:0")
+    b, hq, hk, head_dim, block_size, max_blocks, num_blocks = 1, 2, 1, 128, 16, 32, 64
+    q, kc, vc, bt, seq = _make_inputs(
+        device, dtype, b, hq, hk, head_dim, block_size, max_blocks, num_blocks, [300]
+    )
+    sink = _make_sink(hq, device, seed=9)
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            _ = tinyops.attention_decode(q, kc, vc, bt, seq, sink=sink)
+    torch.cuda.current_stream(device).wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = tinyops.attention_decode(q, kc, vc, bt, seq, sink=sink)
+    for new_len, seed in [(500, 31), (17, 32), (256, 33)]:
+        torch.manual_seed(seed)
+        kc.copy_(torch.randn_like(kc))
+        vc.copy_(torch.randn_like(vc))
+        q.copy_(torch.randn_like(q))
+        sink.copy_(torch.randn_like(sink))
+        bt.copy_(
+            torch.randperm(num_blocks, device=device)[:max_blocks].reshape(1, max_blocks).to(bt.dtype)
+        )
+        seq.fill_(new_len)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out, _ref(q, kc, vc, bt, seq, sink=sink), **TOL[dtype])

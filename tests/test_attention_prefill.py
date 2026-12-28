@@ -16,7 +16,7 @@ TOL = {
 }
 
 
-def _ref_padded(q, k, v, is_causal, sm_scale=None):
+def _ref_padded(q, k, v, is_causal, sm_scale=None, sink=None):
     """fp32 reference with bottom-right aligned causal mask (q/k lengths may differ)."""
     Hq, Hk = q.shape[1], k.shape[1]
     Sq, Sk = q.shape[2], k.shape[2]
@@ -31,10 +31,17 @@ def _ref_padded(q, k, v, is_causal, sm_scale=None):
         i = torch.arange(Sq)[:, None]
         j = torch.arange(Sk)[None, :]
         scores = scores.masked_fill(j > i + (Sk - Sq), float("-inf"))
-    return torch.softmax(scores, dim=-1).matmul(vf).to(q.dtype)
+    if sink is not None:
+        B = q.shape[0]
+        sink_col = sink.float().view(1, Hq, 1, 1).expand(B, Hq, Sq, 1)
+        scores = torch.cat([scores, sink_col], dim=-1)
+        p = torch.softmax(scores, dim=-1)[..., :-1]
+    else:
+        p = torch.softmax(scores, dim=-1)
+    return p.matmul(vf).to(q.dtype)
 
 
-def _ref_ragged(q, k, v, is_causal, cu_q, cu_k=None, sm_scale=None):
+def _ref_ragged(q, k, v, is_causal, cu_q, cu_k=None, sm_scale=None, sink=None):
     ref = torch.empty_like(q)
     offq = cu_q.tolist()
     offk = cu_k.tolist() if cu_k is not None else offq
@@ -46,7 +53,9 @@ def _ref_ragged(q, k, v, is_causal, cu_q, cu_k=None, sm_scale=None):
         qb = q[qs:qe].transpose(0, 1).unsqueeze(0)
         kb = k[ks:ke].transpose(0, 1).unsqueeze(0)
         vb = v[ks:ke].transpose(0, 1).unsqueeze(0)
-        ref[qs:qe] = _ref_padded(qb, kb, vb, is_causal, sm_scale)[0].transpose(0, 1).to(q.dtype)
+        ref[qs:qe] = _ref_padded(qb, kb, vb, is_causal, sm_scale, sink)[0].transpose(0, 1).to(
+            q.dtype
+        )
     return ref
 
 
@@ -230,3 +239,116 @@ def test_non_default_stream():
         out = tinyops.attention_prefill(q, k, v, is_causal=True)
     s.synchronize()
     torch.testing.assert_close(out, ref, **TOL[torch.bfloat16])
+
+
+# --------------------------------------------------------------------------- #
+# attention sink
+# --------------------------------------------------------------------------- #
+def _make_sink(hq, device, seed=9):
+    torch.manual_seed(seed)
+    return torch.randn(hq, device=device, dtype=torch.float32)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_padded_sink(device, dtype, head_dim, is_causal):
+    torch.manual_seed(10)
+    B, Hq, Hk, S = 2, 4, 2, 33
+    q = torch.randn(B, Hq, S, head_dim, device=device, dtype=torch.float32).to(dtype)
+    k = torch.randn(B, Hk, S, head_dim, device=device, dtype=torch.float32).to(dtype)
+    v = torch.randn(B, Hk, S, head_dim, device=device, dtype=torch.float32).to(dtype)
+    sink = _make_sink(Hq, device)
+    out = tinyops.attention_prefill(q, k, v, is_causal=is_causal, sink=sink)
+    ref = _ref_padded(q.cpu(), k.cpu(), v.cpu(), is_causal, sink=sink.cpu())
+    assert out.shape == q.shape and out.dtype == dtype
+    torch.testing.assert_close(out.cpu(), ref, **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_ragged_sink(device, dtype, is_causal):
+    torch.manual_seed(11)
+    lengths = [5, 0, 33, 17]
+    cu = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0).tolist()), dtype=torch.int32)
+    T = int(cu[-1])
+    q = torch.randn(T, 4, 64, device=device, dtype=torch.float32).to(dtype)
+    k = torch.randn(T, 2, 64, device=device, dtype=torch.float32).to(dtype)
+    v = torch.randn(T, 2, 64, device=device, dtype=torch.float32).to(dtype)
+    sink = _make_sink(4, device, seed=12)
+    out = tinyops.attention_prefill(
+        q, k, v, is_causal=is_causal, cu_seqlens_q=cu.to(device), sink=sink
+    )
+    ref = _ref_ragged(q.cpu(), k.cpu(), v.cpu(), is_causal, cu, sink=sink.cpu())
+    torch.testing.assert_close(out.cpu(), ref, **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_padded_sink_extremes(device, dtype):
+    torch.manual_seed(13)
+    B, Hq, Hk, S, D = 1, 4, 2, 24, 64
+    q = torch.randn(B, Hq, S, D, device=device, dtype=torch.float32).to(dtype)
+    k = torch.randn(B, Hk, S, D, device=device, dtype=torch.float32).to(dtype)
+    v = torch.randn(B, Hk, S, D, device=device, dtype=torch.float32).to(dtype)
+    sink_neg = torch.full((Hq,), -math.inf, device=device, dtype=torch.float32)
+    out_neg = tinyops.attention_prefill(q, k, v, is_causal=True, sink=sink_neg)
+    out_none = tinyops.attention_prefill(q, k, v, is_causal=True)
+    torch.testing.assert_close(out_neg, out_none, **TOL[dtype])
+    sink_big = torch.full((Hq,), 1e4, device=device, dtype=torch.float32)
+    out_big = tinyops.attention_prefill(q, k, v, is_causal=True, sink=sink_big)
+    assert torch.isfinite(out_big).all()
+    torch.testing.assert_close(out_big, torch.zeros_like(out_big), **TOL[dtype])
+    sink = torch.tensor([3.0, -2.0, 0.0, 8.0], device=device, dtype=torch.float32)
+    out = tinyops.attention_prefill(q, k, v, is_causal=True, sink=sink)
+    ref = _ref_padded(q.cpu(), k.cpu(), v.cpu(), True, sink=sink.cpu())
+    torch.testing.assert_close(out.cpu(), ref, **TOL[dtype])
+
+
+def test_sink_validation():
+    q = torch.randn(1, 4, 8, 32)
+    k = torch.randn(1, 2, 8, 32)
+    v = torch.randn(1, 2, 8, 32)
+    with pytest.raises(RuntimeError, match="sink must be 1-D"):
+        tinyops.attention_prefill(q, k, v, sink=torch.zeros(2, 2))
+    with pytest.raises(RuntimeError, match="sink must be 1-D"):
+        tinyops.attention_prefill(q, k, v, sink=torch.zeros(3))
+    with pytest.raises(RuntimeError, match="sink must be float32"):
+        tinyops.attention_prefill(q, k, v, sink=torch.zeros(4, dtype=torch.float16))
+    with pytest.raises(RuntimeError, match="sink must be contiguous"):
+        tinyops.attention_prefill(q, k, v, sink=torch.zeros(8)[::2])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sink_device_mismatch():
+    q = torch.randn(1, 4, 8, 32)
+    k = torch.randn(1, 2, 8, 32)
+    v = torch.randn(1, 2, 8, 32)
+    with pytest.raises(RuntimeError, match="sink must be on the same device"):
+        tinyops.attention_prefill(
+            q.cuda(), k.cuda(), v.cuda(), sink=torch.zeros(4)
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_sink_cuda_graph(dtype):
+    torch.manual_seed(14)
+    q = torch.randn(1, 4, 64, 128, device="cuda", dtype=torch.float32).to(dtype)
+    k = torch.randn(1, 2, 64, 128, device="cuda", dtype=torch.float32).to(dtype)
+    v = torch.randn(1, 2, 64, 128, device="cuda", dtype=torch.float32).to(dtype)
+    sink = _make_sink(4, "cuda", seed=15)
+    g = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(g):
+        out = tinyops.attention_prefill(q, k, v, is_causal=True, sink=sink)
+    q.copy_(torch.randn_like(q))
+    k.copy_(torch.randn_like(k))
+    v.copy_(torch.randn_like(v))
+    sink.copy_(torch.randn_like(sink))
+    g.replay()
+    torch.cuda.synchronize()
+    ref2 = tinyops.attention_prefill(q, k, v, is_causal=True, sink=sink)
+    torch.testing.assert_close(out, ref2, **TOL[dtype])

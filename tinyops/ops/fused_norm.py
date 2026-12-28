@@ -67,3 +67,58 @@ def fused_qk_norm_rope(
         is_neox_style,
         rotary_dim,
     )
+
+
+def fused_rmsnorm_silu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> torch.Tensor:
+    """Fused RMSNorm followed by SiLU: ``silu(x * rsqrt(mean(x^2)+eps) * weight)``."""
+    return call_with_stream(stream, _ext.get_namespace().fused_rmsnorm_silu, x, weight, eps)
+
+
+def rmsnorm_sigmoid_gate(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float = 1e-5,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> torch.Tensor:
+    """Per-row RMSNorm followed by sigmoid gate:
+    ``x * rsqrt(mean(x^2)+eps) * sigmoid(gate)``.
+    """
+    return call_with_stream(stream, _ext.get_namespace().rmsnorm_sigmoid_gate, x, gate, eps)
+
+
+def gated_residual_rmsnorm(
+    branch: torch.Tensor,
+    residual: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    eps: float = 1e-6,
+    gain_center: float = 0.0,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> torch.Tensor:
+    """Gated residual RMSNorm (flashinfer-compatible).
+
+    ``v = branch * (weight + gain_center)`` when ``weight`` is provided (else
+    ``v = branch``), then
+    ``out = alpha * residual + beta * (v * rsqrt(mean(v^2) + eps))``.
+    ``alpha`` / ``beta`` are float32 ``(H,)``; output has ``residual``'s dtype.
+    """
+    return call_with_stream(
+        stream,
+        _ext.get_namespace().gated_residual_rmsnorm,
+        branch,
+        residual,
+        weight,
+        alpha,
+        beta,
+        eps,
+        gain_center,
+    )

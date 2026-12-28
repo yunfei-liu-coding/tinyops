@@ -67,7 +67,9 @@ __device__ __forceinline__ float BlockSum(float v, float* warp_sums) {
     warp_sums[0] = total;
   }
   __syncthreads();
-  return warp_sums[0];
+  const float result = warp_sums[0];
+  __syncthreads();
+  return result;
 }
 
 __device__ __forceinline__ float BlockMax(float v, float* warp_maxs) {
@@ -87,7 +89,9 @@ __device__ __forceinline__ float BlockMax(float v, float* warp_maxs) {
     warp_maxs[0] = best;
   }
   __syncthreads();
-  return warp_maxs[0];
+  const float result = warp_maxs[0];
+  __syncthreads();
+  return result;
 }
 
 __device__ __forceinline__ bool BetterPair(float v, int i, float bv, int bi) {
@@ -127,6 +131,7 @@ __device__ __forceinline__ void BlockArgMax(float& v, int& i, float* warp_v, int
   __syncthreads();
   v = warp_v[0];
   i = warp_i[0];
+  __syncthreads();
 }
 
 // Inclusive prefix sum over kRowThreads values in shared memory.
@@ -156,6 +161,217 @@ __device__ __forceinline__ uint32_t NonNegFloatBits(float v) {
 __device__ __forceinline__ float UintAsNonNegFloat(uint32_t b) {
   return __uint_as_float(b);
 }
+
+constexpr int kTopKRadixCap = 1024;
+
+// Order-preserving uint32 key for fp32 values (larger value -> larger key).
+// -0.0 and +0.0 map to the same key so ties are broken by index.
+__device__ __forceinline__ uint32_t FloatKey(float v) {
+  uint32_t u = __float_as_uint(v);
+  if (u == 0x80000000u) {
+    u = 0u;
+  }
+  const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+  return u ^ mask;
+}
+
+__device__ __forceinline__ bool BetterKV(float av, int ai, float bv, int bi) {
+  return (av > bv) || (av == bv && ai < bi);
+}
+
+__device__ __forceinline__ int NextPow2(int n) {
+  int p = 1;
+  while (p < n) {
+    p <<= 1;
+  }
+  return p;
+}
+
+__device__ __forceinline__ void BitonicSortShared(float* vals, int* idxs, int n) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int threads = static_cast<int>(blockDim.x);
+  for (int size = 2; size <= n; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      for (int i = tid; i < n; i += threads) {
+        if ((i & stride) == 0) {
+          const int j = i | stride;
+          const bool asc = ((i & size) == 0);
+          const bool swap = asc ? BetterKV(vals[j], idxs[j], vals[i], idxs[i])
+                                : BetterKV(vals[i], idxs[i], vals[j], idxs[j]);
+          if (swap) {
+            const float tv = vals[i];
+            vals[i] = vals[j];
+            vals[j] = tv;
+            const int ti = idxs[i];
+            idxs[i] = idxs[j];
+            idxs[j] = ti;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+struct TopKShared {
+  int hist[256];
+  float sel_val[kTopKRadixCap];
+  int sel_idx[kTopKRadixCap];
+  float eq_val[kTopKRadixCap];
+  int eq_idx[kTopKRadixCap];
+  int warp_cnt[kRowWarps];
+  int warp_off[kRowWarps];
+  int counter;
+  int eq_counter;
+  int tile_total;
+  uint32_t prefix;
+  int remaining;
+  int equal_count;
+};
+
+// Radix-select the k-th largest float key (ties by smaller index) in shared state.
+template <typename T>
+__device__ void RadixSelectTopK(const T* xr, int64_t V, int64_t k, TopKShared& st,
+                                uint32_t& thr_key, int& rank_in_tie, int& equal_count) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int threads = static_cast<int>(blockDim.x);
+  const int K = static_cast<int>(k);
+  if (tid == 0) {
+    st.prefix = 0u;
+    st.remaining = K;
+    st.equal_count = 0;
+  }
+  __syncthreads();
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int b = tid; b < 256; b += threads) {
+      st.hist[b] = 0;
+    }
+    __syncthreads();
+    const uint32_t prefix = st.prefix;
+    const uint32_t mask_hi = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+    for (int64_t d = tid; d < V; d += threads) {
+      const uint32_t key = FloatKey(LoadF(xr, d));
+      if ((key & mask_hi) == (prefix & mask_hi)) {
+        atomicAdd(&st.hist[(key >> shift) & 0xFF], 1);
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int rem = st.remaining;
+      int chosen = 0;
+      int cum = 0;
+      for (int b = 255; b >= 0; --b) {
+        const int c = st.hist[b];
+        if (cum + c >= rem) {
+          chosen = b;
+          rem -= cum;
+          break;
+        }
+        cum += c;
+      }
+      st.prefix = prefix | (static_cast<uint32_t>(chosen) << shift);
+      st.remaining = rem;
+      if (shift == 0) {
+        st.equal_count = st.hist[chosen];
+      }
+    }
+    __syncthreads();
+  }
+  thr_key = st.prefix;
+  rank_in_tie = st.remaining;
+  equal_count = st.equal_count;
+}
+
+// Fill st.sel_val / st.sel_idx with the k selected elements (unordered for the
+// strictly-greater group; ties are resolved to the smallest indices).
+template <typename T>
+__device__ void GatherTopKCandidates(const T* xr, int64_t V, int64_t k, TopKShared& st,
+                                     uint32_t thr_key, int rank_in_tie, int equal_count) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int threads = static_cast<int>(blockDim.x);
+  const int K = static_cast<int>(k);
+  const int m = K - rank_in_tie;
+  if (tid == 0) {
+    st.counter = 0;
+    st.eq_counter = 0;
+  }
+  __syncthreads();
+  const bool gather_eq = equal_count <= K;
+  for (int64_t d = tid; d < V; d += threads) {
+    const float v = LoadF(xr, d);
+    const uint32_t key = FloatKey(v);
+    if (key > thr_key) {
+      const int slot = atomicAdd(&st.counter, 1);
+      if (slot < m) {
+        st.sel_val[slot] = v;
+        st.sel_idx[slot] = static_cast<int>(d);
+      }
+    } else if (gather_eq && key == thr_key) {
+      const int slot = atomicAdd(&st.eq_counter, 1);
+      if (slot < kTopKRadixCap) {
+        st.eq_val[slot] = v;
+        st.eq_idx[slot] = static_cast<int>(d);
+      }
+    }
+  }
+  __syncthreads();
+  if (gather_eq) {
+    const int eq_n = st.eq_counter < K ? st.eq_counter : K;
+    const int n_eq = NextPow2(eq_n);
+    for (int i = eq_n + tid; i < n_eq; i += threads) {
+      st.eq_val[i] = -std::numeric_limits<float>::infinity();
+      st.eq_idx[i] = std::numeric_limits<int>::max();
+    }
+    __syncthreads();
+    if (n_eq > 1) {
+      BitonicSortShared(st.eq_val, st.eq_idx, n_eq);
+    }
+    for (int i = tid; i < rank_in_tie; i += threads) {
+      st.sel_val[m + i] = st.eq_val[i];
+      st.sel_idx[m + i] = st.eq_idx[i];
+    }
+    __syncthreads();
+    return;
+  }
+  // Many equal threshold values: collect the first rank_in_tie indices in
+  // ascending index order using per-tile warp ballots.
+  int collected = 0;
+  for (int64_t base = 0; base < V && collected < rank_in_tie; base += kRowThreads) {
+    const int64_t d = base + tid;
+    const bool eq = (d < V) && (FloatKey(LoadF(xr, d)) == thr_key);
+    const unsigned mask = __ballot_sync(0xffffffffu, eq);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) {
+      st.warp_cnt[warp] = __popc(mask);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int sum = 0;
+      for (int w = 0; w < kRowWarps; ++w) {
+        st.warp_off[w] = sum;
+        sum += st.warp_cnt[w];
+      }
+      st.tile_total = sum;
+    }
+    __syncthreads();
+    const int tile_total = st.tile_total;
+    if (eq) {
+      const int rank = st.warp_off[warp] + __popc(mask & ((1u << lane) - 1u));
+      const int pos = collected + rank;
+      if (pos < rank_in_tie) {
+        st.sel_val[m + pos] = LoadF(xr, d);
+        st.sel_idx[m + pos] = static_cast<int>(d);
+      }
+    }
+    collected += tile_total;
+    __syncthreads();
+  }
+}
+
+constexpr int64_t kSoftmaxSplitMinV = 16384;
+constexpr int64_t kSoftmaxChunkSmall = 2048;
+constexpr int64_t kSoftmaxChunkLarge = 4096;
 
 // ---------------------------------------------------------------------------
 // CPU helpers
@@ -196,6 +412,132 @@ __global__ void SoftmaxKernel(const T* __restrict__ x, float* __restrict__ out, 
 }
 
 template <typename T>
+__global__ void SoftmaxPartialKernel(const T* __restrict__ x, float* __restrict__ partial_max,
+                                     float* __restrict__ partial_sum, int64_t rows, int64_t V,
+                                     int64_t chunks, int64_t chunk) {
+  __shared__ float warp_s[kRowWarps];
+  const int64_t block = static_cast<int64_t>(blockIdx.x);
+  const int64_t row = block / chunks;
+  const int64_t c = block % chunks;
+  if (row >= rows || c >= chunks) {
+    return;
+  }
+  const T* xr = x + row * V;
+  const int64_t start = c * chunk;
+  const int64_t end = start + chunk < V ? start + chunk : V;
+  const int tid = static_cast<int>(threadIdx.x);
+  float mx = -std::numeric_limits<float>::infinity();
+  for (int64_t d = start + tid; d < end; d += blockDim.x) {
+    mx = fmaxf(mx, LoadF(xr, d));
+  }
+  mx = BlockMax(mx, warp_s);
+  float sum = 0.0f;
+  for (int64_t d = start + tid; d < end; d += blockDim.x) {
+    sum += expf(LoadF(xr, d) - mx);
+  }
+  sum = BlockSum(sum, warp_s);
+  if (tid == 0) {
+    partial_max[row * chunks + c] = mx;
+    partial_sum[row * chunks + c] = sum;
+  }
+}
+
+template <typename T>
+__global__ void SoftmaxFinalizeKernel(const T* __restrict__ x, float* __restrict__ out,
+                                      const float* __restrict__ partial_max,
+                                      const float* __restrict__ partial_sum, int64_t rows,
+                                      int64_t V, int64_t chunks, int64_t chunk, bool log_out) {
+  __shared__ float s_mx;
+  __shared__ float s_sum;
+  const int64_t block = static_cast<int64_t>(blockIdx.x);
+  const int64_t row = block / chunks;
+  const int64_t c = block % chunks;
+  if (row >= rows || c >= chunks) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) {
+    const float* pm = partial_max + row * chunks;
+    const float* ps = partial_sum + row * chunks;
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int64_t i = 0; i < chunks; ++i) {
+      mx = fmaxf(mx, pm[i]);
+    }
+    float sum = 0.0f;
+    for (int64_t i = 0; i < chunks; ++i) {
+      const float m = pm[i];
+      if (m == mx) {
+        sum += ps[i];
+      } else if (m > -std::numeric_limits<float>::infinity()) {
+        sum += ps[i] * expf(m - mx);
+      }
+    }
+    s_mx = mx;
+    s_sum = sum;
+  }
+  __syncthreads();
+  const float mx = s_mx;
+  const float sum = s_sum;
+  const float log_sum = logf(sum);
+  const T* xr = x + row * V;
+  float* yr = out + row * V;
+  const int64_t start = c * chunk;
+  const int64_t end = start + chunk < V ? start + chunk : V;
+  for (int64_t d = start + tid; d < end; d += blockDim.x) {
+    const float shifted = LoadF(xr, d) - mx;
+    yr[d] = log_out ? (shifted - log_sum) : (expf(shifted) / sum);
+  }
+}
+
+template <typename T>
+__global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ out_max,
+                                   float* __restrict__ out_logsum, int64_t rows, int64_t V) {
+  __shared__ float warp_s[kRowWarps];
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const T* xr = x + row * V;
+  const int tid = static_cast<int>(threadIdx.x);
+  float mx = -std::numeric_limits<float>::infinity();
+  bool has_nan = false;
+  for (int64_t d = tid; d < V; d += blockDim.x) {
+    const float v = LoadF(xr, d);
+    if (v != v) {
+      has_nan = true;
+    } else {
+      mx = fmaxf(mx, v);
+    }
+  }
+  mx = BlockMax(mx, warp_s);
+  const bool any_nan = BlockSum(has_nan ? 1.0f : 0.0f, warp_s) > 0.0f;
+  float sum = 0.0f;
+  if (!any_nan) {
+    if (mx == std::numeric_limits<float>::infinity() ||
+        mx == -std::numeric_limits<float>::infinity()) {
+      sum = 1.0f;
+    } else {
+      for (int64_t d = tid; d < V; d += blockDim.x) {
+        sum += expf(LoadF(xr, d) - mx);
+      }
+      sum = BlockSum(sum, warp_s);
+    }
+  }
+  if (tid == 0) {
+    if (any_nan) {
+      out_max[row] = std::numeric_limits<float>::quiet_NaN();
+      out_logsum[row] = std::numeric_limits<float>::quiet_NaN();
+    } else {
+      out_max[row] = mx;
+      out_logsum[row] = (mx == std::numeric_limits<float>::infinity() ||
+                         mx == -std::numeric_limits<float>::infinity())
+                            ? 0.0f
+                            : logf(sum);
+    }
+  }
+}
+
+template <typename T>
 __global__ void ArgmaxKernel(const T* __restrict__ x, int32_t* __restrict__ out, int64_t rows,
                              int64_t V) {
   __shared__ float warp_v[kRowWarps];
@@ -217,6 +559,63 @@ __global__ void ArgmaxKernel(const T* __restrict__ x, int32_t* __restrict__ out,
   BlockArgMax(bv, bi, warp_v, warp_i);
   if (threadIdx.x == 0) {
     out[row] = bi == std::numeric_limits<int>::max() ? 0 : bi;
+  }
+}
+
+template <typename T>
+__global__ void TopK1Kernel(const T* __restrict__ x, float* __restrict__ out_val,
+                            int32_t* __restrict__ out_idx, int64_t rows, int64_t V) {
+  __shared__ float warp_v[kRowWarps];
+  __shared__ int warp_i[kRowWarps];
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const T* xr = x + row * V;
+  float bv = -std::numeric_limits<float>::infinity();
+  int bi = std::numeric_limits<int>::max();
+  for (int64_t d = threadIdx.x; d < V; d += blockDim.x) {
+    const float v = LoadF(xr, d);
+    if (BetterPair(v, static_cast<int>(d), bv, bi)) {
+      bv = v;
+      bi = static_cast<int>(d);
+    }
+  }
+  BlockArgMax(bv, bi, warp_v, warp_i);
+  if (threadIdx.x == 0) {
+    out_val[row] = bv;
+    out_idx[row] = bi == std::numeric_limits<int>::max() ? 0 : bi;
+  }
+}
+
+template <typename T>
+__global__ void TopKRadixKernel(const T* __restrict__ x, float* __restrict__ out_val,
+                                int32_t* __restrict__ out_idx, int64_t rows, int64_t V,
+                                int64_t k) {
+  __shared__ TopKShared st;
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const T* xr = x + row * V;
+  uint32_t thr_key;
+  int rank_in_tie;
+  int equal_count;
+  RadixSelectTopK(xr, V, k, st, thr_key, rank_in_tie, equal_count);
+  GatherTopKCandidates(xr, V, k, st, thr_key, rank_in_tie, equal_count);
+  const int K = static_cast<int>(k);
+  const int n = NextPow2(K);
+  for (int i = K + static_cast<int>(threadIdx.x); i < n; i += blockDim.x) {
+    st.sel_val[i] = -std::numeric_limits<float>::infinity();
+    st.sel_idx[i] = std::numeric_limits<int>::max();
+  }
+  __syncthreads();
+  if (n > 1) {
+    BitonicSortShared(st.sel_val, st.sel_idx, n);
+  }
+  for (int i = threadIdx.x; i < K; i += blockDim.x) {
+    out_val[row * k + i] = st.sel_val[i];
+    out_idx[row * k + i] = st.sel_idx[i];
   }
 }
 
@@ -315,6 +714,54 @@ __global__ void TopKRenormKernel(const T* __restrict__ probs, T* __restrict__ ou
   sum = BlockSum(sum, warp_s);
   const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
   for (int64_t d = threadIdx.x; d < V; d += blockDim.x) {
+    if (bits[d >> 6] & (1ULL << (d & 63))) {
+      yr[d] = static_cast<T>(LoadF(pr, d) * inv);
+    } else {
+      yr[d] = static_cast<T>(0.0f);
+    }
+  }
+}
+
+template <typename T>
+__global__ void TopKRenormRadixKernel(const T* __restrict__ probs, T* __restrict__ out,
+                                      int64_t rows, int64_t V, int64_t k) {
+  __shared__ TopKShared st;
+  __shared__ float warp_s[kRowWarps];
+  extern __shared__ uint64_t bits[];
+  const int64_t words = (V + 63) / 64;
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const T* pr = probs + row * V;
+  T* yr = out + row * V;
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int64_t w = tid; w < words; w += blockDim.x) {
+    bits[w] = 0ULL;
+  }
+  __syncthreads();
+  uint32_t thr_key;
+  int rank_in_tie;
+  int equal_count;
+  RadixSelectTopK(pr, V, k, st, thr_key, rank_in_tie, equal_count);
+  GatherTopKCandidates(pr, V, k, st, thr_key, rank_in_tie, equal_count);
+  const int K = static_cast<int>(k);
+  if (tid == 0) {
+    for (int i = 0; i < K; ++i) {
+      const int idx = st.sel_idx[i];
+      bits[idx >> 6] |= 1ULL << (idx & 63);
+    }
+  }
+  __syncthreads();
+  float sum = 0.0f;
+  for (int64_t d = tid; d < V; d += blockDim.x) {
+    if (bits[d >> 6] & (1ULL << (d & 63))) {
+      sum += LoadF(pr, d);
+    }
+  }
+  sum = BlockSum(sum, warp_s);
+  const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+  for (int64_t d = tid; d < V; d += blockDim.x) {
     if (bits[d >> 6] & (1ULL << (d & 63))) {
       yr[d] = static_cast<T>(LoadF(pr, d) * inv);
     } else {
@@ -639,6 +1086,145 @@ __global__ void SamplingFromLogitsKernel(const T* __restrict__ logits,
   }
 }
 
+__device__ __forceinline__ int64_t ReadTokenIndex(const void* ptr, int64_t i, bool is64) {
+  return is64 ? static_cast<const int64_t*>(ptr)[i] : static_cast<const int32_t*>(ptr)[i];
+}
+
+template <typename T>
+__global__ void ChainSpeculativeSamplingKernel(
+    const T* __restrict__ draft_probs, const void* __restrict__ draft_token_ids, bool ids64,
+    const T* __restrict__ target_probs, const float* __restrict__ uniforms,
+    int32_t* __restrict__ out_ids, int32_t* __restrict__ accepted_num,
+    int32_t* __restrict__ emitted_num, int64_t B, int64_t S, int64_t V) {
+  __shared__ float warp_s[kRowWarps];
+  __shared__ float scan[kRowThreads];
+  __shared__ int s_choice;
+  __shared__ int s_pos;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= B) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int64_t slots = S + 1;
+  const T* dp = draft_probs + row * S * V;
+  const T* tp = target_probs + row * slots * V;
+  const float* urow = uniforms + row * slots;
+  int32_t* out = out_ids + row * slots;
+  if (tid == 0) {
+    int pos = static_cast<int>(S);
+    int indep = 0;
+    bool prefix = true;
+    for (int64_t i = 0; i < S; ++i) {
+      const int64_t id = ReadTokenIndex(draft_token_ids, row * S + i, ids64);
+      const bool valid = (id >= 0 && id < V);
+      const float u = fminf(fmaxf(urow[i], 0.0f), 1.0f);
+      const float p = valid ? LoadF(dp + i * V, id) : 0.0f;
+      const float q = valid ? LoadF(tp + i * V, id) : 0.0f;
+      const bool accept = valid && (u * p < q);
+      if (accept) {
+        ++indep;
+        if (prefix) {
+          out[i] = static_cast<int32_t>(id);
+        }
+      } else if (prefix) {
+        pos = static_cast<int>(i);
+        prefix = false;
+      }
+    }
+    if (prefix) {
+      pos = static_cast<int>(S);
+    }
+    s_pos = pos;
+    accepted_num[row] = indep;
+    emitted_num[row] = pos;
+  }
+  __syncthreads();
+  const int pos = s_pos;
+  const bool all_accepted = (pos == static_cast<int>(S));
+  const T* tp_row = tp + static_cast<int64_t>(pos) * V;
+  const T* dp_row = all_accepted ? nullptr : (dp + static_cast<int64_t>(pos) * V);
+  bool use_target = all_accepted;
+  auto value = [&](int64_t d) -> float {
+    if (use_target) {
+      return fmaxf(LoadF(tp_row, d), 0.0f);
+    }
+    const float p = LoadF(tp_row, d);
+    const float q = LoadF(dp_row, d);
+    const float diff = p - q;
+    return diff > 0.0f ? diff : 0.0f;
+  };
+  const int64_t chunk = (V + kRowThreads - 1) / kRowThreads;
+  const int64_t begin = static_cast<int64_t>(tid) * chunk;
+  const int64_t end = begin + chunk < V ? begin + chunk : V;
+  float local = 0.0f;
+  for (int64_t d = begin; d < end; ++d) {
+    local += value(d);
+  }
+  float inclusive = BlockInclusiveScan(local, scan);
+  float prefix = inclusive - local;
+  __syncthreads();
+  float total = scan[kRowThreads - 1];
+  if (!use_target && total <= 0.0f) {
+    use_target = true;
+    local = 0.0f;
+    for (int64_t d = begin; d < end; ++d) {
+      local += value(d);
+    }
+    inclusive = BlockInclusiveScan(local, scan);
+    prefix = inclusive - local;
+    __syncthreads();
+    total = scan[kRowThreads - 1];
+  }
+  const float u = fminf(fmaxf(urow[S], 0.0f), 1.0f);
+  const float target_u = u * total;
+  if (tid == 0) {
+    s_choice = -1;
+  }
+  __syncthreads();
+  int chosen = -1;
+  if (total > 0.0f) {
+    float acc = prefix;
+    for (int64_t d = begin; d < end; ++d) {
+      acc += value(d);
+      if (acc > target_u) {
+        chosen = static_cast<int>(d);
+        break;
+      }
+    }
+  }
+  if (chosen >= 0) {
+    s_choice = chosen;
+  }
+  __syncthreads();
+  if (s_choice >= 0) {
+    if (tid == 0) {
+      out[pos] = s_choice;
+      for (int64_t j = static_cast<int64_t>(pos) + 1; j < slots; ++j) {
+        out[j] = -1;
+      }
+    }
+    return;
+  }
+  int last_pos = 0;
+  for (int64_t d = begin; d < end; ++d) {
+    if (value(d) > 0.0f) {
+      last_pos = static_cast<int>(d);
+    }
+  }
+  scan[tid] = static_cast<float>(last_pos);
+  __syncthreads();
+  if (tid == 0) {
+    int best = 0;
+    for (int t = 0; t < kRowThreads; ++t) {
+      best = max(best, static_cast<int>(scan[t]));
+    }
+    out[pos] = best;
+    for (int64_t j = static_cast<int64_t>(pos) + 1; j < slots; ++j) {
+      out[j] = -1;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // CPU implementations
 // ---------------------------------------------------------------------------
@@ -915,6 +1501,128 @@ void SamplingFromLogitsCpu(const T* logits, const float* uniforms, int32_t* out,
   }
 }
 
+template <typename T>
+void RowLogsumexpCpu(const T* x, float* out_max, float* out_logsum, int64_t rows, int64_t V) {
+  for (int64_t r = 0; r < rows; ++r) {
+    const T* xr = x + r * V;
+    bool has_nan = false;
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int64_t d = 0; d < V; ++d) {
+      const float v = static_cast<float>(xr[d]);
+      if (std::isnan(v)) {
+        has_nan = true;
+      } else {
+        mx = std::max(mx, v);
+      }
+    }
+    if (has_nan) {
+      out_max[r] = std::numeric_limits<float>::quiet_NaN();
+      out_logsum[r] = std::numeric_limits<float>::quiet_NaN();
+      continue;
+    }
+    out_max[r] = mx;
+    if (std::isinf(mx)) {
+      out_logsum[r] = 0.0f;
+      continue;
+    }
+    double sum = 0.0;
+    for (int64_t d = 0; d < V; ++d) {
+      sum += std::exp(static_cast<double>(static_cast<float>(xr[d])) - static_cast<double>(mx));
+    }
+    out_logsum[r] = static_cast<float>(std::log(sum));
+  }
+}
+
+template <typename T>
+void ChainSpeculativeSamplingCpu(const T* draft_probs, const void* draft_token_ids, bool ids64,
+                                 const T* target_probs, const float* uniforms, int32_t* out_ids,
+                                 int32_t* accepted_num, int32_t* emitted_num, int64_t B,
+                                 int64_t S, int64_t V) {
+  const int64_t slots = S + 1;
+  for (int64_t b = 0; b < B; ++b) {
+    const T* dp = draft_probs + b * S * V;
+    const T* tp = target_probs + b * slots * V;
+    const float* urow = uniforms + b * slots;
+    int32_t* out = out_ids + b * slots;
+    int pos = static_cast<int>(S);
+    int indep = 0;
+    bool prefix = true;
+    for (int64_t i = 0; i < S; ++i) {
+      const int64_t id =
+          ids64 ? static_cast<const int64_t*>(draft_token_ids)[b * S + i]
+                : static_cast<const int32_t*>(draft_token_ids)[b * S + i];
+      const bool valid = (id >= 0 && id < V);
+      const float u = std::min(std::max(urow[i], 0.0f), 1.0f);
+      const float p = valid ? static_cast<float>(dp[i * V + id]) : 0.0f;
+      const float q = valid ? static_cast<float>(tp[i * V + id]) : 0.0f;
+      const bool accept = valid && (u * p < q);
+      if (accept) {
+        ++indep;
+        if (prefix) {
+          out[i] = static_cast<int32_t>(id);
+        }
+      } else if (prefix) {
+        pos = static_cast<int>(i);
+        prefix = false;
+      }
+    }
+    if (prefix) {
+      pos = static_cast<int>(S);
+    }
+    accepted_num[b] = indep;
+    emitted_num[b] = pos;
+    const bool all_accepted = (pos == static_cast<int>(S));
+    const T* tp_row = tp + static_cast<int64_t>(pos) * V;
+    const T* dp_row = all_accepted ? nullptr : (dp + static_cast<int64_t>(pos) * V);
+    bool use_target = all_accepted;
+    auto value = [&](int64_t d) -> double {
+      const float p = static_cast<float>(tp_row[d]);
+      if (use_target) {
+        return static_cast<double>(std::max(p, 0.0f));
+      }
+      const float q = static_cast<float>(dp_row[d]);
+      const float diff = p - q;
+      return static_cast<double>(diff > 0.0f ? diff : 0.0f);
+    };
+    double total = 0.0;
+    for (int64_t d = 0; d < V; ++d) {
+      total += value(d);
+    }
+    if (!use_target && total <= 0.0) {
+      use_target = true;
+      total = 0.0;
+      for (int64_t d = 0; d < V; ++d) {
+        total += value(d);
+      }
+    }
+    const float u = std::min(std::max(urow[S], 0.0f), 1.0f);
+    const double target_u = static_cast<double>(u) * total;
+    int chosen = -1;
+    if (total > 0.0) {
+      double acc = 0.0;
+      for (int64_t d = 0; d < V; ++d) {
+        acc += value(d);
+        if (acc > target_u) {
+          chosen = static_cast<int>(d);
+          break;
+        }
+      }
+    }
+    if (chosen < 0) {
+      chosen = 0;
+      for (int64_t d = 0; d < V; ++d) {
+        if (value(d) > 0.0) {
+          chosen = static_cast<int>(d);
+        }
+      }
+    }
+    out[pos] = chosen;
+    for (int64_t j = static_cast<int64_t>(pos) + 1; j < slots; ++j) {
+      out[j] = -1;
+    }
+  }
+}
+
 int64_t RowCount(const torch::Tensor& t) {
   return t.numel() / t.size(-1);
 }
@@ -968,25 +1676,39 @@ torch::Tensor Softmax(const torch::Tensor& x, bool log_softmax) {
   } else {
     c10::cuda::CUDAGuard guard(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    if (log_softmax) {
-      AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(),
-                                      "log_softmax_cuda", [&] {
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "softmax_cuda",
+                                    [&] {
+                                      const scalar_t* xp = x.data_ptr<scalar_t>();
+                                      float* yp = out.data_ptr<float>();
+                                      if (V >= kSoftmaxSplitMinV) {
+                                        const int64_t chunk =
+                                            (rows <= 16) ? kSoftmaxChunkSmall : kSoftmaxChunkLarge;
+                                        const int64_t chunks = (V + chunk - 1) / chunk;
+                                        auto partial_max = torch::empty(
+                                            {rows * chunks}, x.options().dtype(at::kFloat));
+                                        auto partial_sum = torch::empty(
+                                            {rows * chunks}, x.options().dtype(at::kFloat));
+                                        const unsigned int blocks =
+                                            static_cast<unsigned int>(rows * chunks);
+                                        SoftmaxPartialKernel<scalar_t>
+                                            <<<blocks, kRowThreads, 0, stream>>>(
+                                                xp, partial_max.data_ptr<float>(),
+                                                partial_sum.data_ptr<float>(), rows, V, chunks,
+                                                chunk);
+                                        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+                                        SoftmaxFinalizeKernel<scalar_t>
+                                            <<<blocks, kRowThreads, 0, stream>>>(
+                                                xp, yp, partial_max.data_ptr<float>(),
+                                                partial_sum.data_ptr<float>(), rows, V, chunks,
+                                                chunk, log_softmax);
+                                        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+                                      } else {
                                         SoftmaxKernel<scalar_t>
                                             <<<static_cast<unsigned int>(rows), kRowThreads, 0,
-                                               stream>>>(x.data_ptr<scalar_t>(),
-                                                         out.data_ptr<float>(), rows, V, true);
+                                               stream>>>(xp, yp, rows, V, log_softmax);
                                         TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
-                                      });
-    } else {
-      AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "softmax_cuda",
-                                      [&] {
-                                        SoftmaxKernel<scalar_t>
-                                            <<<static_cast<unsigned int>(rows), kRowThreads, 0,
-                                               stream>>>(x.data_ptr<scalar_t>(),
-                                                         out.data_ptr<float>(), rows, V, false);
-                                        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
-                                      });
-    }
+                                      }
+                                    });
   }
   return out;
 }
@@ -1041,13 +1763,23 @@ std::tuple<torch::Tensor, torch::Tensor> TopK(const torch::Tensor& x, int64_t k)
     const int64_t words = (V + 63) / 64;
     const size_t smem = static_cast<size_t>(words) * sizeof(uint64_t);
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "top_k_cuda", [&] {
-      if (smem > 48 * 1024) {
-        cudaFuncSetAttribute(TopKKernel<scalar_t>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(smem));
+      if (k == 1) {
+        TopK1Kernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+            x.data_ptr<scalar_t>(), vals.data_ptr<float>(), idx.data_ptr<int32_t>(), rows, V);
+        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      } else if (k <= kTopKRadixCap) {
+        TopKRadixKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+            x.data_ptr<scalar_t>(), vals.data_ptr<float>(), idx.data_ptr<int32_t>(), rows, V, k);
+        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      } else {
+        if (smem > 48 * 1024) {
+          cudaFuncSetAttribute(TopKKernel<scalar_t>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(smem));
+        }
+        TopKKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, smem, stream>>>(
+            x.data_ptr<scalar_t>(), vals.data_ptr<float>(), idx.data_ptr<int32_t>(), rows, V, k);
+        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
       }
-      TopKKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, smem, stream>>>(
-          x.data_ptr<scalar_t>(), vals.data_ptr<float>(), idx.data_ptr<int32_t>(), rows, V, k);
-      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
     });
   }
   return {vals, idx};
@@ -1079,14 +1811,27 @@ torch::Tensor TopKRenormProbs(const torch::Tensor& probs, int64_t topk) {
     const size_t smem = static_cast<size_t>(words) * sizeof(uint64_t);
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, probs.scalar_type(), "top_k_renorm_probs_cuda", [&] {
-          if (smem > 48 * 1024) {
-            cudaFuncSetAttribute(TopKRenormKernel<scalar_t>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem));
+          if (topk <= kTopKRadixCap) {
+            if (smem > 48 * 1024) {
+              cudaFuncSetAttribute(TopKRenormRadixKernel<scalar_t>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(smem));
+            }
+            TopKRenormRadixKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, smem, stream>>>(
+                    probs.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, V, topk);
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          } else {
+            if (smem > 48 * 1024) {
+              cudaFuncSetAttribute(TopKRenormKernel<scalar_t>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(smem));
+            }
+            TopKRenormKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, smem, stream>>>(
+                    probs.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, V, topk);
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
           }
-          TopKRenormKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, smem, stream>>>(
-              probs.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, V, topk);
-          TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
         });
   }
   return out;
@@ -1209,6 +1954,109 @@ torch::Tensor SamplingFromLogits(const torch::Tensor& logits, const torch::Tenso
         });
   }
   return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> RowLogsumexp(const torch::Tensor& x) {
+  CheckLogitsInput(x, "tinyops.row_logsumexp");
+  const int64_t rows = RowCount(x);
+  const int64_t V = x.size(-1);
+  auto out_sizes = x.sizes().vec();
+  out_sizes.pop_back();
+  auto out_max = torch::empty(out_sizes, x.options().dtype(at::kFloat));
+  auto out_logsum = torch::empty(out_sizes, x.options().dtype(at::kFloat));
+  if (rows == 0) {
+    return {out_max, out_logsum};
+  }
+  if (x.is_cpu()) {
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "row_logsumexp_cpu", [&] {
+          RowLogsumexpCpu<scalar_t>(x.data_ptr<scalar_t>(), out_max.data_ptr<float>(),
+                                    out_logsum.data_ptr<float>(), rows, V);
+        });
+  } else {
+    c10::cuda::CUDAGuard guard(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "row_logsumexp_cuda", [&] {
+          RowLogsumexpKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+              x.data_ptr<scalar_t>(), out_max.data_ptr<float>(), out_logsum.data_ptr<float>(), rows,
+              V);
+          TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+        });
+  }
+  return {out_max, out_logsum};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ChainSpeculativeSampling(
+    const torch::Tensor& draft_probs, const torch::Tensor& draft_token_ids,
+    const torch::Tensor& target_probs, const torch::Tensor& uniform_samples) {
+  const char* op = "tinyops.chain_speculative_sampling";
+  CheckLogitsInput(draft_probs, op);
+  CheckLogitsInput(target_probs, op);
+  TORCH_CHECK(draft_probs.dim() == 3, op, ": draft_probs must be 3-D (B, S, V), got dim ",
+              draft_probs.dim());
+  TORCH_CHECK(target_probs.dim() == 3, op, ": target_probs must be 3-D (B, S+1, V), got dim ",
+              target_probs.dim());
+  TORCH_CHECK(draft_probs.scalar_type() == target_probs.scalar_type(), op,
+              ": draft_probs and target_probs must have the same dtype");
+  TORCH_CHECK(draft_probs.device() == target_probs.device(), op,
+              ": draft_probs and target_probs must be on the same device");
+  const int64_t B = draft_probs.size(0);
+  const int64_t S = draft_probs.size(1);
+  const int64_t V = draft_probs.size(2);
+  TORCH_CHECK(target_probs.size(0) == B && target_probs.size(1) == S + 1 &&
+                  target_probs.size(2) == V,
+              op, ": target_probs must have shape (", B, ", ", S + 1, ", ", V, "), got ",
+              target_probs.sizes());
+  TORCH_CHECK(draft_token_ids.device() == draft_probs.device(), op,
+              ": draft_token_ids must be on the same device as draft_probs");
+  TORCH_CHECK(draft_token_ids.is_contiguous(), op, ": draft_token_ids must be contiguous");
+  TORCH_CHECK(draft_token_ids.scalar_type() == at::kInt || draft_token_ids.scalar_type() == at::kLong,
+              op, ": draft_token_ids must be int32 or int64, got ", draft_token_ids.scalar_type());
+  TORCH_CHECK(draft_token_ids.dim() == 2 && draft_token_ids.size(0) == B &&
+                  draft_token_ids.size(1) == S,
+              op, ": draft_token_ids must have shape (", B, ", ", S, "), got ",
+              draft_token_ids.sizes());
+  TORCH_CHECK(uniform_samples.is_contiguous(), op, ": uniform_samples must be contiguous");
+  TORCH_CHECK(uniform_samples.scalar_type() == at::kFloat, op,
+              ": uniform_samples must be float32");
+  TORCH_CHECK(uniform_samples.device() == draft_probs.device(), op,
+              ": uniform_samples must be on the same device as draft_probs");
+  TORCH_CHECK(uniform_samples.numel() == B * (S + 1), op, ": uniform_samples must have ",
+              B * (S + 1), " elements (B * (S + 1)), got ", uniform_samples.numel());
+  auto out_ids = torch::empty({B, S + 1}, draft_probs.options().dtype(at::kInt));
+  auto accepted_num = torch::empty({B}, draft_probs.options().dtype(at::kInt));
+  auto emitted_num = torch::empty({B}, draft_probs.options().dtype(at::kInt));
+  if (B == 0) {
+    return {out_ids, accepted_num, emitted_num};
+  }
+  const bool ids64 = draft_token_ids.scalar_type() == at::kLong;
+  if (draft_probs.is_cpu()) {
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, draft_probs.scalar_type(), "chain_speculative_sampling_cpu",
+        [&] {
+          ChainSpeculativeSamplingCpu<scalar_t>(
+              draft_probs.data_ptr<scalar_t>(), draft_token_ids.data_ptr(), ids64,
+              target_probs.data_ptr<scalar_t>(), uniform_samples.data_ptr<float>(),
+              out_ids.data_ptr<int32_t>(), accepted_num.data_ptr<int32_t>(),
+              emitted_num.data_ptr<int32_t>(), B, S, V);
+        });
+  } else {
+    c10::cuda::CUDAGuard guard(draft_probs.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, draft_probs.scalar_type(), "chain_speculative_sampling_cuda",
+        [&] {
+          ChainSpeculativeSamplingKernel<scalar_t>
+              <<<static_cast<unsigned int>(B), kRowThreads, 0, stream>>>(
+                  draft_probs.data_ptr<scalar_t>(), draft_token_ids.data_ptr(), ids64,
+                  target_probs.data_ptr<scalar_t>(), uniform_samples.data_ptr<float>(),
+                  out_ids.data_ptr<int32_t>(), accepted_num.data_ptr<int32_t>(),
+                  emitted_num.data_ptr<int32_t>(), B, S, V);
+          TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+        });
+  }
+  return {out_ids, accepted_num, emitted_num};
 }
 
 }  // namespace tinyops
