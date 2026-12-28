@@ -85,6 +85,10 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `unpack_int4` | `unpack_int4(packed) -> x` | AWQ int4 解包 | [docs/awq](docs/awq/README.md) |
 | `quantize_awq_weight` | `quantize_awq_weight(w, group_size=128, symmetric=False) -> (qweight, scales, qzeros)` | 权重 AWQ int4 量化（对称/非对称） | [docs/awq](docs/awq/README.md) |
 | `awq_dequantize` | `awq_dequantize(qweight, scales, qzeros) -> w` | AWQ int4 反量化 | [docs/awq](docs/awq/README.md) |
+| `awq_gemv_cpu` | `awq_gemv_cpu(x, qweight_t, scales) -> y` | 宿主机 CPU AWQ int4 GEMV（转置布局 `(N/8, K)` int32） | [docs/awq](docs/awq/README.md) |
+| `awq_moe_cpu_assign` | `awq_moe_cpu_assign(x, gate_up_qweight_t, gate_up_scales, down_qweight_t, down_scales, token_ids, expert_ids) -> y` | CPU AWQ MoE per-assignment 专家输出（复刻 W4A8 语义） | [docs/awq](docs/awq/README.md) |
+| `awq_moe_cpu` | `awq_moe_cpu(x, gate_up_qweight_t, gate_up_scales, down_qweight_t, down_scales, token_ids, expert_ids, weights) -> y` | CPU AWQ MoE 路由专家计算 + 加权归约 | [docs/awq](docs/awq/README.md) |
+| `awq_moe_hybrid_cpu` | `awq_moe_hybrid_cpu(hot_assign, x, gate_up_qweight_t, gate_up_scales, down_qweight_t, down_scales, expert_ids, weights, slot_of_id, hit_counts) -> y` | CPU+GPU 混合 MoE：热点读 GPU 结果、冷专家 CPU 计算并按 slot 归约 | [docs/awq](docs/awq/README.md) |
 | `quantize_per_token_group_int8` | `quantize_per_token_group_int8(x, group_size=128) -> (q, scale)` | per-token per-group 对称 int8 量化（W4A8 激活） | [docs/awq](docs/awq/README.md) |
 | `linear_w4a16` | `linear_w4a16(x, qweight, scales, qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A16 GEMM（实时反量化 + Tensor Core） | [docs/linear_w4a16](docs/linear_w4a16/README.md) |
 | `linear_w4a8` | `linear_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A8 GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/linear_w4a8](docs/linear_w4a8/README.md) |
@@ -125,6 +129,9 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `fused_sampler` | `fused_sampler(logits, penalty_mask=None, repetition_penalty=0.0, temperature=1.0, topk=0, topp=0.0, gumbel_noise=None, seed=0) -> ids` | 融合采样（repetition penalty → temperature → top-k → top-p → Gumbel-max / argmax） | [docs/fused_qwen4](docs/fused_qwen4/README.md) |
 | `fused_add_rmsnorm` | `fused_add_rmsnorm(x, residual, weight, eps=1e-6) -> (normed, residual_out)` | 融合残差相加 + RMSNorm（fp32 未舍入和做 norm，residual 舍入回 dtype） | [docs/fused_norm](docs/fused_norm/README.md) |
 | `fused_qk_norm_rope` | `fused_qk_norm_rope(q, k, q_weight, k_weight, cos_sin_cache, positions, eps=1e-6, is_neox_style=True, rotary_dim=None) -> (q_out, k_out)` | Q/K per-head RMSNorm + RoPE（NeoX / GPT-J，支持 partial rotary） | [docs/fused_norm](docs/fused_norm/README.md) |
+| `fused_qk_norm_rope_append_paged_kv_cache` | `fused_qk_norm_rope_append_paged_kv_cache(q, k, v, q_weight, k_weight, cos_sin_cache, positions, batch_indices, k_cache, v_cache, kv_indices, kv_indptr, kv_last_page_len, eps=1e-6, is_neox_style=True, rotary_dim=None, kv_layout="NHD") -> q_out` | Q/K per-head RMSNorm + RoPE + paged KV cache 追加写入（单 kernel，NHD/HND） | [docs/fused_qk_rope_kv](docs/fused_qk_rope_kv/README.md) |
+| `apply_rope_inplace_with_kvcache` | `apply_rope_inplace_with_kvcache(q, k, v, k_cache, v_cache, cos_sin_cache, positions, out_loc, is_neox=True, rope_dim=None) -> None` | 原地 RoPE（q/k）+ 旋转后 k 与原始 v 写入扁平 KV cache（单 kernel，sglang 语义） | [docs/rope_kvcache](docs/rope_kvcache/README.md) |
+| `fused_qk_rope_reshape_and_cache` | `fused_qk_rope_reshape_and_cache(q, k, v, key_cache, value_cache, slot_mapping, positions, cos_sin, k_scale=1.0, v_scale=1.0, is_neox=True, flash_layout=True, rotary_dim=None, offs=None) -> (q_out, k_out)` | QK RoPE + paged KV cache 写入（slot_mapping、flash/非 flash shuffle 布局、fp8 cache、scale） | [docs/fused_qk_rope_cache](docs/fused_qk_rope_cache/README.md) |
 | `fused_rmsnorm_silu` | `fused_rmsnorm_silu(x, weight, eps=1e-6) -> y` | RMSNorm + SiLU 融合（flashinfer 语义） | [docs/fused_norm](docs/fused_norm/README.md) |
 | `rmsnorm_sigmoid_gate` | `rmsnorm_sigmoid_gate(x, gate, eps=1e-5) -> y` | 逐行 RMSNorm + sigmoid gate（flashinfer 语义） | [docs/fused_norm](docs/fused_norm/README.md) |
 | `gated_residual_rmsnorm` | `gated_residual_rmsnorm(branch, residual, weight, alpha, beta, eps=1e-6, gain_center=0.0) -> out` | 门控残差 RMSNorm（混合精度，flashinfer 语义） | [docs/fused_norm](docs/fused_norm/README.md) |
@@ -177,7 +184,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 python -m pytest -q
 ```
 
-共 8096 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
+共 8464 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
 
 ## 目录结构
 

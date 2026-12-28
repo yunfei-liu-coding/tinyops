@@ -7,7 +7,16 @@ from .apply_rope import apply_rope
 from .attention_decode import attention_decode
 from .attention_gdn import attention_gdn
 from .attention_prefill import attention_prefill
-from .awq import awq_dequantize, pack_int4, quantize_awq_weight, unpack_int4
+from .awq import (
+    awq_dequantize,
+    awq_gemv_cpu,
+    awq_moe_cpu,
+    awq_moe_cpu_assign,
+    awq_moe_hybrid_cpu,
+    pack_int4,
+    quantize_awq_weight,
+    unpack_int4,
+)
 from .bilinear_pos_embed import bilinear_pos_embed
 from .causal_conv import causal_conv, causal_conv_decode
 from .cu_seqlens_from_grid import cu_seqlens_from_grid
@@ -28,6 +37,7 @@ from .fused_norm import (
     gated_residual_rmsnorm,
     rmsnorm_sigmoid_gate,
 )
+from .fused_qk_rope_kv import fused_qk_norm_rope_append_paged_kv_cache
 from .fused_qwen4 import (
     fused_hc_mix,
     fused_qk_gemma_rmsnorm_rope_gate,
@@ -113,6 +123,8 @@ from .sampling import (
     top_k_renorm_probs,
     top_p_renorm_probs,
 )
+from .fused_qk_rope_cache import fused_qk_rope_reshape_and_cache
+from .rope_kvcache import apply_rope_inplace_with_kvcache
 from .rmsnorm import rmsnorm
 from .rmsnorm_silu_mul import rmsnorm_silu_mul
 from .rmsnorm_silu_mul_quant import rmsnorm_silu_mul_quant
@@ -133,6 +145,10 @@ __all__ = [
     "attention_gdn",
     "attention_prefill",
     "awq_dequantize",
+    "awq_gemv_cpu",
+    "awq_moe_cpu",
+    "awq_moe_cpu_assign",
+    "awq_moe_hybrid_cpu",
     "bilinear_pos_embed",
     "causal_conv",
     "causal_conv_decode",
@@ -147,6 +163,7 @@ __all__ = [
     "fused_hc_head",
     "fused_add_rmsnorm",
     "fused_qk_norm_rope",
+    "fused_qk_norm_rope_append_paged_kv_cache",
     "fused_rmsnorm_silu",
     "rmsnorm_sigmoid_gate",
     "gated_residual_rmsnorm",
@@ -236,6 +253,8 @@ __all__ = [
     "sampling_from_logits",
     "row_logsumexp",
     "chain_speculative_sampling",
+    "apply_rope_inplace_with_kvcache",
+    "fused_qk_rope_reshape_and_cache",
     "rmsnorm",
     "rmsnorm_silu_mul",
     "rmsnorm_silu_mul_quant",

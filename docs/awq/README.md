@@ -112,3 +112,30 @@ vals = tinyops.unpack_int4(packed)  # (4096, 4096) int8 in [0, 15]
 x = torch.randn(64, 4096, dtype=torch.bfloat16, device="cuda")
 x_q, x_scale = tinyops.quantize_per_token_group_int8(x, 128)  # int8 (64, 4096), fp32 (64, 32)
 ```
+
+## CPU / CPU+GPU 混合 MoE 算子
+
+用于把 MoE 路由专家的冷门专家放在宿主机 CPU 上计算（权重为转置 AWQ 布局 `(N // 8, K)` int32 + per-channel
+fp32 scales；CPU 路径复刻 GPU W4A8 语义：per-token int8 激活量化、bf16 舍入、per-token int8 SwiGLU 量化）：
+
+```python
+# 单专家 CPU GEMV：返回与 x 相同 dtype
+y = tinyops.awq_gemv_cpu(x, qweight_t, scales)
+
+# 一批 (token, expert) assignment 的 per-assignment 输出（float32 (A, hidden)）
+assign = tinyops.awq_moe_cpu_assign(
+    x, gu_qweight_t, gu_scales, dn_qweight_t, dn_scales, token_ids, expert_ids
+)
+# 加权归约到 (T, hidden)，返回与 x 相同 dtype
+out = tinyops.awq_moe_cpu(
+    x, gu_qweight_t, gu_scales, dn_qweight_t, dn_scales, token_ids, expert_ids, weights
+)
+
+# CPU+GPU 混合：hot_assign (T, top_k, hidden) 为 GPU 热点专家结果，
+# slot_of_id >= 0 的专家直接取 hot_assign，< 0 的冷专家在 CPU 计算；
+# 按 k = 0..top_k-1 顺序 fp32 加权归约并原地累加 hit_counts
+out = tinyops.awq_moe_hybrid_cpu(
+    hot_assign, x, gu_qweight_t, gu_scales, dn_qweight_t, dn_scales,
+    expert_ids, weights, slot_of_id, hit_counts,
+)
+```

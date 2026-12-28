@@ -994,6 +994,65 @@ def _case_fused_qk_norm_rope(device):
     return run
 
 
+def _case_fused_qk_norm_rope_append_paged_kv_cache(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(4, 2, 32, device=device, dtype=torch.bfloat16)
+        k = torch.randn(4, 1, 32, device=device, dtype=torch.bfloat16)
+        v = torch.randn(4, 1, 32, device=device, dtype=torch.bfloat16)
+        qw = torch.randn(32, device=device, dtype=torch.bfloat16)
+        kw = torch.randn(32, device=device, dtype=torch.bfloat16)
+        cs = torch.randn(16, 32, device=device)
+        pos = torch.tensor([0, 1, 0, 1], device=device, dtype=torch.int32)
+        b = torch.tensor([0, 0, 1, 1], device=device, dtype=torch.int32)
+        k_cache = torch.zeros(4, 4, 1, 32, device=device, dtype=torch.bfloat16)
+        v_cache = torch.zeros(4, 4, 1, 32, device=device, dtype=torch.bfloat16)
+        ki = torch.tensor([1, 3], device=device, dtype=torch.int32)
+        kp = torch.tensor([0, 1, 2], device=device, dtype=torch.int32)
+        kl = torch.tensor([2, 2], device=device, dtype=torch.int32)
+        q_out = tinyops.fused_qk_norm_rope_append_paged_kv_cache(
+            q, k, v, qw, kw, cs, pos, b, k_cache, v_cache, ki, kp, kl, stream=stream
+        )
+        return q_out, k_cache, v_cache
+    return run
+
+
+def _case_fused_qk_rope_reshape_and_cache(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(4, 2, 32, device=device, dtype=torch.bfloat16)
+        k = torch.randn(4, 1, 32, device=device, dtype=torch.bfloat16)
+        v = torch.randn(4, 1, 32, device=device, dtype=torch.bfloat16)
+        cs = torch.randn(16, 32, device=device)
+        slot = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int64)
+        pos = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int64)
+        k_cache = torch.zeros(4, 4, 1, 32, device=device, dtype=torch.bfloat16)
+        v_cache = torch.zeros(4, 4, 1, 32, device=device, dtype=torch.bfloat16)
+        q_out, k_out = tinyops.fused_qk_rope_reshape_and_cache(
+            q, k, v, k_cache, v_cache, slot, pos, cs, stream=stream
+        )
+        return q_out, k_out, k_cache, v_cache
+    return run
+
+
+def _case_apply_rope_inplace_with_kvcache(device):
+    def run(stream):
+        torch.manual_seed(0)
+        q = torch.randn(4, 2, 32, device=device, dtype=torch.bfloat16)
+        k = torch.randn(4, 1, 32, device=device, dtype=torch.bfloat16)
+        v = torch.randn(4, 1, 32, device=device, dtype=torch.bfloat16)
+        cs = torch.randn(16, 32, device=device)
+        pos = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int64)
+        loc = torch.tensor([3, 1, 0, 2], device=device, dtype=torch.int64)
+        k_cache = torch.zeros(8, 32, device=device, dtype=torch.bfloat16)
+        v_cache = torch.zeros(8, 32, device=device, dtype=torch.bfloat16)
+        tinyops.apply_rope_inplace_with_kvcache(
+            q, k, v, k_cache, v_cache, cs, pos, loc, stream=stream
+        )
+        return q, k, k_cache, v_cache
+    return run
+
+
 def _case_fused_rmsnorm_silu(device):
     def run(stream):
         torch.manual_seed(0)
@@ -1282,6 +1341,10 @@ CASES = {
     "rmsnorm_sigmoid_gate": _case_rmsnorm_sigmoid_gate,
     "gated_residual_rmsnorm": _case_gated_residual_rmsnorm,
     "fused_qk_norm_rope": _case_fused_qk_norm_rope,
+    "fused_qk_norm_rope_append_paged_kv_cache":
+        _case_fused_qk_norm_rope_append_paged_kv_cache,
+    "apply_rope_inplace_with_kvcache": _case_apply_rope_inplace_with_kvcache,
+    "fused_qk_rope_reshape_and_cache": _case_fused_qk_rope_reshape_and_cache,
     "softmax": _case_softmax,
     "log_softmax": _case_log_softmax,
     "argmax": _case_argmax,

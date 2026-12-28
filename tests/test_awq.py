@@ -498,3 +498,152 @@ def test_awq_non_default_stream(dtype):
     q_ref, s_ref = _ref_quantize_group(x, 64)
     torch.testing.assert_close(q, q_ref, rtol=0, atol=0)
     torch.testing.assert_close(s, s_ref, rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# CPU AWQ GEMV / fused MoE kernels (hybrid CPU+GPU MoE)
+# ---------------------------------------------------------------------------
+def _pack_host_awq(q: torch.Tensor) -> torch.Tensor:
+    """Pack int4 q (N, K) as the transposed host layout (N/8, K) int32."""
+    n, k = q.shape
+    assert n % 8 == 0
+    qg = q.reshape(n // 8, 8, k).to(torch.int64)
+    packed = torch.zeros(n // 8, k, dtype=torch.int64)
+    for c in range(8):
+        packed |= (qg[:, c, :] & 0xF) << (4 * AWQ_ORDER[c])
+    return packed.to(torch.int32).contiguous()
+
+
+def _ref_cpu_moe_expert(
+    x_row: torch.Tensor, gu_w, gu_s, dn_w, dn_s, dtype: torch.dtype
+) -> torch.Tensor:
+    """Reference W4A8 expert matching the GPU/CPU pipeline for ``dtype``."""
+    xf = x_row.float()
+    s = xf.abs().amax() / 127.0
+    xq = torch.round(xf / s).clamp(-127, 127) if s > 0 else torch.zeros_like(xf)
+    gu = ((xq @ ((gu_w - 8).float() * gu_s[:, None]).t()) * s).to(dtype).float()
+    inter = gu.shape[-1] // 2
+    g = gu[:inter].to(dtype).float()
+    u = gu[inter:].to(dtype).float()
+    act = (torch.nn.functional.silu(g).to(dtype).float() * u).to(dtype).float()
+    am = act.abs().amax()
+    sa = am / 127.0
+    aq = torch.round(act / sa).clamp(-127, 127) if sa > 0 else torch.zeros_like(act)
+    dn = ((aq @ ((dn_w - 8).float() * dn_s[:, None]).t()) * sa).to(dtype).float()
+    return dn
+
+
+def _make_cpu_moe_weights(seed: int, experts: int, hidden: int, inter: int):
+    gen = torch.Generator().manual_seed(seed)
+    gu_q = torch.randint(0, 16, (experts, 2 * inter, hidden), generator=gen)
+    dn_q = torch.randint(0, 16, (experts, hidden, inter), generator=gen)
+    gu_s = torch.rand(experts, 2 * inter, generator=gen) * 0.02
+    dn_s = torch.rand(experts, hidden, generator=gen) * 0.02
+    gu_qw = torch.stack([_pack_host_awq(gu_q[e]) for e in range(experts)]).contiguous()
+    dn_qw = torch.stack([_pack_host_awq(dn_q[e]) for e in range(experts)]).contiguous()
+    return gu_qw, gu_s.contiguous(), dn_qw, dn_s.contiguous(), gu_q, dn_q
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_awq_gemv_cpu(dtype):
+    torch.manual_seed(6)
+    n, k, m = 24, 32, 3
+    q = torch.randint(0, 16, (n, k))
+    scales = torch.rand(n, dtype=torch.float32) * 0.05
+    qweight_t = _pack_host_awq(q)
+    x = (torch.randn(m, k, dtype=torch.float32) * 1.5).to(dtype)
+    out = tinyops.awq_gemv_cpu(x, qweight_t, scales)
+    ref = x.float() @ ((q - 8).float() * scales[:, None]).t()
+    assert out.shape == (m, n) and out.dtype == dtype
+    tol = {
+        torch.float32: {"rtol": 1e-4, "atol": 1e-4},
+        torch.float16: {"rtol": 2e-3, "atol": 2e-3},
+        torch.bfloat16: {"rtol": 2e-2, "atol": 2e-2},
+    }[dtype]
+    torch.testing.assert_close(out.float(), ref, **tol)
+    # Invalid dtype / shape checks.
+    with pytest.raises(RuntimeError, match="qweight_t must be int32"):
+        tinyops.awq_gemv_cpu(x, qweight_t.to(torch.int64), scales)
+    with pytest.raises(RuntimeError, match="scales length"):
+        tinyops.awq_gemv_cpu(x, qweight_t, scales[: n // 2])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
+def test_awq_moe_cpu_and_hybrid(dtype):
+    torch.manual_seed(7)
+    e_count, hidden, inter = 4, 32, 16
+    gu_qw, gu_s, dn_qw, dn_s, gu_q, dn_q = _make_cpu_moe_weights(11, e_count, hidden, inter)
+    t_count, top_k = 2, 2
+    x = (torch.randn(t_count, hidden, dtype=torch.float32) * 1.5).to(dtype)
+    expert_ids = torch.tensor([[0, 2], [1, 3]], dtype=torch.int64)
+    weights = torch.tensor([[0.6, 0.4], [0.5, 0.5]], dtype=torch.float32)
+
+    # awq_moe_cpu_assign returns per-assignment outputs.
+    tok_idx = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+    exp_flat = expert_ids.reshape(-1).contiguous()
+    w_flat = weights.reshape(-1).contiguous()
+    assign = tinyops.awq_moe_cpu_assign(x, gu_qw, gu_s, dn_qw, dn_s, tok_idx, exp_flat)
+    assert assign.shape == (t_count * top_k, hidden) and assign.dtype == torch.float32
+    ref_rows = []
+    for t in range(t_count):
+        for k in range(top_k):
+            e = int(expert_ids[t, k])
+            ref_rows.append(_ref_cpu_moe_expert(x[t], gu_q[e], gu_s[e], dn_q[e], dn_s[e], dtype))
+    ref_assign = torch.stack(ref_rows)
+    if dtype == torch.bfloat16:
+        torch.testing.assert_close(assign, ref_assign, rtol=3e-2, atol=2e-2)
+    else:
+        torch.testing.assert_close(assign, ref_assign, rtol=1e-4, atol=1e-4)
+
+    # awq_moe_cpu equals the weighted scatter sum of awq_moe_cpu_assign.
+    out = tinyops.awq_moe_cpu(x, gu_qw, gu_s, dn_qw, dn_s, tok_idx, exp_flat, w_flat)
+    expected = torch.zeros(t_count, hidden, dtype=torch.float32)
+    for a in range(t_count * top_k):
+        expected[tok_idx[a]] += w_flat[a] * assign[a]
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
+
+    # Hybrid reduction: mixed hot/cold, all-hot and all-cold cases.
+    hot_assign = torch.randn(t_count, top_k, hidden, dtype=torch.float32)
+    for slot_map in (
+        torch.tensor([0, 1, -1, -1], dtype=torch.int32),
+        torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        torch.tensor([-1, -1, -1, -1], dtype=torch.int32),
+    ):
+        hit_counts = torch.zeros(e_count, dtype=torch.int64)
+        hyb = tinyops.awq_moe_hybrid_cpu(
+            hot_assign, x, gu_qw, gu_s, dn_qw, dn_s, expert_ids, weights, slot_map, hit_counts
+        )
+        assert hyb.shape == (t_count, hidden) and hyb.dtype == dtype
+        assert hit_counts.tolist() == [1, 1, 1, 1]
+        ref = torch.zeros(t_count, hidden, dtype=torch.float32)
+        for t in range(t_count):
+            for k in range(top_k):
+                e = int(expert_ids[t, k])
+                val = hot_assign[t, k] if slot_map[e] >= 0 else ref_assign[t * top_k + k]
+                ref[t] += weights[t, k] * val
+        tol = {"rtol": 3e-2, "atol": 2e-2} if dtype == torch.bfloat16 else {"rtol": 1e-4, "atol": 1e-4}
+        torch.testing.assert_close(hyb.float(), ref.to(dtype).float(), **tol)
+        # The op itself is deterministic in its own reduction order.
+        hit_counts.zero_()
+        hyb2 = tinyops.awq_moe_hybrid_cpu(
+            hot_assign, x, gu_qw, gu_s, dn_qw, dn_s, expert_ids, weights, slot_map, hit_counts
+        )
+        torch.testing.assert_close(hyb2, hyb, rtol=0, atol=0)
+
+    # Validation errors.
+    with pytest.raises(RuntimeError, match="slot_of_id must be a contiguous int32"):
+        tinyops.awq_moe_hybrid_cpu(
+            hot_assign, x, gu_qw, gu_s, dn_qw, dn_s, expert_ids, weights,
+            torch.tensor([0, 1, -1, -1], dtype=torch.int64), torch.zeros(e_count, dtype=torch.int64),
+        )
+    with pytest.raises(RuntimeError, match="hit_counts must be a contiguous int64"):
+        tinyops.awq_moe_hybrid_cpu(
+            hot_assign, x, gu_qw, gu_s, dn_qw, dn_s, expert_ids, weights,
+            torch.tensor([0, 1, -1, -1], dtype=torch.int32), torch.zeros(e_count, dtype=torch.int32),
+        )
+    with pytest.raises(RuntimeError, match="expert id out of range"):
+        tinyops.awq_moe_hybrid_cpu(
+            hot_assign, x, gu_qw, gu_s, dn_qw, dn_s,
+            torch.tensor([[0, 4], [1, 3]], dtype=torch.int64), weights,
+            torch.tensor([0, 1, -1, -1], dtype=torch.int32), torch.zeros(e_count, dtype=torch.int64),
+        )

@@ -36,11 +36,9 @@ constexpr int kQuantThreads = 256;
 // ---------------------------------------------------------------------------
 template <typename scalar_t>
 __host__ __device__ __forceinline__ float SiluMulQuantValue(float gate, float up) {
-  // Match silu_and_mul's rounding boundary: activated gate is rounded back to
-  // the input dtype before multiplying by up, and the product is rounded to the
-  // input dtype again (equivalent to quantizing silu_and_mul(gate, up)).
-  const float activated = static_cast<float>(static_cast<scalar_t>(SiluFloat(gate)));
-  return static_cast<float>(static_cast<scalar_t>(activated * up));
+  // Deterministic SiLU keeps the GPU activation bitwise identical to the CPU
+  // expert path (see SiluMulQuantValueDet in tinyops/activation.h).
+  return SiluMulQuantValueDet<scalar_t>(gate, up);
 }
 
 template <int kThreads>

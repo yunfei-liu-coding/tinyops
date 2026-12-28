@@ -163,6 +163,19 @@ TORCH_LIBRARY(tinyops, m) {
         "-> (Tensor, Tensor, Tensor)");
   // Dequantize AWQ int4 weights: out[k, n] = (q - zp) * scale
   m.def("awq_dequantize(Tensor qweight, Tensor scales, Tensor qzeros) -> Tensor");
+  // CPU W4A8 AWQ GEMV over transposed host weights: y[m, n] = scale[n] * sum_k x[m, k] * (q[n, k] - 8)
+  m.def("awq_gemv_cpu(Tensor x, Tensor qweight_t, Tensor scales) -> Tensor");
+  // Fused CPU MoE expert: gate_up -> silu*mul -> down -> weighted scatter-add
+  m.def("awq_moe_cpu(Tensor x, Tensor gate_up_qweight_t, Tensor gate_up_scales, "
+        "Tensor down_qweight_t, Tensor down_scales, Tensor token_ids, Tensor expert_ids, "
+        "Tensor weights) -> Tensor");
+  // Per-assignment CPU MoE expert outputs: (A, hidden) float32
+  m.def("awq_moe_cpu_assign(Tensor x, Tensor gate_up_qweight_t, Tensor gate_up_scales, "
+        "Tensor down_qweight_t, Tensor down_scales, Tensor token_ids, Tensor expert_ids) -> Tensor");
+  // Fused hybrid CPU+GPU MoE reduction (hot GPU outputs + cold CPU experts)
+  m.def("awq_moe_hybrid_cpu(Tensor hot_assign, Tensor x, Tensor gate_up_qweight_t, "
+        "Tensor gate_up_scales, Tensor down_qweight_t, Tensor down_scales, Tensor expert_ids, "
+        "Tensor weights, Tensor slot_of_id, Tensor hit_counts) -> Tensor");
   // Symmetric per-token per-group int8 quantization: returns (q int8, scale fp32)
   m.def("quantize_per_token_group_int8(Tensor x, int group_size=128) -> (Tensor, Tensor)");
   // W4A16 AWQ linear: y = x @ dequant(qweight, scales, qzeros)^T + bias
@@ -218,6 +231,18 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("fused_qk_norm_rope(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, "
         "Tensor cos_sin_cache, Tensor positions, float eps=1e-6, bool is_neox_style=True, "
         "int rotary_dim=0) -> (Tensor, Tensor)");
+  m.def("fused_qk_norm_rope_append_paged_kv_cache(Tensor q, Tensor k, Tensor v, "
+        "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, Tensor positions, "
+        "Tensor batch_indices, Tensor k_cache, Tensor v_cache, Tensor kv_indices, "
+        "Tensor kv_indptr, Tensor kv_last_page_len, float eps=1e-6, "
+        "bool is_neox_style=True, int rotary_dim=0, int kv_layout=0) -> Tensor");
+  m.def("apply_rope_inplace_with_kvcache(Tensor q, Tensor k, Tensor v, "
+        "Tensor k_cache, Tensor v_cache, Tensor cos_sin_cache, Tensor positions, "
+        "Tensor out_loc, bool is_neox=True, int rope_dim=0) -> ()");
+  m.def("fused_qk_rope_reshape_and_cache(Tensor q, Tensor k, Tensor v, "
+        "Tensor key_cache, Tensor value_cache, Tensor slot_mapping, Tensor positions, "
+        "Tensor cos_sin, float k_scale=1.0, float v_scale=1.0, bool is_neox=True, "
+        "bool flash_layout=True, int rotary_dim=0, Tensor? offs=None) -> (Tensor, Tensor)");
   m.def("fused_rmsnorm_silu(Tensor x, Tensor weight, float eps=1e-6) -> Tensor");
   m.def("rmsnorm_sigmoid_gate(Tensor x, Tensor gate, float eps=1e-5) -> Tensor");
   m.def("gated_residual_rmsnorm(Tensor branch, Tensor residual, Tensor? weight, Tensor alpha, "
@@ -376,6 +401,10 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("unpack_int4", &tinyops::UnpackInt4);
   m.impl("quantize_awq_weight", &tinyops::QuantizeAwqWeight);
   m.impl("awq_dequantize", &tinyops::AwqDequantize);
+  m.impl("awq_gemv_cpu", &tinyops::AwqGemvCpu);
+  m.impl("awq_moe_cpu", &tinyops::AwqMoeCpu);
+  m.impl("awq_moe_cpu_assign", &tinyops::AwqMoeCpuAssign);
+  m.impl("awq_moe_hybrid_cpu", &tinyops::AwqMoeHybridCpu);
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);
@@ -395,6 +424,10 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("fused_experts", &tinyops::FusedExperts);
   m.impl("fused_add_rmsnorm", &tinyops::FusedAddRmsnorm);
   m.impl("fused_qk_norm_rope", &tinyops::FusedQkNormRope);
+  m.impl("fused_qk_norm_rope_append_paged_kv_cache",
+         &tinyops::FusedQkNormRopeAppendPagedKvCache);
+  m.impl("apply_rope_inplace_with_kvcache", &tinyops::ApplyRopeInplaceWithKvcache);
+  m.impl("fused_qk_rope_reshape_and_cache", &tinyops::FusedQkRopeReshapeAndCache);
   m.impl("fused_rmsnorm_silu", &tinyops::FusedRmsnormSilu);
   m.impl("rmsnorm_sigmoid_gate", &tinyops::RmsnormSigmoidGate);
   m.impl("gated_residual_rmsnorm", &tinyops::GatedResidualRmsnorm);
@@ -502,6 +535,10 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("unpack_int4", &tinyops::UnpackInt4);
   m.impl("quantize_awq_weight", &tinyops::QuantizeAwqWeight);
   m.impl("awq_dequantize", &tinyops::AwqDequantize);
+  m.impl("awq_gemv_cpu", &tinyops::AwqGemvCpu);
+  m.impl("awq_moe_cpu", &tinyops::AwqMoeCpu);
+  m.impl("awq_moe_cpu_assign", &tinyops::AwqMoeCpuAssign);
+  m.impl("awq_moe_hybrid_cpu", &tinyops::AwqMoeHybridCpu);
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);
@@ -521,6 +558,10 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("fused_experts", &tinyops::FusedExperts);
   m.impl("fused_add_rmsnorm", &tinyops::FusedAddRmsnorm);
   m.impl("fused_qk_norm_rope", &tinyops::FusedQkNormRope);
+  m.impl("fused_qk_norm_rope_append_paged_kv_cache",
+         &tinyops::FusedQkNormRopeAppendPagedKvCache);
+  m.impl("apply_rope_inplace_with_kvcache", &tinyops::ApplyRopeInplaceWithKvcache);
+  m.impl("fused_qk_rope_reshape_and_cache", &tinyops::FusedQkRopeReshapeAndCache);
   m.impl("fused_rmsnorm_silu", &tinyops::FusedRmsnormSilu);
   m.impl("rmsnorm_sigmoid_gate", &tinyops::RmsnormSigmoidGate);
   m.impl("gated_residual_rmsnorm", &tinyops::GatedResidualRmsnorm);

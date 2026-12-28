@@ -6,6 +6,8 @@
 #define TINYOPS_ACTIVATION_H_
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace tinyops {
@@ -65,6 +67,88 @@ __host__ __device__ __forceinline__ float RoundToDtype(float x) {
   } else {
     return static_cast<float>(static_cast<scalar_t>(x));
   }
+}
+
+// ---------------------------------------------------------------------------
+// Bitwise-reproducible exp / SiLU (identical results on host and device)
+// ---------------------------------------------------------------------------
+// The CPU expert path and the GPU W4A8 path must produce the exact same bf16
+// activations so mixed CPU+GPU MoE matches an all-CPU / all-GPU run. CUDA's
+// __expf approximation cannot be reproduced bitwise on the host, so both sides
+// use this small polynomial instead. All operations are explicitly rounded
+// (no compiler contraction) to keep host and device results identical.
+
+__host__ __device__ __forceinline__ float DetMulRN(float a, float b) {
+#ifdef __CUDA_ARCH__
+  return __fmul_rn(a, b);
+#else
+  return a * b;
+#endif
+}
+
+__host__ __device__ __forceinline__ float DetAddRN(float a, float b) {
+#ifdef __CUDA_ARCH__
+  return __fadd_rn(a, b);
+#else
+  return a + b;
+#endif
+}
+
+__host__ __device__ __forceinline__ float DetDivRN(float a, float b) {
+#ifdef __CUDA_ARCH__
+  return __fdiv_rn(a, b);
+#else
+  return a / b;
+#endif
+}
+
+__host__ __device__ __forceinline__ float DetBitsToFloat(uint32_t bits) {
+#ifdef __CUDA_ARCH__
+  return __uint_as_float(bits);
+#else
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+#endif
+}
+
+/*! Deterministic exp(x) (host and device bitwise identical), ~1e-7 relative. */
+__host__ __device__ __forceinline__ float DetExp(float x) {
+  if (x > 88.722839f) {
+    return DetBitsToFloat(0x7f800000u);  // +inf, matches exp overflow
+  }
+  if (x < -87.0f) {
+    return 0.0f;
+  }
+  constexpr float kLog2e = 1.4426950408889634f;
+  constexpr float kLn2Hi = 0.693145751953125f;
+  constexpr float kLn2Lo = 1.428606765330187e-6f;
+  const float t = DetMulRN(x, kLog2e);
+  const int n = static_cast<int>(t >= 0.0f ? DetAddRN(t, 0.5f) : DetAddRN(t, -0.5f));
+  const float nf = static_cast<float>(n);
+  float r = fmaf(nf, -kLn2Hi, x);
+  r = fmaf(nf, -kLn2Lo, r);
+  float p = 1.0f / 720.0f;
+  p = fmaf(p, r, 1.0f / 120.0f);
+  p = fmaf(p, r, 1.0f / 24.0f);
+  p = fmaf(p, r, 1.0f / 6.0f);
+  p = fmaf(p, r, 0.5f);
+  p = fmaf(p, r, 1.0f);
+  p = fmaf(p, r, 1.0f);
+  const uint32_t bits = static_cast<uint32_t>(n + 127) << 23;
+  return DetMulRN(p, DetBitsToFloat(bits));
+}
+
+/*! Deterministic SiLU: x / (1 + exp(-x)). */
+__host__ __device__ __forceinline__ float DetSilu(float x) {
+  return DetDivRN(x, DetAddRN(1.0f, DetExp(-x)));
+}
+
+/*! Fused SwiGLU rounding/quantization value with deterministic SiLU. */
+template <typename scalar_t>
+__host__ __device__ __forceinline__ float SiluMulQuantValueDet(float gate, float up) {
+  const float activated = RoundToDtype<scalar_t>(DetSilu(gate));
+  return RoundToDtype<scalar_t>(DetMulRN(activated, up));
 }
 
 }  // namespace tinyops

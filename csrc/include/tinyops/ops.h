@@ -900,6 +900,82 @@ torch::Tensor AwqDequantize(const torch::Tensor& qweight, const torch::Tensor& s
                             const torch::Tensor& qzeros);
 
 /*!
+ * \brief CPU W4A8 AWQ GEMV over a transposed host-resident weight.
+ *
+ * Weight layout: qweight_t is int32 (N/8, K) contiguous, the transpose of the
+ * GPU AWQ layout (K, N/8), with AWQ nibble order and fixed zero point 8. For
+ * every output channel n and token m:
+ *   y[m, n] = scales[n] * sum_k x[m, k] * (q[n, k] - 8)
+ * \param x Contiguous 2-D (M, K) tensor on CPU (float32 / float16 / bfloat16).
+ * \param qweight_t Contiguous int32 (N/8, K) tensor on CPU.
+ * \param scales Contiguous float32 (N,) tensor on CPU.
+ * \return A newly allocated (M, N) tensor with x's dtype.
+ */
+torch::Tensor AwqGemvCpu(const torch::Tensor& x, const torch::Tensor& qweight_t,
+                         const torch::Tensor& scales);
+
+/*!
+ * \brief Fused CPU MoE expert over host-resident transposed AWQ weights.
+ *
+ * For each assignment ``a`` (``token_ids[a]``, ``expert_ids[a]``,
+ * ``weights[a]``) computes the SwiGLU expert
+ * ``down(silu(gate(x)) * up(x))`` in fp32 and accumulates
+ * ``weights[a] * expert_out`` into ``out[token_ids[a]]``.
+ * \param x Contiguous CPU (T, hidden) activation (float32 / float16 / bfloat16).
+ * \param gate_up_qweight_t Contiguous int32 (E, 2*I/8, hidden) transposed AWQ weights.
+ * \param gate_up_scales Contiguous float32 (E, 2*I) per-channel scales.
+ * \param down_qweight_t Contiguous int32 (E, hidden/8, I) transposed AWQ weights.
+ * \param down_scales Contiguous float32 (E, hidden) per-channel scales.
+ * \param token_ids Contiguous 1-D int32/int64 assignment token indices.
+ * \param expert_ids Contiguous 1-D int32/int64 assignment expert indices.
+ * \param weights Contiguous float32 (A,) routing weights.
+ * \return A newly allocated float32 (T, hidden) tensor.
+ */
+torch::Tensor AwqMoeCpu(const torch::Tensor& x, const torch::Tensor& gate_up_qweight_t,
+                        const torch::Tensor& gate_up_scales, const torch::Tensor& down_qweight_t,
+                        const torch::Tensor& down_scales, const torch::Tensor& token_ids,
+                        const torch::Tensor& expert_ids, const torch::Tensor& weights);
+
+/*!
+ * \brief Per-assignment CPU MoE expert outputs over host-resident AWQ weights.
+ *
+ * Like :func:`AwqMoeCpu` but returns the routed expert output of every
+ * assignment separately instead of scattering the weighted sum into tokens:
+ *   out[a, :] = round_to_x_dtype(down(silu(gate(x[token_ids[a]])) * up(...)))
+ * \return A newly allocated float32 (A, hidden) tensor holding x-dtype-rounded
+ *         expert outputs.
+ */
+torch::Tensor AwqMoeCpuAssign(const torch::Tensor& x, const torch::Tensor& gate_up_qweight_t,
+                              const torch::Tensor& gate_up_scales,
+                              const torch::Tensor& down_qweight_t,
+                              const torch::Tensor& down_scales, const torch::Tensor& token_ids,
+                              const torch::Tensor& expert_ids);
+
+/*!
+ * \brief Fused CPU reduction for hybrid CPU+GPU MoE.
+ *
+ * Combines precomputed GPU hot-expert outputs with CPU cold-expert outputs and
+ * reduces the weighted top-k terms in slot order, returning a tensor in the
+ * same dtype as ``x``.
+ *
+ * \param hot_assign float32 (T, top_k, hidden) rounded GPU outputs per assignment
+ * \param x input activations (T, hidden)
+ * \param gate_up_qweight_t / gate_up_scales host AWQ gate_up weights
+ * \param down_qweight_t / down_scales host AWQ down weights
+ * \param expert_ids (T, top_k) expert ids (hot or cold)
+ * \param weights (T, top_k) float32 routing weights
+ * \param slot_of_id (E,) int32 expert -> GPU slot (>=0 hot, <0 cold)
+ * \param hit_counts (E,) int64 routing histogram, updated in place
+ */
+torch::Tensor AwqMoeHybridCpu(const torch::Tensor& hot_assign, const torch::Tensor& x,
+                              const torch::Tensor& gate_up_qweight_t,
+                              const torch::Tensor& gate_up_scales,
+                              const torch::Tensor& down_qweight_t,
+                              const torch::Tensor& down_scales, const torch::Tensor& expert_ids,
+                              const torch::Tensor& weights, const torch::Tensor& slot_of_id,
+                              const torch::Tensor& hit_counts);
+
+/*!
  * \brief Symmetric per-token per-group int8 activation quantization (W4A8).
  *
  * For every row m and group g of G contiguous channels:
@@ -1571,6 +1647,66 @@ std::tuple<torch::Tensor, torch::Tensor> FusedQkNormRope(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& q_weight,
     const torch::Tensor& k_weight, const torch::Tensor& cos_sin_cache,
     const torch::Tensor& positions, double eps, bool is_neox_style, int64_t rotary_dim);
+
+/*!
+ * \brief Fused inplace RoPE + flat KV cache store (sglang
+ * apply_rope_inplace_with_kvcache semantics).
+ * Rotates the first rope_dim channels of every head of q (T, Hq, D) and k
+ * (T, Hk, D) in place with cos_sin_cache[positions[t]] (fp32
+ * (cap, rope_dim) laid out [cos(R/2) | sin(R/2)], NeoX rotate-half or GPT-J
+ * interleaved), then stores the rotated k and raw v (T, Hk, D) into the flat
+ * caches k_cache / v_cache (cache_size, Hk * D) at row out_loc[t].
+ * rope_dim == 0 defaults to D. q / k / k_cache / v_cache are updated in place.
+ */
+void ApplyRopeInplaceWithKvcache(const torch::Tensor& q, const torch::Tensor& k,
+                                 const torch::Tensor& v, const torch::Tensor& k_cache,
+                                 const torch::Tensor& v_cache, const torch::Tensor& cos_sin_cache,
+                                 const torch::Tensor& positions, const torch::Tensor& out_loc,
+                                 bool is_neox, int64_t rope_dim);
+
+/*!
+ * \brief Fused QK RoPE + reshape_and_cache store (sglang
+ * fused_qk_rope_reshape_and_cache semantics).
+ * Rotates the first rotary_dim channels of every head of q (T, Hq, D) and k
+ * (T, Hk, D) with cos_sin[positions[t] (+ offs[t])] (fp32 (cap, cols) where
+ * cols is rotary_dim for compact [cos(R/2) | sin(R/2)] or 2 * rotary_dim for
+ * full [cos(R) | sin(R)]), returns (q_out, k_out) and stores the rotated
+ * (optionally k_scale-divided) k and raw (optionally v_scale-divided) v into
+ * key_cache / value_cache at flat slot slot_mapping[t] (negative slots are
+ * skipped). flash_layout=true: 4-D NHD caches (num_blocks, block_size, Hk, D);
+ * flash_layout=false: 5-D key_cache (num_blocks, Hk, D / x, block_size, x) with
+ * value_cache 4-D (num_blocks, Hk, D, block_size) or 5-D shuffle
+ * (num_blocks, Hk, block_size / x, D, x). Cache dtype may match q or be
+ * float8_e4m3fn. rotary_dim == 0 defaults to D.
+ */
+std::tuple<torch::Tensor, torch::Tensor> FusedQkRopeReshapeAndCache(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& key_cache, const torch::Tensor& value_cache,
+    const torch::Tensor& slot_mapping, const torch::Tensor& positions,
+    const torch::Tensor& cos_sin, double k_scale, double v_scale, bool is_neox,
+    bool flash_layout, int64_t rotary_dim, const std::optional<torch::Tensor>& offs);
+
+/*!
+ * \brief Fused per-head QK RMSNorm + RoPE + paged KV cache append.
+ * Applies the same per-head RMSNorm + RoPE rounding semantics as
+ * fused_qk_norm_rope to q / k and writes rotated k plus raw v into a paged KV
+ * cache using flashinfer append_paged_kv_cache slot mapping (batch_indices /
+ * positions / kv_indices / kv_indptr; NHD layout 0, HND layout 1) in one launch.
+ * q: (T, Hq, D), k / v: (T, Hk, D), q_weight / k_weight: (D,),
+ * cos_sin_cache: fp32 (cap, rotary_dim) [cos(rot/2) | sin(rot/2)],
+ * positions / batch_indices: (T,) int32/int64, kv_indices: (total_pages,),
+ * kv_indptr: (B + 1,), kv_last_page_len: (B,), k_cache / v_cache: 4-D with
+ * q's dtype and last dim contiguous. rotary_dim == 0 defaults to D.
+ * \return q_out (T, Hq, D).
+ */
+torch::Tensor FusedQkNormRopeAppendPagedKvCache(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& q_weight, const torch::Tensor& k_weight,
+    const torch::Tensor& cos_sin_cache, const torch::Tensor& positions,
+    const torch::Tensor& batch_indices, const torch::Tensor& k_cache,
+    const torch::Tensor& v_cache, const torch::Tensor& kv_indices,
+    const torch::Tensor& kv_indptr, const torch::Tensor& kv_last_page_len, double eps,
+    bool is_neox_style, int64_t rotary_dim, int64_t kv_layout);
 
 /*!
  * \brief Fused RMSNorm + SiLU: y = cast_T(silu(x * rsqrt(mean(x^2)+eps) * weight)).

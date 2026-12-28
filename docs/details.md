@@ -486,7 +486,7 @@ TORCH_CUDA_ARCH_LIST="8.0;8.6;12.0" python -m pytest -q
 
 ## 测试用例分布
 
-当前共 8096 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 185 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 117 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + causal_conv dilation 118 + attention_gdn 107 + linear 169 + attention_prefill 500 + attention_decode 213 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + quantize 146 + silu_and_mul_quant 62 + linear_w8a8 82 + awq 140 + linear_w4a16 121 + linear_w4a8 87 + moe 296 + grouped_gemm_w8a8 96 + grouped_gemm_w4a8 116 + grouped_gemm_w4a16 118 + moe_fused_gate 63 + router_gemv 69 + moe_permute_quant 74 + fused_experts 68 + grouped_gemma_rmsnorm 91 + hc_mix 87 + hc_combine 163 + fused_hc_head 117 + qwen4_ngram_hash 97 + qwen4_gate 73 + ngram_embedding_gather 259 + short_conv 333 + qsa_indexer 75 + qsa_mqa 51 + sparse_gqa 71 + fp4_kv 33 + fp8_quant 69 + fused_qwen4 110 + fused_norm 110 + norm_quant 293 + sampling 213 + merge_state 106 + paged_kv_cache 128 + paged_kv_write 75 + stream 参数 116），覆盖：
+当前共 8464 个用例（silu 78 + rmsnorm 73 + gelu 78 + gelu_tanh 78 + gated_activation 185 + gated_residual 118 + silu_and_mul 79 + sigmoid_gate_mul 117 + layernorm 71 + gemma_rmsnorm 75 + rmsnorm_silu_mul 76 + l2_norm 70 + causal_conv 148 + causal_conv ragged/decode 266 + causal_conv dilation 118 + attention_gdn 107 + linear 169 + attention_prefill 500 + attention_decode 213 + adarmsnorm 67 + apply_rope 126 + embedding 132 + patch_embed 76 + bilinear_pos_embed 62 + masked_scatter 106 + deepstack_add 106 + mrope_cos_sin 58 + vision_rope_cos_sin 48 + pack_rows / unpad 62 + cu_seqlens_from_grid 21 + masked_embedding_lookup 91 + sinusoidal_time_embed 122 + flow_update 192 + quantize 146 + silu_and_mul_quant 62 + linear_w8a8 82 + awq 145 + linear_w4a16 121 + linear_w4a8 87 + moe 296 + grouped_gemm_w8a8 96 + grouped_gemm_w4a8 116 + grouped_gemm_w4a16 118 + moe_fused_gate 63 + router_gemv 69 + moe_permute_quant 74 + fused_experts 68 + grouped_gemma_rmsnorm 91 + hc_mix 87 + hc_combine 163 + fused_hc_head 117 + qwen4_ngram_hash 97 + qwen4_gate 73 + ngram_embedding_gather 259 + short_conv 333 + qsa_indexer 75 + qsa_mqa 51 + sparse_gqa 71 + fp4_kv 33 + fp8_quant 69 + fused_qwen4 110 + fused_norm 110 + fused_qk_rope_kv 108 + rope_kvcache 90 + fused_qk_rope_cache 162 + norm_quant 293 + sampling 213 + merge_state 106 + paged_kv_cache 128 + paged_kv_write 75 + stream 参数 119），覆盖：
 
 - 3 种 dtype（`ngram_embedding_gather` 另含 `float8_e4m3fn` 表与 pinned host / mmap offload 路径）× CPU / CUDA × 多种 shape（含标量、非对齐/尾部路径、大尺寸）
 - 极值/空张量/非法输入校验
@@ -570,6 +570,9 @@ tinyops/
 │   ├── fp8_quant/
 │   ├── fused_qwen4/
 │   ├── fused_norm/
+│   ├── fused_qk_rope_kv/
+│   ├── rope_kvcache/
+│   ├── fused_qk_rope_cache/
 │   ├── sampling/
 │   ├── merge_state/
 │   ├── paged_kv_cache/
@@ -603,6 +606,9 @@ tinyops/
     ├── fp8_quant/
     ├── fused_qwen4/
     ├── fused_norm/
+    ├── fused_qk_rope_kv/
+    ├── rope_kvcache/
+    ├── fused_qk_rope_cache/
     ├── sampling/
     ├── merge_state/
     ├── paged_kv_cache/
