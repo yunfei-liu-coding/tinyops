@@ -87,14 +87,13 @@ void HcCombineCpu(const scalar_t* block, const scalar_t* residual, const scalar_
 }
 
 // ---------------------------------------------------------------------------
-// CUDA: one block per row (grid-stride over rows). Phase 1 reduces the hc
-// gate dot products over K = hc * hs, phase 2 writes the combined residual
-// (and, for hc_combine_norm, accumulates the per-branch sum of squares of the
-// rounded values), phase 3 normalizes each branch. 128-bit vectorized when
-// hs is a multiple of the vector width and every pointer is 16-byte aligned;
-// otherwise scalar. Dynamic shared memory holds the gates, the per-branch
-// inverse RMS values, and (when it fits) a cache of the rounded combined row
-// so phase 3 does not re-read global memory.
+// CUDA: one block per (row, branch) pair so small batches still spread across
+// SMs. Each block computes its branch's gate dot product over K = hc * hs,
+// writes the combined branch (residual + gate * block) and, for
+// hc_combine_norm, applies GemmaRMSNorm to that branch. 128-bit vectorized
+// when hs is a multiple of the vector width and every pointer is 16-byte
+// aligned; otherwise scalar. Dynamic shared memory optionally caches the
+// rounded branch so the norm pass does not re-read global memory.
 // ---------------------------------------------------------------------------
 template <typename scalar_t, int kThreads, bool kFusedNorm>
 __global__ void HcCombineKernel(const scalar_t* __restrict__ block,
@@ -107,151 +106,120 @@ __global__ void HcCombineKernel(const scalar_t* __restrict__ block,
                                 bool use_cache) {
   using Traits = RowVecTraits<scalar_t>;
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  float* s_gate = reinterpret_cast<float*>(smem_raw);
-  float* s_inv = s_gate + hc;
-  const int64_t cache_offset = (2 * hc * static_cast<int64_t>(sizeof(float)) + 15) & ~int64_t{15};
-  scalar_t* s_cache = reinterpret_cast<scalar_t*>(smem_raw + cache_offset);
+  scalar_t* s_cache = reinterpret_cast<scalar_t*>(smem_raw);
   __shared__ float shared[kThreads / 32];
   const int tid = threadIdx.x;
   const int64_t K = hc * hs;
+  const int64_t m = blockIdx.x;
+  const int64_t c = blockIdx.y;
+  if (m >= rows || c >= hc) {
+    return;
+  }
+  const scalar_t* n = normed + m * K;
+  const scalar_t* w = inject + c * K;
+  const scalar_t* r = residual + m * K + c * hs;
+  const scalar_t* b = block + m * hs;
+  scalar_t* o = out + m * K + c * hs;
 
-  for (int64_t m = blockIdx.x; m < rows; m += gridDim.x) {
-    const scalar_t* n = normed + m * K;
-    const scalar_t* r = residual + m * K;
-    const scalar_t* b = block + m * hs;
-    scalar_t* o = out + m * K;
-
-    // ---- Phase 1: gates g[c] = 2 * sigmoid(dot(normed, inject[c]) / hc) ----
-    for (int64_t c = 0; c < hc; ++c) {
-      const scalar_t* w = inject + c * K;
-      float dot = 0.0f;
-      if (vectorized) {
-        const int64_t nvec = K / Traits::kElems;
-        const auto* nv = reinterpret_cast<const typename Traits::Raw*>(n);
-        const auto* wv = reinterpret_cast<const typename Traits::Raw*>(w);
-        for (int64_t i = tid; i < nvec; i += kThreads) {
-          float nf[Traits::kElems];
-          float wf[Traits::kElems];
-          Traits::Unpack(nv[i], nf);
-          Traits::Unpack(wv[i], wf);
+  // ---- Phase 1: gate g = 2 * sigmoid(dot(normed, inject[c]) / hc) ----
+  float dot = 0.0f;
+  if (vectorized) {
+    const int64_t nvec = K / Traits::kElems;
+    const auto* nv = reinterpret_cast<const typename Traits::Raw*>(n);
+    const auto* wv = reinterpret_cast<const typename Traits::Raw*>(w);
+    for (int64_t i = tid; i < nvec; i += kThreads) {
+      float nf[Traits::kElems];
+      float wf[Traits::kElems];
+      Traits::Unpack(nv[i], nf);
+      Traits::Unpack(wv[i], wf);
 #pragma unroll
-          for (int k = 0; k < Traits::kElems; ++k) {
-            dot += nf[k] * wf[k];
-          }
-        }
-      } else {
-        for (int64_t i = tid; i < K; i += kThreads) {
-          dot += static_cast<float>(n[i]) * static_cast<float>(w[i]);
-        }
-      }
-      const float total = BlockReduceSum<kThreads>(dot, shared);
-      if (tid == 0) {
-        s_gate[c] = 2.0f * SigmoidF(total * inv_hc);
+      for (int k = 0; k < Traits::kElems; ++k) {
+        dot += nf[k] * wf[k];
       }
     }
-    __syncthreads();
+  } else {
+    for (int64_t i = tid; i < K; i += kThreads) {
+      dot += static_cast<float>(n[i]) * static_cast<float>(w[i]);
+    }
+  }
+  const float total = BlockReduceSum<kThreads>(dot, shared);
+  const float gate = 2.0f * SigmoidF(total * inv_hc);
 
-    // ---- Phase 2: out = residual + gate * block ----
+  // ---- Phase 2: out = residual + gate * block (+ sum of squares) ----
+  float sum_sq = 0.0f;
+  if (vectorized) {
+    const int64_t nvec = hs / Traits::kElems;
+    const auto* bv = reinterpret_cast<const typename Traits::Raw*>(b);
+    const auto* rv = reinterpret_cast<const typename Traits::Raw*>(r);
+    auto* ov = reinterpret_cast<typename Traits::Raw*>(o);
+    for (int64_t i = tid; i < nvec; i += kThreads) {
+      float bf[Traits::kElems];
+      float rf[Traits::kElems];
+      float of[Traits::kElems];
+      Traits::Unpack(bv[i], bf);
+      Traits::Unpack(rv[i], rf);
+#pragma unroll
+      for (int k = 0; k < Traits::kElems; ++k) {
+        of[k] = rf[k] + gate * bf[k];
+      }
+      const typename Traits::Raw packed = Traits::Pack(of);
+      ov[i] = packed;
+      if constexpr (kFusedNorm) {
+        if (use_cache) {
+          reinterpret_cast<typename Traits::Raw*>(s_cache)[i] = packed;
+        }
+        float qf[Traits::kElems];
+        Traits::Unpack(packed, qf);
+#pragma unroll
+        for (int k = 0; k < Traits::kElems; ++k) {
+          sum_sq += qf[k] * qf[k];
+        }
+      }
+    }
+  } else {
+    for (int64_t i = tid; i < hs; i += kThreads) {
+      const scalar_t q = static_cast<scalar_t>(static_cast<float>(r[i]) +
+                                               gate * static_cast<float>(b[i]));
+      o[i] = q;
+      if constexpr (kFusedNorm) {
+        if (use_cache) {
+          s_cache[i] = q;
+        }
+        const float qf = static_cast<float>(q);
+        sum_sq += qf * qf;
+      }
+    }
+  }
+
+  // ---- Phase 3: GemmaRMSNorm of the rounded branch ----
+  if constexpr (kFusedNorm) {
+    const float sq = BlockReduceSum<kThreads>(sum_sq, shared);
+    const float inv_rms = rsqrtf(sq / static_cast<float>(hs) + eps);
     if (vectorized) {
       const int64_t nvec = hs / Traits::kElems;
-      const auto* bv = reinterpret_cast<const typename Traits::Raw*>(b);
-      for (int64_t c = 0; c < hc; ++c) {
-        const float g = s_gate[c];
-        const auto* rv = reinterpret_cast<const typename Traits::Raw*>(r + c * hs);
-        auto* ov = reinterpret_cast<typename Traits::Raw*>(o + c * hs);
-        float sum_sq = 0.0f;
-        for (int64_t i = tid; i < nvec; i += kThreads) {
-          float bf[Traits::kElems];
-          float rf[Traits::kElems];
-          float of[Traits::kElems];
-          Traits::Unpack(bv[i], bf);
-          Traits::Unpack(rv[i], rf);
+      const auto* wv = reinterpret_cast<const typename Traits::Raw*>(norm_weight + c * hs);
+      const auto* cv = reinterpret_cast<const typename Traits::Raw*>(s_cache);
+      const auto* ov = reinterpret_cast<const typename Traits::Raw*>(o);
+      auto* nv = reinterpret_cast<typename Traits::Raw*>(normalized + m * K + c * hs);
+      for (int64_t i = tid; i < nvec; i += kThreads) {
+        float vf[Traits::kElems];
+        float wf[Traits::kElems];
+        Traits::Unpack(use_cache ? cv[i] : ov[i], vf);
+        Traits::Unpack(wv[i], wf);
 #pragma unroll
-          for (int k = 0; k < Traits::kElems; ++k) {
-            of[k] = rf[k] + g * bf[k];
-          }
-          const typename Traits::Raw packed = Traits::Pack(of);
-          ov[i] = packed;
-          if constexpr (kFusedNorm) {
-            if (use_cache) {
-              reinterpret_cast<typename Traits::Raw*>(s_cache + c * hs)[i] = packed;
-            }
-            float qf[Traits::kElems];
-            Traits::Unpack(packed, qf);
-#pragma unroll
-            for (int k = 0; k < Traits::kElems; ++k) {
-              sum_sq += qf[k] * qf[k];
-            }
-          }
+        for (int k = 0; k < Traits::kElems; ++k) {
+          vf[k] = vf[k] * inv_rms * (1.0f + wf[k]);
         }
-        if constexpr (kFusedNorm) {
-          const float total = BlockReduceSum<kThreads>(sum_sq, shared);
-          if (tid == 0) {
-            s_inv[c] = rsqrtf(total / static_cast<float>(hs) + eps);
-          }
-        }
+        nv[i] = Traits::Pack(vf);
       }
     } else {
-      for (int64_t c = 0; c < hc; ++c) {
-        const float g = s_gate[c];
-        const scalar_t* rc = r + c * hs;
-        scalar_t* oc = o + c * hs;
-        float sum_sq = 0.0f;
-        for (int64_t i = tid; i < hs; i += kThreads) {
-          const scalar_t q = static_cast<scalar_t>(static_cast<float>(rc[i]) +
-                                                   g * static_cast<float>(b[i]));
-          oc[i] = q;
-          if constexpr (kFusedNorm) {
-            if (use_cache) {
-              s_cache[c * hs + i] = q;
-            }
-            const float qf = static_cast<float>(q);
-            sum_sq += qf * qf;
-          }
-        }
-        if constexpr (kFusedNorm) {
-          const float total = BlockReduceSum<kThreads>(sum_sq, shared);
-          if (tid == 0) {
-            s_inv[c] = rsqrtf(total / static_cast<float>(hs) + eps);
-          }
-        }
+      const scalar_t* src = use_cache ? s_cache : o;
+      for (int64_t i = tid; i < hs; i += kThreads) {
+        const float v = static_cast<float>(src[i]);
+        const float w = 1.0f + static_cast<float>(norm_weight[c * hs + i]);
+        normalized[m * K + c * hs + i] = static_cast<scalar_t>(v * inv_rms * w);
       }
     }
-
-    // ---- Phase 3: per-branch GemmaRMSNorm of the rounded combined residual ----
-    if constexpr (kFusedNorm) {
-      __syncthreads();
-      if (vectorized) {
-        const int64_t nvec = hs / Traits::kElems;
-        for (int64_t c = 0; c < hc; ++c) {
-          const float inv_rms = s_inv[c];
-          const auto* wv = reinterpret_cast<const typename Traits::Raw*>(norm_weight + c * hs);
-          const auto* ov = reinterpret_cast<const typename Traits::Raw*>(o + c * hs);
-          const auto* cv = reinterpret_cast<const typename Traits::Raw*>(s_cache + c * hs);
-          auto* nv = reinterpret_cast<typename Traits::Raw*>(normalized + m * K + c * hs);
-          for (int64_t i = tid; i < nvec; i += kThreads) {
-            float vf[Traits::kElems];
-            float wf[Traits::kElems];
-            Traits::Unpack(use_cache ? cv[i] : ov[i], vf);
-            Traits::Unpack(wv[i], wf);
-#pragma unroll
-            for (int k = 0; k < Traits::kElems; ++k) {
-              vf[k] = vf[k] * inv_rms * (1.0f + wf[k]);
-            }
-            nv[i] = Traits::Pack(vf);
-          }
-        }
-      } else {
-        const scalar_t* src = use_cache ? s_cache : o;
-        for (int64_t idx = tid; idx < K; idx += kThreads) {
-          const int64_t c = idx / hs;
-          const float v = static_cast<float>(src[idx]);
-          const float w = 1.0f + static_cast<float>(norm_weight[idx]);
-          normalized[m * K + idx] = static_cast<scalar_t>(v * s_inv[c] * w);
-        }
-      }
-    }
-    __syncthreads();
   }
 }
 
@@ -270,12 +238,11 @@ void LaunchHcCombineCuda(const scalar_t* block, const scalar_t* residual, const 
     const int64_t K = hc * hs;
     const int64_t work = vectorized ? K / kElems : K;
     const bool use_cache =
-        kFusedNorm && (K * static_cast<int64_t>(sizeof(scalar_t)) <= 44 * 1024);
+        kFusedNorm && (hs * static_cast<int64_t>(sizeof(scalar_t)) <= 44 * 1024);
     const int64_t cache_bytes =
-        use_cache ? K * static_cast<int64_t>(sizeof(scalar_t)) : int64_t{0};
-    const int64_t gate_bytes = (2 * hc * static_cast<int64_t>(sizeof(float)) + 15) & ~int64_t{15};
-    const size_t smem_bytes = static_cast<size_t>(gate_bytes + cache_bytes);
-    const unsigned int blocks = NumBlocks(rows, 1);
+        use_cache ? hs * static_cast<int64_t>(sizeof(scalar_t)) : int64_t{0};
+    const size_t smem_bytes = static_cast<size_t>(cache_bytes);
+    const dim3 blocks(static_cast<unsigned int>(rows), static_cast<unsigned int>(hc));
     const float inv_hc = 1.0f / static_cast<float>(hc);
 
     if (work <= 32) {

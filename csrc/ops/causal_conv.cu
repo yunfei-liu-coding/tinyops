@@ -141,29 +141,36 @@ __global__ void CausalConvKernel(const scalar_t* __restrict__ x,
                                  int64_t channels, int64_t kernel, int64_t dilation, int64_t s0,
                                  int64_t s1, int64_t s2) {
   const int tid = threadIdx.x;
-  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-    const int64_t t = row % seq;
-    const scalar_t* x_row = x + row * channels;
-    for (int64_t c = tid; c < channels; c += kThreads) {
-      const scalar_t* wc = weight + c * kernel;
-      float acc = 0.0f;
-      for (int64_t l = 0; l < kernel; ++l) {
-        const int64_t src_t = t - l * dilation;
-        if (src_t < 0) {
-          break;
-        }
-        const float xv = static_cast<float>(x_row[c - l * dilation * channels]);
-        const float wv = static_cast<float>(wc[kernel - 1 - l]);
-        acc += wv * xv;
+  // blockIdx.x is the token row and blockIdx.y a kThreads-wide channel chunk
+  // so small batches still spread the channel work across SMs.
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const int64_t chunk_start = static_cast<int64_t>(blockIdx.y) * kThreads;
+  const int64_t chunk_end = (chunk_start + kThreads) < channels ? (chunk_start + kThreads)
+                                                                 : channels;
+  const int64_t t = row % seq;
+  const scalar_t* x_row = x + row * channels;
+  for (int64_t c = chunk_start + tid; c < chunk_end; c += kThreads) {
+    const scalar_t* wc = weight + c * kernel;
+    float acc = 0.0f;
+    for (int64_t l = 0; l < kernel; ++l) {
+      const int64_t src_t = t - l * dilation;
+      if (src_t < 0) {
+        break;
       }
-      const scalar_t val = static_cast<scalar_t>(ActFloat<kAct>(acc));
-      if (c < s0) {
-        out0[row * s0 + c] = val;
-      } else if (c < s0 + s1) {
-        out1[row * s1 + (c - s0)] = val;
-      } else {
-        out2[row * s2 + (c - s0 - s1)] = val;
-      }
+      const float xv = static_cast<float>(x_row[c - l * dilation * channels]);
+      const float wv = static_cast<float>(wc[kernel - 1 - l]);
+      acc += wv * xv;
+    }
+    const scalar_t val = static_cast<scalar_t>(ActFloat<kAct>(acc));
+    if (c < s0) {
+      out0[row * s0 + c] = val;
+    } else if (c < s0 + s1) {
+      out1[row * s1 + (c - s0)] = val;
+    } else {
+      out2[row * s2 + (c - s0 - s1)] = val;
     }
   }
 }
@@ -227,19 +234,24 @@ void LaunchCausalConvActCuda(const scalar_t* x, const scalar_t* weight, scalar_t
                              scalar_t* out1, scalar_t* out2, int64_t rows, int64_t seq,
                              int64_t channels, int64_t kernel, int64_t dilation, int64_t s0,
                              int64_t s1, int64_t s2, cudaStream_t stream) {
-  constexpr int64_t kMaxBlocks = 65535;
-  const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
+  if (rows <= 0 || channels <= 0) {
+    return;
+  }
+  const int64_t threads_needed =
+      channels <= 32 ? 32 : (channels <= 64 ? 64 : (channels <= 128 ? 128 : 256));
+  const int64_t chunks = (channels + threads_needed - 1) / threads_needed;
+  const dim3 grid(static_cast<unsigned int>(rows), static_cast<unsigned int>(chunks));
   if (channels <= 32) {
-    CausalConvKernel<scalar_t, kAct, 32><<<blocks, 32, 0, stream>>>(
+    CausalConvKernel<scalar_t, kAct, 32><<<grid, 32, 0, stream>>>(
         x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   } else if (channels <= 64) {
-    CausalConvKernel<scalar_t, kAct, 64><<<blocks, 64, 0, stream>>>(
+    CausalConvKernel<scalar_t, kAct, 64><<<grid, 64, 0, stream>>>(
         x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   } else if (channels <= 128) {
-    CausalConvKernel<scalar_t, kAct, 128><<<blocks, 128, 0, stream>>>(
+    CausalConvKernel<scalar_t, kAct, 128><<<grid, 128, 0, stream>>>(
         x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   } else {
-    CausalConvKernel<scalar_t, kAct, 256><<<blocks, 256, 0, stream>>>(
+    CausalConvKernel<scalar_t, kAct, 256><<<grid, 256, 0, stream>>>(
         x, weight, out0, out1, out2, rows, seq, channels, kernel, dilation, s0, s1, s2);
   }
 }

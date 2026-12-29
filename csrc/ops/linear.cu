@@ -204,6 +204,73 @@ __global__ void LinearTinyMKernel(const scalar_t* __restrict__ x, const scalar_t
   }
 }
 
+// Very small N path: one 128-thread block per output row reduces over K for all
+// M <= 8 rows, so tiny projections (e.g. GDN gate projections with N=32) still
+// expose enough blocks/warps to hide memory latency.
+template <typename scalar_t, int kM>
+__global__ void LinearTinyNKernel(const scalar_t* __restrict__ x, const scalar_t* __restrict__ w,
+                                  const scalar_t* __restrict__ bias, scalar_t* __restrict__ y,
+                                  int M, int64_t N, int64_t K) {
+  using Traits = RowVecTraits<scalar_t>;
+  using Raw = typename Traits::Raw;
+  constexpr int kVec = Traits::kElems;
+  constexpr int kThreads = 128;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int64_t n = blockIdx.x;
+  if (n >= N) {
+    return;
+  }
+  const scalar_t* wrow = w + n * K;
+  float acc[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    acc[m] = 0.0f;
+  }
+  for (int64_t k = static_cast<int64_t>(tid) * kVec; k < K; k += kThreads * kVec) {
+    float wf[kVec];
+    Traits::Unpack(*reinterpret_cast<const Raw*>(wrow + k), wf);
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      if (m < M) {
+        float xf[kVec];
+        Traits::Unpack(*reinterpret_cast<const Raw*>(x + static_cast<int64_t>(m) * K + k), xf);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          sum += wf[i] * xf[i];
+        }
+        acc[m] += sum;
+      }
+    }
+  }
+  __shared__ float shared[kM][kThreads / 32];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    if (m < M) {
+      float v = acc[m];
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+      }
+      if (lane == 0) {
+        shared[m][warp] = v;
+      }
+    }
+  }
+  __syncthreads();
+  if (tid < M) {
+    float v = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kThreads / 32; ++w) {
+      v += shared[tid][w];
+    }
+    const float bval = (bias != nullptr) ? static_cast<float>(bias[n]) : 0.0f;
+    y[static_cast<int64_t>(tid) * N + n] = static_cast<scalar_t>(v + bval);
+  }
+}
+
 template <typename scalar_t>
 bool TryLaunchTinyM(const scalar_t* x, const scalar_t* w, const scalar_t* bias, scalar_t* y,
                     int64_t M, int64_t N, int64_t K, cudaStream_t stream) {
@@ -213,8 +280,21 @@ bool TryLaunchTinyM(const scalar_t* x, const scalar_t* w, const scalar_t* bias, 
     if (K % kVec != 0 || !IsAligned16(x) || !IsAligned16(w) || M > 8) {
       return false;
     }
-    const unsigned int blocks = static_cast<unsigned int>((N + 7) / 8);
     const int m = static_cast<int>(M);
+    if (N <= 64 && K >= 512) {
+      const unsigned int blocks = static_cast<unsigned int>(N);
+      if (m <= 1) {
+        LinearTinyNKernel<scalar_t, 1><<<blocks, 128, 0, stream>>>(x, w, bias, y, m, N, K);
+      } else if (m <= 2) {
+        LinearTinyNKernel<scalar_t, 2><<<blocks, 128, 0, stream>>>(x, w, bias, y, m, N, K);
+      } else if (m <= 4) {
+        LinearTinyNKernel<scalar_t, 4><<<blocks, 128, 0, stream>>>(x, w, bias, y, m, N, K);
+      } else {
+        LinearTinyNKernel<scalar_t, 8><<<blocks, 128, 0, stream>>>(x, w, bias, y, m, N, K);
+      }
+      return true;
+    }
+    const unsigned int blocks = static_cast<unsigned int>((N + 7) / 8);
     if (m <= 1) {
       LinearTinyMKernel<scalar_t, 1><<<blocks, kThreads, 0, stream>>>(x, w, bias, y, m, N, K);
     } else if (m <= 2) {

@@ -601,6 +601,79 @@ __global__ void QkvzbaKernel(const T* __restrict__ qkvz, const T* __restrict__ b
   }
 }
 
+// Vectorized variant used when every head slice is a multiple of 8 elements:
+// each thread copies one 16-byte vector and the grid spreads across both tokens
+// and vector chunks so small batches still use many SMs.
+template <typename T>
+__global__ void QkvzbaVecKernel(const T* __restrict__ qkvz, const T* __restrict__ ba,
+                                int64_t tokens, int64_t num_heads_qk, int64_t num_heads_v,
+                                int64_t head_qk, int64_t head_v, T* __restrict__ mixed_qkv,
+                                T* __restrict__ z, T* __restrict__ b, T* __restrict__ a) {
+  const int64_t t = blockIdx.x;
+  if (t >= tokens) {
+    return;
+  }
+  constexpr int kVecElems = static_cast<int>(16 / sizeof(T));
+  const int64_t vpg = num_heads_v / num_heads_qk;
+  const int64_t qkvz_dim = 2 * head_qk + 2 * vpg * head_v;
+  const int64_t ba_dim = 2 * vpg;
+  const int64_t qkv_dim = 2 * num_heads_qk * head_qk + num_heads_v * head_v;
+  const int64_t qv = head_qk / kVecElems;
+  const int64_t vv = head_v / kVecElems;
+  const int64_t q_vec = num_heads_qk * qv;
+  const int64_t v_vec = num_heads_v * vv;
+  const int64_t total_vec = 2 * q_vec + 2 * v_vec;
+  const T* qz = qkvz + t * num_heads_qk * qkvz_dim;
+  const T* bz = ba + t * num_heads_qk * ba_dim;
+  T* oq = mixed_qkv + t * qkv_dim;
+  T* oz = z + t * num_heads_v * head_v;
+  T* ob = b + t * num_heads_v;
+  T* oa = a + t * num_heads_v;
+  const int64_t stride = static_cast<int64_t>(gridDim.y) * blockDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+       idx < total_vec; idx += stride) {
+    const T* src;
+    T* dst;
+    if (idx < q_vec) {
+      const int64_t i = idx / qv;
+      const int64_t d = idx % qv;
+      src = qz + i * qkvz_dim + d * kVecElems;
+      dst = oq + i * head_qk + d * kVecElems;
+    } else if (idx < 2 * q_vec) {
+      const int64_t e = idx - q_vec;
+      const int64_t i = e / qv;
+      const int64_t d = e % qv;
+      src = qz + i * qkvz_dim + head_qk + d * kVecElems;
+      dst = oq + num_heads_qk * head_qk + i * head_qk + d * kVecElems;
+    } else if (idx < 2 * q_vec + v_vec) {
+      const int64_t e = idx - 2 * q_vec;
+      const int64_t head_idx = e / vv;
+      const int64_t d = e % vv;
+      const int64_t i = head_idx / vpg;
+      const int64_t j = head_idx % vpg;
+      src = qz + i * qkvz_dim + 2 * head_qk + j * head_v + d * kVecElems;
+      dst = oq + 2 * num_heads_qk * head_qk + head_idx * head_v + d * kVecElems;
+    } else {
+      const int64_t e = idx - 2 * q_vec - v_vec;
+      const int64_t head_idx = e / vv;
+      const int64_t d = e % vv;
+      const int64_t i = head_idx / vpg;
+      const int64_t j = head_idx % vpg;
+      src = qz + i * qkvz_dim + 2 * head_qk + vpg * head_v + j * head_v + d * kVecElems;
+      dst = oz + head_idx * head_v + d * kVecElems;
+    }
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+  }
+  if (blockIdx.y == 0) {
+    for (int64_t e = threadIdx.x; e < num_heads_v; e += blockDim.x) {
+      const int64_t i = e / vpg;
+      const int64_t j = e % vpg;
+      ob[e] = bz[i * ba_dim + j];
+      oa[e] = bz[i * ba_dim + vpg + j];
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // fused_sampler
 // ---------------------------------------------------------------------------
@@ -1339,14 +1412,34 @@ std::vector<torch::Tensor> FusedQkvzbaSplitReshapeCat(const torch::Tensor& mixed
   }
   if (mixed_qkvz.is_cuda()) {
     const c10::cuda::CUDAGuard guard(device);
+    const int64_t vec_elems = static_cast<int64_t>(16 / mixed_qkvz.element_size());
+    const bool vec_ok = (head_qk % vec_elems == 0) && (head_v % vec_elems == 0) &&
+                        (reinterpret_cast<uintptr_t>(mixed_qkvz.data_ptr()) % 16 == 0) &&
+                        (reinterpret_cast<uintptr_t>(mixed_ba.data_ptr()) % 16 == 0) &&
+                        (reinterpret_cast<uintptr_t>(mixed_qkv.data_ptr()) % 16 == 0) &&
+                        (reinterpret_cast<uintptr_t>(z.data_ptr()) % 16 == 0);
+    const int64_t vec_per_token = (2 * num_heads_qk * (head_qk / vec_elems) +
+                                   2 * num_heads_v * (head_v / vec_elems));
+    const unsigned int chunks =
+        vec_ok ? static_cast<unsigned int>((vec_per_token + 127) / 128) : 1u;
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, mixed_qkvz.scalar_type(), "fused_qkvzba_split_reshape_cat", [&] {
-      QkvzbaKernel<scalar_t><<<static_cast<unsigned int>(tokens), 128, 0,
-                               at::cuda::getCurrentCUDAStream()>>>(
-          reinterpret_cast<const scalar_t*>(mixed_qkvz.data_ptr()),
-          reinterpret_cast<const scalar_t*>(mixed_ba.data_ptr()), tokens, num_heads_qk,
-          num_heads_v, head_qk, head_v, reinterpret_cast<scalar_t*>(mixed_qkv.data_ptr()),
-          reinterpret_cast<scalar_t*>(z.data_ptr()), reinterpret_cast<scalar_t*>(b.data_ptr()),
-          reinterpret_cast<scalar_t*>(a.data_ptr()));
+      if (vec_ok) {
+        const dim3 grid(static_cast<unsigned int>(tokens), chunks);
+        QkvzbaVecKernel<scalar_t><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<const scalar_t*>(mixed_qkvz.data_ptr()),
+            reinterpret_cast<const scalar_t*>(mixed_ba.data_ptr()), tokens, num_heads_qk,
+            num_heads_v, head_qk, head_v, reinterpret_cast<scalar_t*>(mixed_qkv.data_ptr()),
+            reinterpret_cast<scalar_t*>(z.data_ptr()), reinterpret_cast<scalar_t*>(b.data_ptr()),
+            reinterpret_cast<scalar_t*>(a.data_ptr()));
+      } else {
+        QkvzbaKernel<scalar_t><<<static_cast<unsigned int>(tokens), 128, 0,
+                                 at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<const scalar_t*>(mixed_qkvz.data_ptr()),
+            reinterpret_cast<const scalar_t*>(mixed_ba.data_ptr()), tokens, num_heads_qk,
+            num_heads_v, head_qk, head_v, reinterpret_cast<scalar_t*>(mixed_qkv.data_ptr()),
+            reinterpret_cast<scalar_t*>(z.data_ptr()), reinterpret_cast<scalar_t*>(b.data_ptr()),
+            reinterpret_cast<scalar_t*>(a.data_ptr()));
+      }
     });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
   } else {

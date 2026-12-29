@@ -348,19 +348,25 @@ __global__ void HcMixDownReduceKernel(const float* __restrict__ partial, int spl
 // Output column j in [0, hs) receives hc gate GEMMs: for group g the weight
 // rows are w_up[g * hs + j, :]. The kernel loops g = 0..hc-1, accumulating one
 // fp32 GEMM per group, then folds sigmoid(acc) * x_g into ``comb`` in registers
-// so the (M, hc * hs) gate matrix is never materialized.
-template <typename T, int BM>
+// so the (M, hc * hs) gate matrix is never materialized. ``BN`` is a template
+// parameter so small batches can use a narrower N tile (more blocks) to keep
+// the GPU busy.
+template <typename T, int BM, int BN, bool kSplitGroups>
 __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_up,
-                              const T* __restrict__ x, T* __restrict__ out, int64_t M, int64_t L,
-                              int64_t K, int64_t hs, int64_t hc, float inv_hc) {
+                              const T* __restrict__ x, T* __restrict__ out,
+                              float* __restrict__ up_partial, int64_t M, int64_t L, int64_t K,
+                              int64_t hs, int64_t hc, float inv_hc) {
   constexpr int kWarpsM = BM / 16;
   constexpr int kWarpsN = 4 / kWarpsM;
-  constexpr int kNTiles = kBN / kWarpsN / 8;
+  constexpr int kNTiles = BN / kWarpsN / 8;
   constexpr int kAIters = (BM * 4 + kThreads - 1) / kThreads;
   constexpr int kAIter = (BM * (kBK / 2)) / kThreads;
+  constexpr int kThreadsPerRow = kThreads / BN;
+  constexpr int kBVec = (BN * kBK) / (kThreads * 8);  // uint4 loads per thread per k-tile
+  constexpr int kBWords = (kBK / 2) / kThreadsPerRow;  // 32-bit words per thread per k-tile
 
   __shared__ __align__(16) uint32_t sA[2][BM * kStrideWords];
-  __shared__ __align__(16) uint32_t sB[2][kBN * kStrideWords];
+  __shared__ __align__(16) uint32_t sB[2][BN * kStrideWords];
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -372,15 +378,15 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
 
   // blockIdx.x sweeps M so concurrent blocks share the same w_up j-tile in L2.
   const int64_t m0 = static_cast<int64_t>(blockIdx.x) * BM;
-  const int64_t j0 = static_cast<int64_t>(blockIdx.y) * kBN;
+  const int64_t j0 = static_cast<int64_t>(blockIdx.y) * BN;
 
   const int row_a = warp_m * 16 + (lane & 15);
   const int col_a = (lane >> 4) * 4;
   const int row_b = warp_n * kNTiles * 8 + (lane & 7);
   const int col_b = (lane & 8) ? 4 : 0;
 
-  const int r_b = tid & (kBN - 1);
-  const int kh = tid >> 6;
+  const int r_b = tid & (BN - 1);
+  const int kh = tid / BN;
   const int64_t jj = j0 + r_b;
   const bool b_valid = jj < hs;
 
@@ -399,9 +405,11 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
   }
 
   const bool fast = ((L & (kBK - 1)) == 0) && IsAligned16Dev(t) && IsAligned16Dev(w_up);
+  const int64_t g_begin = kSplitGroups ? static_cast<int64_t>(blockIdx.z) : 0;
+  const int64_t g_end = kSplitGroups ? g_begin + 1 : hc;
 
-  for (int64_t g = 0; g < hc; ++g) {
-    float acc[kNTiles][4];
+  float acc[kNTiles][4];
+  for (int64_t g = g_begin; g < g_end; ++g) {
 #pragma unroll
     for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
@@ -428,7 +436,7 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
     if (fast) {
       struct TileRegs {
         uint4 a[kAIters];
-        uint4 b[2];
+        uint4 b[kBVec];
       };
       auto load_tile = [&](int64_t k0, TileRegs& rg) {
 #pragma unroll
@@ -445,12 +453,16 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
           }
         }
         if (b_valid) {
-          const uint4* p = reinterpret_cast<const uint4*>(wrow + k0 + kh * 16);
-          rg.b[0] = p[0];
-          rg.b[1] = p[1];
+          const uint4* p = reinterpret_cast<const uint4*>(wrow + k0 + kh * (kBVec * 8));
+#pragma unroll
+          for (int u = 0; u < kBVec; ++u) {
+            rg.b[u] = p[u];
+          }
         } else {
-          rg.b[0] = make_uint4(0u, 0u, 0u, 0u);
-          rg.b[1] = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+          for (int u = 0; u < kBVec; ++u) {
+            rg.b[u] = make_uint4(0u, 0u, 0u, 0u);
+          }
         }
       };
       auto store_tile = [&](int buf, const TileRegs& rg) {
@@ -467,15 +479,14 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
             dst[3] = rg.a[it].w;
           }
         }
-        uint32_t* dst = &sB[buf][r_b * kStrideWords + kh * 8];
-        dst[0] = rg.b[0].x;
-        dst[1] = rg.b[0].y;
-        dst[2] = rg.b[0].z;
-        dst[3] = rg.b[0].w;
-        dst[4] = rg.b[1].x;
-        dst[5] = rg.b[1].y;
-        dst[6] = rg.b[1].z;
-        dst[7] = rg.b[1].w;
+        uint32_t* dst = &sB[buf][r_b * kStrideWords + kh * (kBVec * 4)];
+#pragma unroll
+        for (int u = 0; u < kBVec; ++u) {
+          dst[u * 4 + 0] = rg.b[u].x;
+          dst[u * 4 + 1] = rg.b[u].y;
+          dst[u * 4 + 2] = rg.b[u].z;
+          dst[u * 4 + 3] = rg.b[u].w;
+        }
       };
       TileRegs rg;
       load_tile(0, rg);
@@ -503,14 +514,14 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
         }
         if (b_valid) {
 #pragma unroll
-          for (int w = 0; w < 8; ++w) {
-            const int64_t gk = k0 + kh * 16 + w * 2;
-            sB[0][r_b * kStrideWords + kh * 8 + w] = LoadPairBitsChecked<T>(wrow, gk, L);
+          for (int w = 0; w < kBWords; ++w) {
+            const int64_t gk = k0 + kh * (kBWords * 2) + w * 2;
+            sB[0][r_b * kStrideWords + kh * kBWords + w] = LoadPairBitsChecked<T>(wrow, gk, L);
           }
         } else {
 #pragma unroll
-          for (int w = 0; w < 8; ++w) {
-            sB[0][r_b * kStrideWords + kh * 8 + w] = 0u;
+          for (int w = 0; w < kBWords; ++w) {
+            sB[0][r_b * kStrideWords + kh * kBWords + w] = 0u;
           }
         }
         __syncthreads();
@@ -521,6 +532,36 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
 
     // ---- Fold sigmoid(acc) * x_g into comb ----
     const int64_t xoff_g = g * hs;
+    if constexpr (!kSplitGroups) {
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+        if (col >= hs) {
+          continue;
+        }
+        if (r0 < M) {
+          float xv0;
+          float xv1;
+          LoadPairFloatChecked<T>(x + r0 * K + xoff_g + col, hs - col, &xv0, &xv1);
+          comb[nt][0] += SigmoidF(acc[nt][0]) * xv0;
+          comb[nt][1] += SigmoidF(acc[nt][1]) * xv1;
+        }
+        if (r1 < M) {
+          float xv0;
+          float xv1;
+          LoadPairFloatChecked<T>(x + r1 * K + xoff_g + col, hs - col, &xv0, &xv1);
+          comb[nt][2] += SigmoidF(acc[nt][2]) * xv0;
+          comb[nt][3] += SigmoidF(acc[nt][3]) * xv1;
+        }
+      }
+    }
+  }
+
+  if constexpr (kSplitGroups) {
+    // ---- Split-group epilogue: write this group's fp32 contribution ----
+    const int64_t g = g_begin;
+    const int64_t xoff_g = g * hs;
+    float* pbase = up_partial + g * M * hs;
 #pragma unroll
     for (int nt = 0; nt < kNTiles; ++nt) {
       const int64_t col = col_base + nt * 8 + tid_in_group * 2;
@@ -531,17 +572,22 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
         float xv0;
         float xv1;
         LoadPairFloatChecked<T>(x + r0 * K + xoff_g + col, hs - col, &xv0, &xv1);
-        comb[nt][0] += SigmoidF(acc[nt][0]) * xv0;
-        comb[nt][1] += SigmoidF(acc[nt][1]) * xv1;
+        pbase[r0 * hs + col] = SigmoidF(acc[nt][0]) * xv0;
+        if (col + 1 < hs) {
+          pbase[r0 * hs + col + 1] = SigmoidF(acc[nt][1]) * xv1;
+        }
       }
       if (r1 < M) {
         float xv0;
         float xv1;
         LoadPairFloatChecked<T>(x + r1 * K + xoff_g + col, hs - col, &xv0, &xv1);
-        comb[nt][2] += SigmoidF(acc[nt][2]) * xv0;
-        comb[nt][3] += SigmoidF(acc[nt][3]) * xv1;
+        pbase[r1 * hs + col] = SigmoidF(acc[nt][2]) * xv0;
+        if (col + 1 < hs) {
+          pbase[r1 * hs + col + 1] = SigmoidF(acc[nt][3]) * xv1;
+        }
       }
     }
+    return;
   }
 
   // ---- Epilogue: average over hc, round once to T ----
@@ -558,6 +604,20 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
       StorePairChecked<T>(out + r1 * hs, col, hs, comb[nt][2] * inv_hc, comb[nt][3] * inv_hc);
     }
   }
+}
+
+template <typename T>
+__global__ void HcMixUpReduceKernel(const float* __restrict__ partial, int64_t total, int64_t hc,
+                                    float inv_hc, T* __restrict__ out) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  float acc = 0.0f;
+  for (int64_t g = 0; g < hc; ++g) {
+    acc += partial[g * total + idx];
+  }
+  out[idx] = static_cast<T>(acc * inv_hc);
 }
 
 // ---------------------------------------------------------------------------
@@ -892,8 +952,8 @@ __global__ void HcMixUpF32Kernel(const float* __restrict__ t, const float* __res
 // ---------------------------------------------------------------------------
 template <typename T>
 void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_buf,
-                     float* partial_buf, int split, int64_t M, int64_t K, int64_t L, int64_t hs,
-                     int64_t hc, cudaStream_t stream) {
+                     float* partial_buf, int split, float* up_partial_buf, int64_t M, int64_t K,
+                     int64_t L, int64_t hs, int64_t hc, cudaStream_t stream) {
   const float inv_hc = 1.0f / static_cast<float>(hc);
   // Stage 1: t = cast(silu((x @ w_down^T) / hc))
   const int bm1 = (M <= 16) ? 16 : 64;
@@ -922,14 +982,28 @@ void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_bu
   }
   // Stage 2: out = mean_hc(sigmoid(t @ w_up^T) * x)
   const int bm2 = (M <= 16) ? 16 : 64;
+  if (bm2 == 16 && hc > 1 && up_partial_buf != nullptr) {
+    // Split the hc groups across blocks (grid.z) to raise SM occupancy for
+    // small batches, then reduce the fp32 partials in group order.
+    const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, bm2)),
+                     static_cast<unsigned int>(CeilDiv(hs, 32)),
+                     static_cast<unsigned int>(hc));
+    HcMixUpKernel<T, 16, 32, true><<<grid2, kThreads, 0, stream>>>(
+        t_buf, w_up, x, out, up_partial_buf, M, L, K, hs, hc, inv_hc);
+    const int64_t total = M * hs;
+    HcMixUpReduceKernel<T><<<NumBlocks(total), kThreadsPerBlock, 0, stream>>>(
+        up_partial_buf, total, hc, inv_hc, out);
+    return;
+  }
+  const int bn2 = (bm2 == 16) ? 32 : kBN;
   const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, bm2)),
-                   static_cast<unsigned int>(CeilDiv(hs, kBN)));
+                   static_cast<unsigned int>(CeilDiv(hs, bn2)));
   if (bm2 == 16) {
-    HcMixUpKernel<T, 16><<<grid2, kThreads, 0, stream>>>(t_buf, w_up, x, out, M, L, K, hs, hc,
-                                                         inv_hc);
+    HcMixUpKernel<T, 16, 32, false><<<grid2, kThreads, 0, stream>>>(
+        t_buf, w_up, x, out, nullptr, M, L, K, hs, hc, inv_hc);
   } else {
-    HcMixUpKernel<T, 64><<<grid2, kThreads, 0, stream>>>(t_buf, w_up, x, out, M, L, K, hs, hc,
-                                                         inv_hc);
+    HcMixUpKernel<T, 64, kBN, false><<<grid2, kThreads, 0, stream>>>(
+        t_buf, w_up, x, out, nullptr, M, L, K, hs, hc, inv_hc);
   }
 }
 
@@ -1102,16 +1176,22 @@ torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
         partial = torch::empty({split, M, L}, x.options().dtype(at::kFloat));
         partial_ptr = partial.data_ptr<float>();
       }
+      torch::Tensor up_partial;
+      float* up_partial_ptr = nullptr;
+      if (M <= 16 && hc > 1) {
+        up_partial = torch::empty({hc, M, hs}, x.options().dtype(at::kFloat));
+        up_partial_ptr = up_partial.data_ptr<float>();
+      }
       if (x.scalar_type() == at::kHalf) {
         LaunchHcMixCuda<at::Half>(x.data_ptr<at::Half>(), w_down.data_ptr<at::Half>(),
                                   w_up.data_ptr<at::Half>(), out.data_ptr<at::Half>(),
-                                  t_buf.data_ptr<at::Half>(), partial_ptr, split, M, K, L, hs, hc,
-                                  stream);
+                                  t_buf.data_ptr<at::Half>(), partial_ptr, split, up_partial_ptr,
+                                  M, K, L, hs, hc, stream);
       } else {
         LaunchHcMixCuda<at::BFloat16>(x.data_ptr<at::BFloat16>(), w_down.data_ptr<at::BFloat16>(),
                                       w_up.data_ptr<at::BFloat16>(), out.data_ptr<at::BFloat16>(),
-                                      t_buf.data_ptr<at::BFloat16>(), partial_ptr, split, M, K, L,
-                                      hs, hc, stream);
+                                      t_buf.data_ptr<at::BFloat16>(), partial_ptr, split,
+                                      up_partial_ptr, M, K, L, hs, hc, stream);
       }
     }
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
