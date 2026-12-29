@@ -176,6 +176,13 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("awq_moe_hybrid_cpu(Tensor hot_assign, Tensor x, Tensor gate_up_qweight_t, "
         "Tensor gate_up_scales, Tensor down_qweight_t, Tensor down_scales, Tensor expert_ids, "
         "Tensor weights, Tensor slot_of_id, Tensor hit_counts) -> Tensor");
+  // GPU LRU slot cache for host-resident MoE experts
+  m.def("moe_cache_remap(Tensor ids, Tensor expert_slot, Tensor slot_expert, Tensor slot_stamp, "
+        "Tensor ctl, Tensor job_expert, Tensor job_slot, Tensor? stats=None) -> Tensor");
+  m.def("moe_cache_fill(Tensor host_gate_up_qweight, Tensor host_gate_up_scales, "
+        "Tensor host_down_qweight, Tensor host_down_scales, Tensor gate_up_qweight, "
+        "Tensor gate_up_scales, Tensor down_qweight, Tensor down_scales, Tensor job_expert, "
+        "Tensor job_slot, Tensor ctl) -> ()");
   // Symmetric per-token per-group int8 quantization: returns (q int8, scale fp32)
   m.def("quantize_per_token_group_int8(Tensor x, int group_size=128) -> (Tensor, Tensor)");
   // W4A16 AWQ linear: y = x @ dequant(qweight, scales, qzeros)^T + bias
@@ -405,6 +412,8 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("awq_moe_cpu", &tinyops::AwqMoeCpu);
   m.impl("awq_moe_cpu_assign", &tinyops::AwqMoeCpuAssign);
   m.impl("awq_moe_hybrid_cpu", &tinyops::AwqMoeHybridCpu);
+  m.impl("moe_cache_remap", &tinyops::MoeCacheRemap);
+  m.impl("moe_cache_fill", &tinyops::MoeCacheFill);
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);
@@ -539,6 +548,8 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("awq_moe_cpu", &tinyops::AwqMoeCpu);
   m.impl("awq_moe_cpu_assign", &tinyops::AwqMoeCpuAssign);
   m.impl("awq_moe_hybrid_cpu", &tinyops::AwqMoeHybridCpu);
+  m.impl("moe_cache_remap", &tinyops::MoeCacheRemap);
+  m.impl("moe_cache_fill", &tinyops::MoeCacheFill);
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);

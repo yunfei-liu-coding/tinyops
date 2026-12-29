@@ -561,6 +561,134 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
 }
 
 // ---------------------------------------------------------------------------
+// CUDA: decode GEMV fast path (M == 1, 16-bit dtypes)
+// ---------------------------------------------------------------------------
+// One warp per down output (K = hc * hs dot product) and one warp per up output
+// j (hc dot products of length L). x / t vectors are staged in shared memory so
+// every warp in a block reuses them; weights are read once in 16-byte vectors.
+template <typename T, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32)
+HcMixDownGemvKernel(const T* __restrict__ x, const T* __restrict__ w_down, T* __restrict__ t,
+                    int64_t N, int64_t K, float inv_hc) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  uint4* x_shared = reinterpret_cast<uint4*>(smem);
+  const int64_t xvec = (K * static_cast<int64_t>(sizeof(T))) >> 4;
+  const uint4* x_vec = reinterpret_cast<const uint4*>(x);
+  for (int64_t i = threadIdx.x; i < xvec; i += kWarps * 32) {
+    x_shared[i] = x_vec[i];
+  }
+  __syncthreads();
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t l = static_cast<int64_t>(blockIdx.x) * kWarps + warp;
+  if (l >= N) {
+    return;
+  }
+  const uint4* wrow = reinterpret_cast<const uint4*>(w_down + l * K);
+  float acc = 0.0f;
+  for (int64_t i = lane; i < xvec; i += 32) {
+    const uint4 wv = wrow[i];
+    const uint4 xv = x_shared[i];
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(&wv);
+    const uint32_t* xp = reinterpret_cast<const uint32_t*>(&xv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 wf = UnpackPair<T>(wp[j]);
+      const float2 xf = UnpackPair<T>(xp[j]);
+      acc = fmaf(wf.x, xf.x, acc);
+      acc = fmaf(wf.y, xf.y, acc);
+    }
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    acc += __shfl_down_sync(0xffffffffu, acc, offset);
+  }
+  if (lane == 0) {
+    const float a = acc * inv_hc;
+    t[l] = static_cast<T>(a * SigmoidF(a));
+  }
+}
+
+template <typename T, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32)
+HcMixUpGemvKernel(const T* __restrict__ t, const T* __restrict__ w_up, const T* __restrict__ x,
+                  T* __restrict__ out, int64_t L, int64_t hs, int64_t hc, float inv_hc) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  uint4* t_shared = reinterpret_cast<uint4*>(smem);
+  const int64_t tvec = (L * static_cast<int64_t>(sizeof(T))) >> 4;
+  const uint4* t_vec = reinterpret_cast<const uint4*>(t);
+  for (int64_t i = threadIdx.x; i < tvec; i += kWarps * 32) {
+    t_shared[i] = t_vec[i];
+  }
+  __syncthreads();
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t j = static_cast<int64_t>(blockIdx.x) * kWarps + warp;
+  if (j >= hs) {
+    return;
+  }
+  float comb = 0.0f;
+  for (int64_t g = 0; g < hc; ++g) {
+    const uint4* wrow = reinterpret_cast<const uint4*>(w_up + (g * hs + j) * L);
+    float acc = 0.0f;
+    for (int64_t i = lane; i < tvec; i += 32) {
+      const uint4 wv = wrow[i];
+      const uint4 tv = t_shared[i];
+      const uint32_t* wp = reinterpret_cast<const uint32_t*>(&wv);
+      const uint32_t* tp = reinterpret_cast<const uint32_t*>(&tv);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float2 wf = UnpackPair<T>(wp[q]);
+        const float2 tf = UnpackPair<T>(tp[q]);
+        acc = fmaf(wf.x, tf.x, acc);
+        acc = fmaf(wf.y, tf.y, acc);
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+      const float xv = static_cast<float>(x[g * hs + j]);
+      comb += SigmoidF(acc) * xv;
+    }
+  }
+  if (lane == 0) {
+    out[j] = static_cast<T>(comb * inv_hc);
+  }
+}
+
+template <typename T>
+bool TryLaunchHcMixGemvCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_buf,
+                            int64_t M, int64_t K, int64_t L, int64_t hs, int64_t hc,
+                            cudaStream_t stream) {
+  if (M != 1 || (K & 15) != 0 || (L & 7) != 0) {
+    return false;
+  }
+  const size_t x_smem = static_cast<size_t>(K) * sizeof(T);
+  const size_t t_smem = static_cast<size_t>(L) * sizeof(T);
+  if (x_smem > 48 * 1024 || t_smem > 48 * 1024) {
+    return false;
+  }
+  if (!IsAligned16(x) || !IsAligned16(w_down) || !IsAligned16(w_up) || !IsAligned16(out) ||
+      !IsAligned16(t_buf)) {
+    return false;
+  }
+  constexpr int kWarps = 4;
+  constexpr int kBlock = kWarps * 32;
+  const float inv_hc = 1.0f / static_cast<float>(hc);
+  const unsigned int down_blocks = static_cast<unsigned int>(CeilDiv(L, kWarps));
+  HcMixDownGemvKernel<T, kWarps><<<down_blocks, kBlock, x_smem, stream>>>(x, w_down, t_buf, L, K,
+                                                                        inv_hc);
+  const unsigned int up_blocks = static_cast<unsigned int>(CeilDiv(hs, kWarps));
+  HcMixUpGemvKernel<T, kWarps><<<up_blocks, kBlock, t_smem, stream>>>(t_buf, w_up, x, out, L, hs,
+                                                                     hc, inv_hc);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // CUDA: float32 tiled SIMT kernels (256 threads, BM x 64 tile, 4 columns per
 // thread; BM = 16 for small batches and BM = 64 otherwise)
 // ---------------------------------------------------------------------------
@@ -944,6 +1072,22 @@ torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
                          out.data_ptr<float>(), t_buf.data_ptr<float>(), partial_ptr, split, M, K,
                          L, hs, hc, stream);
     } else {
+      if (M == 1) {
+        const bool launched =
+            x.scalar_type() == at::kHalf
+                ? TryLaunchHcMixGemvCuda<at::Half>(
+                      x.data_ptr<at::Half>(), w_down.data_ptr<at::Half>(),
+                      w_up.data_ptr<at::Half>(), out.data_ptr<at::Half>(),
+                      t_buf.data_ptr<at::Half>(), M, K, L, hs, hc, stream)
+                : TryLaunchHcMixGemvCuda<at::BFloat16>(
+                      x.data_ptr<at::BFloat16>(), w_down.data_ptr<at::BFloat16>(),
+                      w_up.data_ptr<at::BFloat16>(), out.data_ptr<at::BFloat16>(),
+                      t_buf.data_ptr<at::BFloat16>(), M, K, L, hs, hc, stream);
+        if (launched) {
+          TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          return out;
+        }
+      }
       // Split-K for the down GEMM when its output grid is too small to fill the GPU.
       const int bm1 = (M <= 16) ? 16 : 64;
       const int64_t blocks_mn = CeilDiv(M, bm1) * CeilDiv(L, kBN);

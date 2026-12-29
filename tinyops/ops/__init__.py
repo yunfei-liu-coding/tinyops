@@ -95,6 +95,7 @@ from .moe import (
     shared_expert_gate,
     topk_softmax,
 )
+from .moe_cache import moe_cache_fill, moe_cache_remap
 from .mrope_cos_sin import mrope_cos_sin
 from .pack_rows import pack_rows, unpad
 from .paged_kv_write import paged_kv_write
@@ -210,6 +211,8 @@ __all__ = [
     "merge_state_in_place",
     "merge_states",
     "moe_align_block_size",
+    "moe_cache_fill",
+    "moe_cache_remap",
     "moe_permute",
     "moe_sum_reduce",
     "moe_topk_sum",

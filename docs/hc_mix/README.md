@@ -34,7 +34,7 @@ y = mean_{hc}(g * x.reshape(..., hc, hs))   # fp32 计算，单次舍入到 x.dt
 
 - **校验**：`x` 在 CPU 或 CUDA、dtype 为 f32/f16/bf16、contiguous、`dim >= 1`；`w_down` / `w_up` 与 `x` 同 dtype、contiguous、2-D、同设备；`K > 0`、`L > 0`、`hc >= 1`、`K % hc == 0`、`w_down.shape == (L, K)`、`w_up.shape == (K, L)`；`M = prod(x.shape[:-1]) == 0` 时返回空张量。
 - **数值实现**：两次 GEMM 均 fp32 累加；stage 1 输出 `silu(acc / hc)` 先舍入到 `x.dtype`（与参考实现中间张量 `t` 的 dtype 一致）；stage 2 在 fp32 下计算 `sigmoid(acc) * x` 并对 `hc` 条流求平均，最后一次性舍入到 `x.dtype`。CPU 端为朴素参考实现。
-- **CUDA（fp16 / bf16）**：两个手写 Tensor Core kernel，复用 [csrc/include/tinyops/awq.h](../../csrc/include/tinyops/awq.h) 的 `MmaF16`（`mma.sync.m16n8k16`，fp32 累加）、`LdMatrixX4` / `LdMatrixX2` 与 `StoreOut2`；`128` 线程、`BN = 64`、`BK = 32`、`BM = 16`（`M <= 16` decode）或 `64`（prefill）。
+- **CUDA（fp16 / bf16）**：两个手写 Tensor Core kernel，复用 [csrc/include/tinyops/awq.h](../../csrc/include/tinyops/awq.h) 的 `MmaF16`（`mma.sync.m16n8k16`，fp32 累加）、`LdMatrixX4` / `LdMatrixX2` 与 `StoreOut2`；`128` 线程、`BN = 64`、`BK = 32`、`BM = 16`（`M <= 16` decode）或 `64`（prefill）。`M == 1`、`K % 16 == 0`、`L % 8 == 0` 且输入/权重/输出 16B 对齐时改走 warp GEMV fast path（`HcMixDownGemvKernel` 每 warp 一个 lowrank 输出、shared 缓存 x；`HcMixUpGemvKernel` 每 warp 一个输出通道、shared 缓存 t；4 warps/block，warp shuffle 归约），避免 Tensor Core 路径对单 token 的填充与共享内存开销。
   - **Stage 1（down）**：`t = cast(silu((x @ w_down^T) / hc))`。`K % 32 == 0` 且 `x` / `w_down` 16B 对齐时走 fast 路径（`uint4` 16 字节向量化加载、双缓冲 shared memory + 寄存器预取）；否则走带边界检查的通用慢路径。输出 tile 数不足时按 K 维 split-K（最多 64 路，`split` 使 block 数接近 320），partial 存 fp32 后由 `HcMixDownReduceKernel` 归约并写回 `t`。
   - **Stage 2（up + 门控平均）**：外层循环 `g = 0 .. hc-1`，每个 `g` 计算 `t @ w_up[g*hs : (g+1)*hs]^T`，结束后在 fp32 中累加 `sigmoid(acc) * x[..., g*hs : (g+1)*hs]`，`hc` 组全部完成再乘 `1 / hc` 一次性写回；`blockIdx.x` 为 m-tile 以提升权重 L2 复用；同样具备 fast（双缓冲向量化）与 slow 两条路径。
 - **CUDA（fp32）**：256 线程、`BK = 16`、`BM × 64` tile（`BM = 16` / `64`），每线程 4 列 × `BM/16` 行寄存器分块；stage 1 同样支持 split-K + `HcMixDownReduceKernel<float>` 归约，stage 2 外层按 `hc` 组循环累加 `sigmoid(acc) * x`。
@@ -42,7 +42,7 @@ y = mean_{hc}(g * x.reshape(..., hc, hs))   # fp32 计算，单次舍入到 x.dt
 
 ## 测试
 
-[tests/test_hc_mix.py](../../tests/test_hc_mix.py)（共 87 个用例）覆盖：
+[tests/test_hc_mix.py](../../tests/test_hc_mix.py)（共 99 个用例）覆盖：
 
 - `2 device × 3 dtype × 12 组 (leading, hs, hc, lowrank)`：decode 单行、`hc = 1 / 3 / 8`、奇数 `lowrank`、`hs` 非 64 倍数、`BM = 64` 多块（`rows = 128 / 300`）、3-D 输入，与 PyTorch 参考实现对比，并校验输入未被修改
 - Qwen4 mHC 形状（`hidden = 2560, hc = 4, lowrank = 320`）bf16 测试、零行张量

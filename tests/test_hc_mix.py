@@ -19,6 +19,8 @@ requires_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA device not a
 # (leading shape, hidden hs, hc, lowrank L)
 SHAPES = [
     ((1,), 8, 4, 4),  # decode, tiny
+    ((1,), 64, 4, 32),  # decode GEMV fast path (aligned K and lowrank)
+    ((1,), 256, 4, 64),  # decode GEMV fast path, wider
     ((3,), 16, 4, 8),
     ((16,), 24, 4, 16),
     ((17,), 32, 4, 32),

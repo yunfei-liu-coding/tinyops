@@ -109,27 +109,67 @@ __global__ void LinearW8A8GemvKernel(const int8_t* __restrict__ xq,
   }
 
   const int64_t nvec = K >> 4;
-  for (int64_t i = lane; i < nvec; i += 32) {
-    const int64_t k = i << 4;
-    const uint4 wv0 = *reinterpret_cast<const uint4*>(w0 + k);
-    const uint4 wv1 = *reinterpret_cast<const uint4*>(w1 + k);
-    const int32_t a0[4] = {static_cast<int32_t>(wv0.x), static_cast<int32_t>(wv0.y),
-                           static_cast<int32_t>(wv0.z), static_cast<int32_t>(wv0.w)};
-    const int32_t a1[4] = {static_cast<int32_t>(wv1.x), static_cast<int32_t>(wv1.y),
-                           static_cast<int32_t>(wv1.z), static_cast<int32_t>(wv1.w)};
+  if constexpr (kMaxM == 1) {
+    // Decode: issue several 16-byte weight/activation loads before consuming
+    // them so each lane keeps enough requests in flight to cover HBM latency.
+    constexpr int kUnroll = 4;
+    for (int64_t i = lane; i < nvec; i += 32 * kUnroll) {
+      uint4 w0v[kUnroll];
+      uint4 w1v[kUnroll];
+      uint4 xv[kUnroll];
 #pragma unroll
-    for (int m = 0; m < kMaxM; ++m) {
-      if (m < M) {
-        const uint4 xv = *reinterpret_cast<const uint4*>(xq + static_cast<int64_t>(m) * K + k);
-        acc0[m] = __dp4a(static_cast<int32_t>(xv.x), a0[0], acc0[m]);
-        acc0[m] = __dp4a(static_cast<int32_t>(xv.y), a0[1], acc0[m]);
-        acc0[m] = __dp4a(static_cast<int32_t>(xv.z), a0[2], acc0[m]);
-        acc0[m] = __dp4a(static_cast<int32_t>(xv.w), a0[3], acc0[m]);
-        if (has1) {
-          acc1[m] = __dp4a(static_cast<int32_t>(xv.x), a1[0], acc1[m]);
-          acc1[m] = __dp4a(static_cast<int32_t>(xv.y), a1[1], acc1[m]);
-          acc1[m] = __dp4a(static_cast<int32_t>(xv.z), a1[2], acc1[m]);
-          acc1[m] = __dp4a(static_cast<int32_t>(xv.w), a1[3], acc1[m]);
+      for (int u = 0; u < kUnroll; ++u) {
+        const int64_t idx = i + static_cast<int64_t>(u) * 32;
+        if (idx < nvec) {
+          const int64_t k = idx << 4;
+          w0v[u] = *reinterpret_cast<const uint4*>(w0 + k);
+          w1v[u] = *reinterpret_cast<const uint4*>(w1 + k);
+          xv[u] = *reinterpret_cast<const uint4*>(xq + k);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kUnroll; ++u) {
+        const int64_t idx = i + static_cast<int64_t>(u) * 32;
+        if (idx < nvec) {
+          const uint4 wv0 = w0v[u];
+          const uint4 wv1 = w1v[u];
+          const uint4 xval = xv[u];
+          acc0[0] = __dp4a(static_cast<int32_t>(xval.x), static_cast<int32_t>(wv0.x), acc0[0]);
+          acc0[0] = __dp4a(static_cast<int32_t>(xval.y), static_cast<int32_t>(wv0.y), acc0[0]);
+          acc0[0] = __dp4a(static_cast<int32_t>(xval.z), static_cast<int32_t>(wv0.z), acc0[0]);
+          acc0[0] = __dp4a(static_cast<int32_t>(xval.w), static_cast<int32_t>(wv0.w), acc0[0]);
+          if (has1) {
+            acc1[0] = __dp4a(static_cast<int32_t>(xval.x), static_cast<int32_t>(wv1.x), acc1[0]);
+            acc1[0] = __dp4a(static_cast<int32_t>(xval.y), static_cast<int32_t>(wv1.y), acc1[0]);
+            acc1[0] = __dp4a(static_cast<int32_t>(xval.z), static_cast<int32_t>(wv1.z), acc1[0]);
+            acc1[0] = __dp4a(static_cast<int32_t>(xval.w), static_cast<int32_t>(wv1.w), acc1[0]);
+          }
+        }
+      }
+    }
+  } else {
+    for (int64_t i = lane; i < nvec; i += 32) {
+      const int64_t k = i << 4;
+      const uint4 wv0 = *reinterpret_cast<const uint4*>(w0 + k);
+      const uint4 wv1 = *reinterpret_cast<const uint4*>(w1 + k);
+      const int32_t a0[4] = {static_cast<int32_t>(wv0.x), static_cast<int32_t>(wv0.y),
+                             static_cast<int32_t>(wv0.z), static_cast<int32_t>(wv0.w)};
+      const int32_t a1[4] = {static_cast<int32_t>(wv1.x), static_cast<int32_t>(wv1.y),
+                             static_cast<int32_t>(wv1.z), static_cast<int32_t>(wv1.w)};
+#pragma unroll
+      for (int m = 0; m < kMaxM; ++m) {
+        if (m < M) {
+          const uint4 xv = *reinterpret_cast<const uint4*>(xq + static_cast<int64_t>(m) * K + k);
+          acc0[m] = __dp4a(static_cast<int32_t>(xv.x), a0[0], acc0[m]);
+          acc0[m] = __dp4a(static_cast<int32_t>(xv.y), a0[1], acc0[m]);
+          acc0[m] = __dp4a(static_cast<int32_t>(xv.z), a0[2], acc0[m]);
+          acc0[m] = __dp4a(static_cast<int32_t>(xv.w), a0[3], acc0[m]);
+          if (has1) {
+            acc1[m] = __dp4a(static_cast<int32_t>(xv.x), a1[0], acc1[m]);
+            acc1[m] = __dp4a(static_cast<int32_t>(xv.y), a1[1], acc1[m]);
+            acc1[m] = __dp4a(static_cast<int32_t>(xv.z), a1[2], acc1[m]);
+            acc1[m] = __dp4a(static_cast<int32_t>(xv.w), a1[3], acc1[m]);
+          }
         }
       }
     }

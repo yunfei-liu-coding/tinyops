@@ -84,7 +84,7 @@ q[m, k]     = clamp(round_half_to_even(x[m, k] / scale[m, g]), -127, 127)
 
 ## 测试
 
-[tests/test_awq.py](../../tests/test_awq.py)（共 140 个用例）覆盖：
+[tests/test_awq.py](../../tests/test_awq.py)（共 145 个用例）覆盖：
 
 - `pack_int4` / `unpack_int4`：int8 / uint8、1-D / 2-D / 3-D 形状、已知 AWQ nibble 顺序、空张量、校验错误；pack→unpack 恒等
 - `quantize_awq_weight`：多组 `(N, K, group_size)`（含 `G=8`、奇数 `G`）× fp32/fp16/bf16 × 对称/非对称；零组、饱和 clamp、重建误差、校验错误
@@ -139,3 +139,36 @@ out = tinyops.awq_moe_hybrid_cpu(
     expert_ids, weights, slot_of_id, hit_counts,
 )
 ```
+
+## GPU 专家缓存算子（moe_cache_remap / moe_cache_fill）
+
+用于“全部专家常驻 pinned host + GPU 每层 LRU 槽位池”的 MoE 推理（如单张 16GB 显卡跑 Qwen4-35B-A3B）。
+两个算子都可直接在 CUDA Graph 内 replay，无需逐层 host 同步：
+
+```python
+# cache state（每层一份，CUDA 张量）：
+#   expert_slot (E,) int32 初始 -1，前 slots 个为 0..slots-1
+#   slot_expert (S,) int32、slot_stamp (S,) int32
+#   ctl int32[4] = [clock, live_slots, job_count, 0]
+#   job_expert / job_slot int32[S]；stats int64[2] = [hits, misses]（可选）
+slot_ids = tinyops.moe_cache_remap(
+    ids, expert_slot, slot_expert, slot_stamp, ctl,
+    job_expert, job_slot, stats=stats,
+)  # ids: int32/int64 1-D CUDA，len <= slots；返回 int32 slot_ids
+
+# 把 miss 专家（由 job_expert/job_slot 指定）从 pinned host 流式拷入 GPU 槽位。
+# host 权重为 AWQ int4 布局：gate_up_qweight (E,K,2I/8) int32、gate_up_scales (E,2I) fp32、
+# down_qweight (E,I,H/8) int32、down_scales (E,H) fp32；GPU 槽位布局首维为 S，
+# scales 为 (S,1,N)；host 必须 pinned + contiguous，GPU 必须 contiguous。
+tinyops.moe_cache_fill(
+    host_gu_qw, host_gu_sc, host_dn_qw, host_dn_sc,
+    gpu_gu_qw, gpu_gu_sc, gpu_dn_qw, gpu_dn_sc,
+    job_expert, job_slot, ctl,
+)
+```
+
+`moe_cache_remap` 为单 block LRU（`key=(stamp+1)<<32|slot`，miss 按 rank 选未 pinned 最小 key 槽位）；
+`moe_cache_fill` 按 `ctl[2]` 个 job 从 pinned host 读取 4 个 plane（16B 向量路径 + 标量 fallback），
+受平台 UVA 读带宽限制（实测约 9–10 GB/s，同尺寸 DMA `cudaMemcpyAsync` 约 27 GB/s）。
+[tests/test_moe_cache.py](../../tests/test_moe_cache.py)（5 个用例）覆盖 LRU 映射（int32/int64）、参数校验、
+pinned host 填充与 CUDA Graph capture/replay。

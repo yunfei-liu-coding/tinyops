@@ -107,6 +107,9 @@ SHAPES = [
     (48, 64, 64, 16, 2, 16, [0, 1, 0]),  # G % 32 != 0 -> naive fallback
     (10, 24, 40, 8, 2, 5, [1, 0]),  # block_m=5, G < BK -> naive fallback
     (64, 16, 64, 64, 2, 8, [0, 1, 1, 0, 1, 0, 0, 1]),  # block_m=8 -> naive fallback
+    (3, 64, 128, 64, 3, 1, [2, 0, 1]),  # block_m=1 decode GEMV
+    (4, 48, 128, 64, 2, 1, [1, 0, 1, 0]),  # block_m=1, N not a multiple of 64
+    (3, 64, 128, 64, 3, 1, [2, -1, 0]),  # block_m=1 skips invalid experts
 ]
 
 
@@ -161,6 +164,7 @@ def test_grouped_gemm_w4a8_bias_dtypes(device, out_dtype, bias_dtype):
         (48, 64, 128, 64, 3, 16, [0, 2, 1]),
         (48, 64, 64, 16, 2, 16, [0, 1, 0]),
         (10, 24, 40, 8, 2, 5, [1, 0]),
+        (4, 48, 128, 64, 2, 1, [1, 0, 1, 0]),
     ],
     ids=str,
 )

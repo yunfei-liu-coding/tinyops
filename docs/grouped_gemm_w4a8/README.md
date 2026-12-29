@@ -44,6 +44,7 @@ grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m
 ### CUDA：手写 int8 Tensor Core kernel（`mma.sync.m16n8k32`）+ 融合 AWQ 解包与分组反量化
 
 - **tile**：`BN = 64`、`BK = 32`、4 warps（128 线程）；`BM = block_m ∈ {16, 32, 64}`，`grid = (ceil(N / 64), num_blocks)`，每个 CUDA block 对应一个 `block_m × 64` 输出 tile 与 `expert_ids[blockIdx.y]` 指定的 expert（结构沿用 `linear_w4a8` 的 kernel 模板，权重/scale/零点按 expert 基址偏移）。
+- **decode GEMV（`block_m == 1`）**：当 `K % 16 == 0`、`K <= 48 KiB` 且 16B 对齐时，`LaunchGroupedGemmW4A8Cuda` 改走 `GroupedGemmW4A8GemvKernel`：`grid = (ceil(N / 64), M)`，每 block 处理一个 assignment 行 × 64 通道 tile（8 warps/256 线程）；warp 内 32 lane 映射为 4 个连续 k 行 × 8 个 AWQ word（每 8 lane 读 32B 连续字，4 个满载 32B sector），每 lane 维护其 AWQ word 内 8 个通道的 int32 累加器，内层按 4×16B 预取展开；每个量化组结束后在 4 个 k 行 lane 间 shuffle 归约并按 `w_scales[g,n] * x_scale` 累加到 fp32，块末经 shared memory 归约 8 个 warp 后加 bias 写回；无效 expert / `r >= num_rows` 直接写 0。
 - **无效 block 快速返回**：`e < 0 || e >= E || m0 >= num_rows` 时直接写 0（不加 bias）并返回；有效 block 中 `r >= num_rows` 的行在 epilogue 也写 0。`num_rows` 在 kernel 内读设备端标量，无 host 同步、兼容 CUDA Graph。
 - **int4 → int8 解包直写 shared memory**：每个 k-tile 128 线程把当前 expert 的 `64 × 32` AWQ int4 权重解包为 int8 `q - zp` 写入 smem（行步长 12 个 4 字节字 = 48 字节，16 字节对齐且 `ldmatrix` 无 bank conflict）。线程映射：`r = tid & 63` 固定输出通道 `n = n0 + r`，`kh = tid >> 6` 负责 16 字节半行；每线程批量加载 16 个 `qweight` 字，提取 nibble 减 `zp` 后按 4 个 int8 打包成一个 uint32 写出；`n >= N` 的通道写 0。
 - **A tile 加载**：`x_q` 每行 32 字节 = 8 个 uint32 字，按 4 字节对齐批量加载（`BM=64` 每线程 4 字、`BM=32` 2 字、`BM=16` 1 字），`gm >= M` 的行置 0。

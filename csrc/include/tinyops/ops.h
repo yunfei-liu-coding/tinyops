@@ -976,6 +976,47 @@ torch::Tensor AwqMoeHybridCpu(const torch::Tensor& hot_assign, const torch::Tens
                               const torch::Tensor& hit_counts);
 
 /*!
+ * \brief Map expert ids to GPU cache slots and update the per-layer LRU cache.
+ *
+ * All state is read and written on the device so the op can run inside a CUDA
+ * graph. ``ids`` length must not exceed the number of slots, which guarantees
+ * every distinct requested expert is either a hit or accepted into a slot.
+ *
+ * \param ids (A,) int32/int64 CUDA expert ids (A <= slots).
+ * \param expert_slot (E,) int32 expert -> slot (-1 when not cached), updated.
+ * \param slot_expert (S,) int32 slot -> expert (-1 when free), updated.
+ * \param slot_stamp (S,) int32 last-use clock per slot, updated.
+ * \param ctl (4,) int32 [clock, live_slots, job_count, reserved], updated.
+ * \param job_expert (S,) int32 missing experts to fetch, updated.
+ * \param job_slot (S,) int32 destination slots, updated.
+ * \param stats (2,) int64 optional [hits, misses] counters, updated in place.
+ * \return Newly allocated int32 (A,) slot ids.
+ */
+torch::Tensor MoeCacheRemap(const torch::Tensor& ids, const torch::Tensor& expert_slot,
+                            const torch::Tensor& slot_expert, const torch::Tensor& slot_stamp,
+                            const torch::Tensor& ctl, const torch::Tensor& job_expert,
+                            const torch::Tensor& job_slot,
+                            const std::optional<torch::Tensor>& stats);
+
+/*!
+ * \brief Copy missing experts from pinned host AWQ weights into GPU cache slots.
+ *
+ * Reads ``ctl[2]`` (job count) and the ``job_expert`` / ``job_slot`` arrays on
+ * the device, then copies gate_up qweight/scales and down qweight/scales for
+ * each job. Host tensors must be contiguous pinned CPU memory in GPU AWQ layout:
+ *   host_gate_up_qweight (E, K, 2I/8) int32, host_gate_up_scales (E, 2I) float32,
+ *   host_down_qweight (E, I, H/8) int32, host_down_scales (E, H) float32.
+ * GPU tensors have the same per-slot layout with leading dimension S.
+ */
+void MoeCacheFill(const torch::Tensor& host_gate_up_qweight,
+                  const torch::Tensor& host_gate_up_scales,
+                  const torch::Tensor& host_down_qweight, const torch::Tensor& host_down_scales,
+                  const torch::Tensor& gate_up_qweight, const torch::Tensor& gate_up_scales,
+                  const torch::Tensor& down_qweight, const torch::Tensor& down_scales,
+                  const torch::Tensor& job_expert, const torch::Tensor& job_slot,
+                  const torch::Tensor& ctl);
+
+/*!
  * \brief Symmetric per-token per-group int8 activation quantization (W4A8).
  *
  * For every row m and group g of G contiguous channels:

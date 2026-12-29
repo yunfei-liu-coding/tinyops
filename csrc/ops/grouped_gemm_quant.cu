@@ -569,6 +569,145 @@ __global__ void GroupedGemmW4A8NaiveKernel(const int8_t* __restrict__ xq,
 }
 
 // ---------------------------------------------------------------------------
+// CUDA: W4A8 decode GEMV (block_m == 1, one expert row per block)
+// ---------------------------------------------------------------------------
+// Each block owns one assignment row r and a 64-channel output tile (8 AWQ
+// words). Every warp covers a subset of the K rows of a quantization group:
+// lanes are laid out as 4 consecutive k-rows x 8 consecutive AWQ words so each
+// warp load is four 32-byte (fully used) sectors. Eight int32 accumulators per
+// lane hold the 8 channels packed in its AWQ word; after each group the 4
+// k-row lanes are shuffled together, scaled, and accumulated in fp32. The
+// per-warp partial sums are reduced through shared memory at the end.
+constexpr int kGemvWarps = 8;
+constexpr int kGemvThreads = kGemvWarps * 32;
+constexpr int kGemvUnroll = 4;
+
+template <typename out_t>
+__global__ void __launch_bounds__(kGemvThreads)
+GroupedGemmW4A8GemvKernel(const int8_t* __restrict__ xq, const float* __restrict__ x_scale,
+                          int x_group, const int32_t* __restrict__ qweight,
+                          const float* __restrict__ w_scales, const int32_t* __restrict__ w_qzeros,
+                          const void* __restrict__ bias, int bias_code,
+                          const void* __restrict__ expert_ids, bool ids64,
+                          const void* __restrict__ num_rows_ptr, bool nr64, out_t* __restrict__ y,
+                          int64_t M, int64_t N, int64_t K, int64_t G, int64_t J, int64_t groups,
+                          int64_t E) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  int8_t* sx = reinterpret_cast<int8_t*>(smem);
+  __shared__ float sp[kGemvWarps][64];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int k_grp = lane >> 3;
+  const int word = lane & 7;
+  const int64_t r = static_cast<int64_t>(blockIdx.y);
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * 64;
+  const int64_t e = ReadIndex(expert_ids, r, ids64);
+  const int64_t nr = num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : M;
+  const int64_t limit = nr < M ? nr : M;
+
+  if (e < 0 || e >= E || r >= limit) {
+    if (tid < 64 && n0 + tid < N) {
+      y[r * N + n0 + tid] = static_cast<out_t>(0);
+    }
+    return;
+  }
+
+  // Stage the int8 activation row in shared memory (16-byte vectors).
+  const int64_t xvec = K >> 4;
+  const uint4* xv = reinterpret_cast<const uint4*>(xq + r * K);
+  uint4* sxv = reinterpret_cast<uint4*>(sx);
+  for (int64_t i = tid; i < xvec; i += kGemvThreads) {
+    sxv[i] = xv[i];
+  }
+  __syncthreads();
+
+  const int64_t j0 = n0 >> 3;
+  const int64_t j = j0 + word;
+  const bool j_valid = j < J;
+  const int32_t* qw_e = qweight + e * K * J;
+  const int32_t* qz_e = w_qzeros + e * groups * J;
+  const float* ws_e = w_scales + e * groups * N;
+
+  float facc[8];
+#pragma unroll
+  for (int c = 0; c < 8; ++c) {
+    facc[c] = 0.0f;
+  }
+
+  for (int64_t g = 0; g < groups; ++g) {
+    int32_t z[8];
+    const int32_t qz = j_valid ? qz_e[g * J + j] : 0;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      z[c] = (qz >> AwqNibbleShift(c)) & 0xF;
+    }
+    int32_t iacc[8];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      iacc[c] = 0;
+    }
+    for (int64_t kl_base = warp * 4 + k_grp; kl_base < G;
+         kl_base += kGemvWarps * 4 * kGemvUnroll) {
+      int32_t qwords[kGemvUnroll];
+      int xks[kGemvUnroll];
+#pragma unroll
+      for (int u = 0; u < kGemvUnroll; ++u) {
+        const int64_t kl = kl_base + static_cast<int64_t>(u) * kGemvWarps * 4;
+        const bool ok = kl < G;
+        const int64_t k_row = g * G + (ok ? kl : 0);
+        qwords[u] = (ok && j_valid) ? qw_e[k_row * J + j] : 0;
+        xks[u] = ok ? static_cast<int>(sx[k_row]) : 0;
+      }
+#pragma unroll
+      for (int u = 0; u < kGemvUnroll; ++u) {
+        const int32_t qword = qwords[u];
+        const int xk = xks[u];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+          const int q = (qword >> AwqNibbleShift(c)) & 0xF;
+          iacc[c] += xk * (q - z[c]);
+        }
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      int32_t v = iacc[c];
+      v += __shfl_down_sync(0xffffffffu, v, 16);
+      v += __shfl_down_sync(0xffffffffu, v, 8);
+      iacc[c] = v;
+    }
+    if (lane < 8 && j_valid) {
+      const float xs = x_group ? x_scale[r * groups + g] : x_scale[r];
+      const float* sp_g = ws_e + g * N + n0 + word * 8;
+#pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        facc[c] += static_cast<float>(iacc[c]) * (sp_g[c] * xs);
+      }
+    }
+  }
+
+  if (lane < 8) {
+    float4* dst = reinterpret_cast<float4*>(&sp[warp][word * 8]);
+    dst[0] = make_float4(facc[0], facc[1], facc[2], facc[3]);
+    dst[1] = make_float4(facc[4], facc[5], facc[6], facc[7]);
+  }
+  __syncthreads();
+  if (tid < 64 && n0 + tid < N) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kGemvWarps; ++w) {
+      sum += sp[w][tid];
+    }
+    if (bias != nullptr) {
+      sum += LoadBias1(bias, e * N + n0 + tid, bias_code);
+    }
+    y[r * N + n0 + tid] = static_cast<out_t>(sum);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // CPU
 // ---------------------------------------------------------------------------
 template <typename out_t>
@@ -705,6 +844,15 @@ void LaunchGroupedGemmW4A8Cuda(const int8_t* xq, const float* x_scale, int x_gro
                                int64_t J, int64_t groups, int64_t E, int64_t block_m,
                                cudaStream_t stream) {
   const int64_t num_blocks = CeilDiv(M, block_m);
+  if (block_m == 1 && K % 16 == 0 && K <= 48 * 1024 && N > 0 && num_blocks <= 65535 &&
+      IsAligned16(xq) && IsAligned16(qweight)) {
+    const dim3 grid(static_cast<unsigned int>(CeilDiv(N, 64)),
+                    static_cast<unsigned int>(num_blocks));
+    GroupedGemmW4A8GemvKernel<out_t><<<grid, kGemvThreads, static_cast<size_t>(K), stream>>>(
+        xq, x_scale, x_group, qweight, w_scales, w_qzeros, bias, bias_code, expert_ids, ids64,
+        num_rows_ptr, nr64, y, M, N, K, G, J, groups, E);
+    return;
+  }
   const bool tiled = block_m == 16 || block_m == 32 || block_m == 64;
   if (tiled && G % kBK == 0 && num_blocks <= 65535) {
     const dim3 grid(static_cast<unsigned int>(CeilDiv(N, kBN)),

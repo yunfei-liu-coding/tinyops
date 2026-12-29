@@ -89,6 +89,8 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `awq_moe_cpu_assign` | `awq_moe_cpu_assign(x, gate_up_qweight_t, gate_up_scales, down_qweight_t, down_scales, token_ids, expert_ids) -> y` | CPU AWQ MoE per-assignment 专家输出（复刻 W4A8 语义） | [docs/awq](docs/awq/README.md) |
 | `awq_moe_cpu` | `awq_moe_cpu(x, gate_up_qweight_t, gate_up_scales, down_qweight_t, down_scales, token_ids, expert_ids, weights) -> y` | CPU AWQ MoE 路由专家计算 + 加权归约 | [docs/awq](docs/awq/README.md) |
 | `awq_moe_hybrid_cpu` | `awq_moe_hybrid_cpu(hot_assign, x, gate_up_qweight_t, gate_up_scales, down_qweight_t, down_scales, expert_ids, weights, slot_of_id, hit_counts) -> y` | CPU+GPU 混合 MoE：热点读 GPU 结果、冷专家 CPU 计算并按 slot 归约 | [docs/awq](docs/awq/README.md) |
+| `moe_cache_remap` | `moe_cache_remap(ids, expert_slot, slot_expert, slot_stamp, ctl, job_expert, job_slot, stats=None) -> slot_ids` | GPU 专家缓存 LRU 映射：命中返回槽位，miss 分配 victim 并写填充任务队列 | [docs/awq](docs/awq/README.md) |
+| `moe_cache_fill` | `moe_cache_fill(host_gu_qw, host_gu_sc, host_dn_qw, host_dn_sc, gu_qw, gu_sc, dn_qw, dn_sc, job_expert, job_slot, ctl) -> None` | 从 pinned host AWQ int4 权重流式填充 GPU 专家槽位（CUDA Graph 兼容） | [docs/awq](docs/awq/README.md) |
 | `quantize_per_token_group_int8` | `quantize_per_token_group_int8(x, group_size=128) -> (q, scale)` | per-token per-group 对称 int8 量化（W4A8 激活） | [docs/awq](docs/awq/README.md) |
 | `linear_w4a16` | `linear_w4a16(x, qweight, scales, qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A16 GEMM（实时反量化 + Tensor Core） | [docs/linear_w4a16](docs/linear_w4a16/README.md) |
 | `linear_w4a8` | `linear_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, bias=None, out_dtype=None) -> y` | AWQ W4A8 GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/linear_w4a8](docs/linear_w4a8/README.md) |
@@ -98,7 +100,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 | `moe_permute` | `moe_permute(x, sorted_token_ids, topk) -> permuted` | 按 expert 重排 token 行（padding 置零，任意 dtype） | [docs/moe_permute](docs/moe_permute/README.md) |
 | `grouped_gemm` | `grouped_gemm(x, weight, expert_ids, block_m, bias=None, num_rows=None) -> y` | 分组 expert GEMM（fp16/bf16 Tensor Core 路径 + fp32 SIMT，支持 padding block 跳过） | [docs/grouped_gemm](docs/grouped_gemm/README.md) |
 | `grouped_gemm_w8a8` | `grouped_gemm_w8a8(x_q, x_scale, w_q, w_scale, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 W8A8 分组 expert GEMM（int8 Tensor Core + 融合反量化/bias） | [docs/grouped_gemm_w8a8](docs/grouped_gemm_w8a8/README.md) |
-| `grouped_gemm_w4a8` | `grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 AWQ W4A8 分组 expert GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化） | [docs/grouped_gemm_w4a8](docs/grouped_gemm_w4a8/README.md) |
+| `grouped_gemm_w4a8` | `grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m, bias=None, num_rows=None, out_dtype=None) -> y` | 量化 AWQ W4A8 分组 expert GEMM（int4→int8 解包 + int8 Tensor Core + 分组反量化；`block_m=1` 走 decode GEMV） | [docs/grouped_gemm_w4a8](docs/grouped_gemm_w4a8/README.md) |
 | `moe_fused_gate` | `moe_fused_gate(scores, topk, bias=None, scoring_func="softmax", normalize=True, routed_scaling_factor=1.0, num_expert_group=1, topk_group=1) -> (weights, ids)` | 融合 MoE router 门控（softmax/sigmoid/sqrtsoftplus + correction bias + 分组 top-k + 重归一化/缩放） | [docs/moe_fused_gate](docs/moe_fused_gate/README.md) |
 | `router_gemv` | `router_gemv(x, weight) -> logits` | 小 M router logits GEMV（`y = x @ weight^T`，float32 输出，decode 路由） | [docs/router_gemv](docs/router_gemv/README.md) |
 | `moe_permute_quant` | `moe_permute_quant(x, sorted_token_ids, topk, group_size=0) -> (q, scale)` | 融合 expert token 重排 + 对称 int8 量化（per-token / per-token-group） | [docs/moe_permute_quant](docs/moe_permute_quant/README.md) |
@@ -184,7 +186,7 @@ y_w4a8 = tinyops.linear_w4a8(xq_g, xs_g, qw, awq_scales.float(), qzeros, out_dty
 python -m pytest -q
 ```
 
-共 8464 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
+共 8505 个用例（各算子明细见 [docs/details.md](docs/details.md#测试用例分布)），覆盖 3 种 dtype × CPU/CUDA × 多 shape、极值与非法输入校验、CUDA Graph capture/replay、非默认 stream 与显式 `stream=` 参数。
 
 ## 目录结构
 
