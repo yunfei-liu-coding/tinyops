@@ -213,13 +213,17 @@ __device__ __forceinline__ void CopyPlane(const FillPlane& pl, size_t jobs,
 __global__ void __launch_bounds__(kCacheThreads)
 FillKernel(FillPlane gu_q, FillPlane gu_s, FillPlane dn_q, FillPlane dn_s,
            const int32_t* __restrict__ job_expert, const int32_t* __restrict__ job_slot,
-           const uint32_t* __restrict__ ctl) {
+           const uint32_t* __restrict__ ctl, int plane_mask) {
   const size_t jobs = ctl[2];
   if (jobs == 0) return;
-  CopyPlane(gu_q, jobs, job_expert, job_slot);
-  CopyPlane(gu_s, jobs, job_expert, job_slot);
-  CopyPlane(dn_q, jobs, job_expert, job_slot);
-  CopyPlane(dn_s, jobs, job_expert, job_slot);
+  if (plane_mask & 1) {
+    CopyPlane(gu_q, jobs, job_expert, job_slot);
+    CopyPlane(gu_s, jobs, job_expert, job_slot);
+  }
+  if (plane_mask & 2) {
+    CopyPlane(dn_q, jobs, job_expert, job_slot);
+    CopyPlane(dn_s, jobs, job_expert, job_slot);
+  }
 }
 
 void CheckGpuContiguous(const torch::Tensor& t, const char* name, c10::ScalarType dtype,
@@ -291,7 +295,7 @@ void MoeCacheFill(const torch::Tensor& host_gate_up_qweight,
                   const torch::Tensor& gate_up_qweight, const torch::Tensor& gate_up_scales,
                   const torch::Tensor& down_qweight, const torch::Tensor& down_scales,
                   const torch::Tensor& job_expert, const torch::Tensor& job_slot,
-                  const torch::Tensor& ctl) {
+                  const torch::Tensor& ctl, int64_t plane_mask) {
   TORCH_CHECK(host_gate_up_qweight.device().is_cpu() && host_gate_up_qweight.is_contiguous() &&
                   host_gate_up_qweight.scalar_type() == at::kInt &&
                   host_gate_up_qweight.dim() == 3,
@@ -349,6 +353,8 @@ void MoeCacheFill(const torch::Tensor& host_gate_up_qweight,
   TORCH_CHECK(ctl.size(0) == 4, "tinyops.moe_cache_fill: ctl must have 4 elements");
   TORCH_CHECK(job_expert.size(0) >= slots && job_slot.size(0) >= slots,
               "tinyops.moe_cache_fill: job arrays must have at least slots elements");
+  TORCH_CHECK(plane_mask >= 1 && plane_mask <= 3,
+              "tinyops.moe_cache_fill: plane_mask must be 1 (gate_up), 2 (down) or 3 (both)");
 
   c10::cuda::CUDAGuard guard(device);
   FillPlane gu_q{host_gate_up_qweight.data_ptr(), gate_up_qweight.data_ptr(),
@@ -362,7 +368,7 @@ void MoeCacheFill(const torch::Tensor& host_gate_up_qweight,
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   FillKernel<<<kFillBlocks, kCacheThreads, 0, stream>>>(
       gu_q, gu_s, dn_q, dn_s, job_expert.data_ptr<int32_t>(), job_slot.data_ptr<int32_t>(),
-      reinterpret_cast<const uint32_t*>(ctl.data_ptr<int32_t>()));
+      reinterpret_cast<const uint32_t*>(ctl.data_ptr<int32_t>()), static_cast<int>(plane_mask));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

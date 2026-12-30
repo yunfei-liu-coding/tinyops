@@ -153,6 +153,7 @@ TORCH_LIBRARY(tinyops, m) {
   // Fused SwiGLU + per-token int8 quantization: returns (q int8, scale fp32)
   m.def("silu_and_mul_quant(Tensor gate, Tensor up) -> (Tensor, Tensor)");
   m.def("silu_and_mul_quant_split(Tensor gate_up, int inter) -> (Tensor, Tensor)");
+  m.def("linear_w8a8_swiglu_quant(Tensor x, Tensor wq, Tensor ws, Tensor sw, Tensor max_buf, Tensor counter, int inter) -> (Tensor, Tensor)");
   // Fused MoE epilogue: routed sum (assignment order) + shared expert gate + add
   m.def("moe_finalize_shared(Tensor down, Tensor topk_weights, Tensor shared, Tensor x, "
         "Tensor gate_w, int topk, int num_tokens) -> Tensor");
@@ -201,7 +202,15 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("moe_cache_fill(Tensor host_gate_up_qweight, Tensor host_gate_up_scales, "
         "Tensor host_down_qweight, Tensor host_down_scales, Tensor gate_up_qweight, "
         "Tensor gate_up_scales, Tensor down_qweight, Tensor down_scales, Tensor job_expert, "
-        "Tensor job_slot, Tensor ctl) -> ()");
+        "Tensor job_slot, Tensor ctl, int plane_mask=3) -> ()");
+  // Spill MoE: async CPU off-card experts over a pinned-host ring
+  m.def("spill_moe_register(Tensor host_gate_up_qweight, Tensor host_gate_up_scales, "
+        "Tensor host_down_qweight, Tensor host_down_scales, Tensor ids_host, Tensor x_host, "
+        "Tensor w_host, Tensor assign_host, int hidden, int inter, int topk, int max_rows) -> int");
+  m.def("spill_moe_ring(int token, Tensor ids, Tensor x, Tensor weights, Tensor slot_table, "
+        "Tensor mapped_out, Tensor weights_out, Tensor stats) -> ()");
+  m.def("spill_moe_finalize(Tensor down, Tensor weights, Tensor orig_weights, Tensor shared, "
+        "Tensor x, Tensor gate_w, int token, int topk, int num_tokens) -> Tensor");
   // Symmetric per-token per-group int8 quantization: returns (q int8, scale fp32)
   m.def("quantize_per_token_group_int8(Tensor x, int group_size=128) -> (Tensor, Tensor)");
   // W4A16 AWQ linear: y = x @ dequant(qweight, scales, qzeros)^T + bias
@@ -353,6 +362,10 @@ TORCH_LIBRARY(tinyops, m) {
         "Tensor? mrope_axis_map=None) -> Tensor[]");
   m.def("fused_hc_mix(Tensor x, Tensor norm_weight, Tensor w_down, Tensor w_up, int hc, "
         "float eps) -> (Tensor, Tensor)");
+  m.def("hc_mix_int8(Tensor x, Tensor w_down_q, Tensor w_down_s, Tensor w_up_q, "
+        "Tensor w_up_s, int hc) -> Tensor");
+  m.def("fused_hc_mix_int8(Tensor x, Tensor norm_weight, Tensor w_down_q, Tensor w_down_s, "
+        "Tensor w_up_q, Tensor w_up_s, int hc, float eps) -> (Tensor, Tensor)");
   m.def("rope_norm_store_kv(Tensor q, Tensor k, Tensor v, Tensor cos, Tensor sin, "
         "Tensor k_cache, Tensor v_cache, Tensor block_ids, Tensor offsets, "
         "Tensor? q_weight=None, Tensor? k_weight=None, float eps=1e-6, int qk_norm_policy=0, "
@@ -423,6 +436,7 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("dequantize", &tinyops::Dequantize);
   m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
   m.impl("silu_and_mul_quant_split", &tinyops::SiluAndMulQuantSplit);
+  m.impl("linear_w8a8_swiglu_quant", &tinyops::LinearW8A8SwigluQuant);
   m.impl("moe_finalize_shared", &tinyops::MoeFinalizeShared);
   m.impl("kv_cache_write_pos", &tinyops::KvCacheWritePos);
   m.impl("dflash2_grouped_conv", &tinyops::Dflash2GroupedConv);
@@ -441,6 +455,9 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("awq_moe_hybrid_cpu", &tinyops::AwqMoeHybridCpu);
   m.impl("moe_cache_remap", &tinyops::MoeCacheRemap);
   m.impl("moe_cache_fill", &tinyops::MoeCacheFill);
+  m.impl("spill_moe_register", &tinyops::SpillMoeRegister);
+  m.impl("spill_moe_ring", &tinyops::SpillMoeRing);
+  m.impl("spill_moe_finalize", &tinyops::SpillMoeFinalize);
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);
@@ -503,6 +520,8 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("mxfp8_dequantize", &tinyops::Mxfp8Dequantize);
   m.impl("fused_qk_gemma_rmsnorm_rope_gate", &tinyops::FusedQkGemmaRmsnormRopeGate);
   m.impl("fused_hc_mix", &tinyops::FusedHcMix);
+  m.impl("hc_mix_int8", &tinyops::HcMixInt8);
+  m.impl("fused_hc_mix_int8", &tinyops::FusedHcMixInt8);
   m.impl("rope_norm_store_kv", &tinyops::RopeNormStoreKv);
   m.impl("fused_qkvzba_split_reshape_cat", &tinyops::FusedQkvzbaSplitReshapeCat);
   m.impl("fused_sampler", &tinyops::FusedSampler);
@@ -567,6 +586,7 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("dequantize", &tinyops::Dequantize);
   m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
   m.impl("silu_and_mul_quant_split", &tinyops::SiluAndMulQuantSplit);
+  m.impl("linear_w8a8_swiglu_quant", &tinyops::LinearW8A8SwigluQuant);
   m.impl("moe_finalize_shared", &tinyops::MoeFinalizeShared);
   m.impl("kv_cache_write_pos", &tinyops::KvCacheWritePos);
   m.impl("dflash2_grouped_conv", &tinyops::Dflash2GroupedConv);
@@ -585,6 +605,9 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("awq_moe_hybrid_cpu", &tinyops::AwqMoeHybridCpu);
   m.impl("moe_cache_remap", &tinyops::MoeCacheRemap);
   m.impl("moe_cache_fill", &tinyops::MoeCacheFill);
+  m.impl("spill_moe_register", &tinyops::SpillMoeRegister);
+  m.impl("spill_moe_ring", &tinyops::SpillMoeRing);
+  m.impl("spill_moe_finalize", &tinyops::SpillMoeFinalize);
   m.impl("quantize_per_token_group_int8", &tinyops::QuantizePerTokenGroupInt8);
   m.impl("linear_w4a16", &tinyops::LinearW4A16);
   m.impl("linear_w4a8", &tinyops::LinearW4A8);
@@ -647,6 +670,8 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("mxfp8_dequantize", &tinyops::Mxfp8Dequantize);
   m.impl("fused_qk_gemma_rmsnorm_rope_gate", &tinyops::FusedQkGemmaRmsnormRopeGate);
   m.impl("fused_hc_mix", &tinyops::FusedHcMix);
+  m.impl("hc_mix_int8", &tinyops::HcMixInt8);
+  m.impl("fused_hc_mix_int8", &tinyops::FusedHcMixInt8);
   m.impl("rope_norm_store_kv", &tinyops::RopeNormStoreKv);
   m.impl("fused_qkvzba_split_reshape_cat", &tinyops::FusedQkvzbaSplitReshapeCat);
   m.impl("fused_sampler", &tinyops::FusedSampler);

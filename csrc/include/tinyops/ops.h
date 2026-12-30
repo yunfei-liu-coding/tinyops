@@ -1007,6 +1007,8 @@ torch::Tensor MoeCacheRemap(const torch::Tensor& ids, const torch::Tensor& exper
  *   host_gate_up_qweight (E, K, 2I/8) int32, host_gate_up_scales (E, 2I) float32,
  *   host_down_qweight (E, I, H/8) int32, host_down_scales (E, H) float32.
  * GPU tensors have the same per-slot layout with leading dimension S.
+ * ``plane_mask`` selects the planes to copy: bit 0 = gate_up qweight/scales,
+ * bit 1 = down qweight/scales (3 copies both).
  */
 void MoeCacheFill(const torch::Tensor& host_gate_up_qweight,
                   const torch::Tensor& host_gate_up_scales,
@@ -1014,7 +1016,7 @@ void MoeCacheFill(const torch::Tensor& host_gate_up_qweight,
                   const torch::Tensor& gate_up_qweight, const torch::Tensor& gate_up_scales,
                   const torch::Tensor& down_qweight, const torch::Tensor& down_scales,
                   const torch::Tensor& job_expert, const torch::Tensor& job_slot,
-                  const torch::Tensor& ctl);
+                  const torch::Tensor& ctl, int64_t plane_mask);
 
 /*!
  * \brief Symmetric per-token per-group int8 activation quantization (W4A8).
@@ -1620,6 +1622,28 @@ std::tuple<torch::Tensor, torch::Tensor> FusedHcMix(const torch::Tensor& x,
                                                     double eps);
 
 /*!
+ * \brief Qwen4 mHC mix with per-row symmetric int8 weights (W8A16).
+ *
+ * Same math as ``hc_mix``; ``w_down_q`` (L, K) and ``w_up_q`` (K, L) are int8
+ * with float32 row scales ``w_down_s`` (L,) and ``w_up_s`` (K,). Activations
+ * stay in x's dtype. Small batches (M <= 8) run dedicated SIMT kernels; larger
+ * batches dequantize the weights and reuse ``hc_mix``.
+ */
+torch::Tensor HcMixInt8(const torch::Tensor& x, const torch::Tensor& w_down_q,
+                        const torch::Tensor& w_down_s, const torch::Tensor& w_up_q,
+                        const torch::Tensor& w_up_s, int64_t hc);
+
+/*!
+ * \brief ``grouped_gemma_rmsnorm`` followed by ``HcMixInt8`` in one op.
+ *
+ * \return A tuple (normed (T, hc * hidden), mixed (T, hidden)).
+ */
+std::tuple<torch::Tensor, torch::Tensor> FusedHcMixInt8(
+    const torch::Tensor& x, const torch::Tensor& norm_weight, const torch::Tensor& w_down_q,
+    const torch::Tensor& w_down_s, const torch::Tensor& w_up_q, const torch::Tensor& w_up_s,
+    int64_t hc, double eps);
+
+/*!
  * \brief Fused QK RoPE + optional RMSNorm + paged KV cache write.
  *
  * q: (T, Hq, D); k/v: (T, Hk, D); cos/sin: fp32 broadcastable to (T, Hq, D)
@@ -1926,6 +1950,79 @@ void ReshapeAndCacheFlash(const torch::Tensor& key, const torch::Tensor& value,
  */
 std::tuple<torch::Tensor, torch::Tensor> SiluAndMulQuantSplit(const torch::Tensor& gate_up,
                                                               int64_t inter);
+
+/*!
+ * \brief Fused W8A8 GEMV gate_up + SwiGLU + per-token int8 quantize (shared expert).
+ *
+ * x: contiguous (M, K) floating tensor with 1 <= M <= 8; wq: contiguous int8
+ * (2 * inter, K) with float32 row scales ws (2 * inter,). Persistent workspaces:
+ * sw float32 (>= M, inter), max_buf/counter int32 (>= M,) zero-initialized
+ * (reset by the last block of each row before returning). Returns (q, scale)
+ * with the same rounding as quantize_per_token + linear_w8a8 + silu_and_mul_quant_split.
+ */
+std::tuple<torch::Tensor, torch::Tensor> LinearW8A8SwigluQuant(
+    const torch::Tensor& x, const torch::Tensor& wq, const torch::Tensor& ws,
+    const torch::Tensor& sw, const torch::Tensor& max_buf, const torch::Tensor& counter,
+    int64_t inter);
+
+/*!
+ * \brief Compute one AWQ W4A8 expert on the CPU from cache-layout host weights.
+ *
+ * ``gu_qw_kj`` has shape (hidden, 2 * inter / 8) and ``dn_qw_kj`` has shape
+ * (inter, hidden / 8) (the GPU AWQ layout used by the pinned host cache),
+ * with per-channel float32 scales. ``xq_row`` holds the per-token quantized
+ * int8 activation values as float32 and ``xs`` its scale. The output row is
+ * written as float32 values already rounded to bfloat16 (matching the GPU
+ * W4A8 path's intermediate roundings).
+ */
+void AwqMoeExpertRowKjCpu(const float* xq_row, float xs, int64_t hidden, int64_t inter,
+                          const int32_t* gu_qw_kj, const float* gu_sc,
+                          const int32_t* dn_qw_kj, const float* dn_sc, float* out_row);
+
+/*!
+ * \brief Register one layer for spill MoE (async CPU off-card experts).
+ *
+ * Host tensors must be pinned CPU memory; ``hidden/inter/topk`` describe the
+ * layer; ``max_rows`` is the maximum token batch supported by the host buffers.
+ * Returns an opaque token used by ``SpillMoeRing`` / ``SpillMoeFinalize``.
+ */
+int64_t SpillMoeRegister(const torch::Tensor& host_gate_up_qweight,
+                         const torch::Tensor& host_gate_up_scales,
+                         const torch::Tensor& host_down_qweight,
+                         const torch::Tensor& host_down_scales,
+                         const torch::Tensor& ids_host, const torch::Tensor& x_host,
+                         const torch::Tensor& w_host, const torch::Tensor& assign_host,
+                         int64_t hidden, int64_t inter, int64_t topk, int64_t max_rows);
+
+/*!
+ * \brief GPU ring kernel for spill MoE: classify assignments, copy inputs to
+ * pinned host memory and signal the CPU worker.
+ *
+ * ids: (T, topk) int32 CUDA; x: (T, hidden) bf16 CUDA; weights: (T, topk)
+ * float32 CUDA; slot_table: (E,) int32 CUDA (>= 0 for on-card experts).
+ * mapped_out: (T * topk,) int32 CUDA receiving slot ids (dummy 0 for misses);
+ * weights_out: (T * topk,) float32 CUDA receiving weights (-1 for misses);
+ * stats: optional int64 CUDA (2,) cache counters (misses added to index 1).
+ */
+void SpillMoeRing(int64_t token, const torch::Tensor& ids, const torch::Tensor& x,
+                  const torch::Tensor& weights, const torch::Tensor& slot_table,
+                  const torch::Tensor& mapped_out, const torch::Tensor& weights_out,
+                  const torch::Tensor& stats);
+
+/*!
+ * \brief GPU fused finalize for spill MoE: wait for the CPU worker, then sum
+ * the top-k assignments in order (GPU down rows for hits, pinned CPU rows for
+ * misses), apply the shared-expert gate and add, with the exact rounding
+ * order of ``MoeFinalizeShared``.
+ *
+ * down: (T * topk, H) CUDA; weights: (T, topk) float32 CUDA with -1 marking
+ * misses; orig_weights: (T, topk) float32 CUDA; shared/x: (T, H) CUDA;
+ * gate_w: (H,) CUDA. Returns (T, H).
+ */
+torch::Tensor SpillMoeFinalize(const torch::Tensor& down, const torch::Tensor& weights,
+                               const torch::Tensor& orig_weights, const torch::Tensor& shared,
+                               const torch::Tensor& x, const torch::Tensor& gate_w,
+                               int64_t token, int64_t topk, int64_t num_tokens);
 
 /*!
  * \brief Fused MoE epilogue: assignment-order routed sum + shared-expert gate + add.

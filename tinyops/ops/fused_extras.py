@@ -25,6 +25,37 @@ def silu_and_mul_quant_split(
     )
 
 
+def linear_w8a8_swiglu_quant(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    ws: torch.Tensor,
+    sw: torch.Tensor,
+    max_buf: torch.Tensor,
+    counter: torch.Tensor,
+    inter: int,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused W8A8 gate_up GEMV + SwiGLU + per-token int8 quantize.
+
+    ``x`` is ``(M, K)`` with ``1 <= M <= 8``; ``wq`` int8 ``(2*inter, K)`` and
+    ``ws`` float32 ``(2*inter,)``. ``sw`` (float32 ``(>=M, inter)``), ``max_buf``
+    and ``counter`` (int32 ``(>=M,)``, zero-initialized) are persistent
+    workspaces reset by the kernel itself.
+    """
+    return call_with_stream(
+        stream,
+        _ext.get_namespace().linear_w8a8_swiglu_quant,
+        x,
+        wq,
+        ws,
+        sw,
+        max_buf,
+        counter,
+        int(inter),
+    )
+
+
 def moe_finalize_shared(
     down: torch.Tensor,
     topk_weights: torch.Tensor,

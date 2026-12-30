@@ -38,6 +38,7 @@ from .dflash2 import (
 from .fused_extras import (
     batch_copy,
     kv_cache_write_pos,
+    linear_w8a8_swiglu_quant,
     moe_finalize_shared,
     silu_and_mul_quant_split,
 )
@@ -80,7 +81,7 @@ from .gelu_tanh import gelu_tanh
 from .gemma_rmsnorm import gemma_rmsnorm
 from .grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
 from .hc_combine import hc_combine, hc_combine_norm
-from .hc_mix import hc_mix
+from .hc_mix import fused_hc_mix_int8, hc_mix, hc_mix_int8
 from .gemma_rmsnorm_quant import add_gemma_rmsnorm_quant, gemma_rmsnorm_quant
 from .l2_norm import l2_norm
 from .layernorm import layernorm
@@ -107,7 +108,13 @@ from .moe import (
     shared_expert_gate,
     topk_softmax,
 )
-from .moe_cache import moe_cache_fill, moe_cache_remap
+from .moe_cache import (
+    moe_cache_fill,
+    moe_cache_remap,
+    spill_moe_finalize,
+    spill_moe_register,
+    spill_moe_ring,
+)
 from .mrope_cos_sin import mrope_cos_sin
 from .pack_rows import pack_rows, unpad
 from .paged_kv_write import paged_kv_write
@@ -211,6 +218,8 @@ __all__ = [
     "hc_combine",
     "hc_combine_norm",
     "hc_mix",
+    "hc_mix_int8",
+    "fused_hc_mix_int8",
     "l2_norm",
     "layernorm",
     "linear",
@@ -225,6 +234,9 @@ __all__ = [
     "moe_align_block_size",
     "moe_cache_fill",
     "moe_cache_remap",
+    "spill_moe_finalize",
+    "spill_moe_register",
+    "spill_moe_ring",
     "moe_permute",
     "moe_sum_reduce",
     "moe_topk_sum",
@@ -278,6 +290,7 @@ __all__ = [
     "silu",
     "silu_and_mul",
     "silu_and_mul_quant",
+    "linear_w8a8_swiglu_quant",
     "sinusoidal_time_embed",
     "unpack_int4",
     "unpad",

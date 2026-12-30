@@ -194,6 +194,54 @@ inline void AwqDotGroup8(const int32_t* row, const float* x, int64_t K, float* o
 #endif
 }
 
+// Same dot product for the GPU AWQ layout (K, J): q_kj[k * J + j] holds the
+// packed 8-channel group j of row k.
+inline void AwqDotGroup8Kj(const int32_t* q_kj, int64_t J, int64_t j, const float* x, int64_t K,
+                           float* out8) {
+#ifdef TINYOPS_AWQ_GEMV_SSE2
+  const __m128i eight = _mm_set1_epi32(8);
+  const __m128i mask = _mm_set1_epi8(0x0F);
+  const __m128i zero = _mm_setzero_si128();
+  __m128 acc_lo = _mm_setzero_ps();
+  __m128 acc_hi = _mm_setzero_ps();
+  const int32_t* col = q_kj + j;
+  for (int64_t k = 0; k < K; ++k) {
+    const uint32_t w = static_cast<uint32_t>(col[k * J]);
+    const __m128 xv = _mm_set1_ps(x[k]);
+    const __m128i v = _mm_cvtsi32_si128(static_cast<int>(w));
+    const __m128i lo = _mm_and_si128(v, mask);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+    const __m128i words = _mm_unpacklo_epi8(_mm_unpacklo_epi8(lo, hi), zero);
+    const __m128i a = _mm_unpacklo_epi16(words, zero);
+    const __m128i b = _mm_unpackhi_epi16(words, zero);
+    const __m128i q_lo = _mm_unpacklo_epi32(a, b);
+    const __m128i q_hi = _mm_unpackhi_epi32(a, b);
+    acc_lo = _mm_add_ps(acc_lo, _mm_mul_ps(xv, _mm_cvtepi32_ps(_mm_sub_epi32(q_lo, eight))));
+    acc_hi = _mm_add_ps(acc_hi, _mm_mul_ps(xv, _mm_cvtepi32_ps(_mm_sub_epi32(q_hi, eight))));
+  }
+  alignas(16) float acc[8];
+  _mm_store_ps(acc, acc_lo);
+  _mm_store_ps(acc + 4, acc_hi);
+  for (int c = 0; c < 8; ++c) {
+    out8[c] = acc[c];
+  }
+#else
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const int32_t* col = q_kj + j;
+  for (int64_t k = 0; k < K; ++k) {
+    const uint32_t w = static_cast<uint32_t>(col[k * J]);
+    const float xv = x[k];
+    for (int c = 0; c < 8; ++c) {
+      const int shift = AwqNibbleShift(c);
+      acc[c] += xv * static_cast<float>(static_cast<int>((w >> shift) & 0xF) - 8);
+    }
+  }
+  for (int c = 0; c < 8; ++c) {
+    out8[c] = acc[c];
+  }
+#endif
+}
+
 template <typename scalar_t>
 void AwqGemvCpuImpl(const float* x, const int32_t* qweight_t, const float* scales,
                     scalar_t* y, int64_t M, int64_t K, int64_t J) {
@@ -604,6 +652,54 @@ torch::Tensor AwqMoeHybridCpu(const torch::Tensor& hot_assign, const torch::Tens
         }
       });
   return out;
+}
+
+void AwqMoeExpertRowKjCpu(const float* xq_row, float xs, int64_t hidden, int64_t inter,
+                          const int32_t* gu_qw_kj, const float* gu_sc,
+                          const int32_t* dn_qw_kj, const float* dn_sc, float* out_row) {
+  const int64_t j_gu = 2 * inter / 8;
+  const int64_t j_dn = hidden / 8;
+  auto& pool = GemvThreadPool::instance();
+  std::vector<float> gu_buf(static_cast<size_t>(2 * inter));
+  std::vector<float> act_buf(static_cast<size_t>(inter));
+  pool.run(j_gu, [&](int64_t j0, int64_t j1) {
+    for (int64_t j = j0; j < j1; ++j) {
+      float acc[8];
+      AwqDotGroup8Kj(gu_qw_kj, j_gu, j, xq_row, hidden, acc);
+      for (int c = 0; c < 8; ++c) {
+        const float val = acc[c] * (xs * gu_sc[j * 8 + c]);
+        gu_buf[static_cast<size_t>(j * 8 + c)] = RoundToDtype<at::BFloat16>(val);
+      }
+    }
+  });
+  float act_max = 0.0f;
+  for (int64_t i = 0; i < inter; ++i) {
+    const float g = gu_buf[static_cast<size_t>(i)];
+    const float y =
+        SiluMulQuantValueDet<at::BFloat16>(g, gu_buf[static_cast<size_t>(inter + i)]);
+    act_buf[static_cast<size_t>(i)] = y;
+    act_max = std::max(act_max, std::fabs(y));
+  }
+  const float act_s = act_max / 127.0f;
+  if (act_s == 0.0f) {
+    std::fill(act_buf.begin(), act_buf.end(), 0.0f);
+  } else {
+    for (int64_t i = 0; i < inter; ++i) {
+      const int iv = static_cast<int>(std::nearbyint(act_buf[static_cast<size_t>(i)] / act_s));
+      act_buf[static_cast<size_t>(i)] =
+          static_cast<float>(iv < -127 ? -127 : (iv > 127 ? 127 : iv));
+    }
+  }
+  pool.run(j_dn, [&](int64_t j0, int64_t j1) {
+    for (int64_t j = j0; j < j1; ++j) {
+      float acc[8];
+      AwqDotGroup8Kj(dn_qw_kj, j_dn, j, act_buf.data(), inter, acc);
+      for (int c = 0; c < 8; ++c) {
+        const float val = acc[c] * (act_s * dn_sc[j * 8 + c]);
+        out_row[j * 8 + c] = RoundToDtype<at::BFloat16>(val);
+      }
+    }
+  });
 }
 
 }  // namespace tinyops
