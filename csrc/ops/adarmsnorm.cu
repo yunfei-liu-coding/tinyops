@@ -143,30 +143,125 @@ __global__ void AdaRmsNormKernel(const scalar_t* __restrict__ x,
   }
 }
 
+// Single global read of x: fp32 values are cached in registers between the
+// sum-of-squares pass and the modulation pass.
+template <typename scalar_t, int kThreads, int kVecs>
+__global__ void AdaRmsNormCachedKernel(const scalar_t* __restrict__ x,
+                                       const scalar_t* __restrict__ modulation,
+                                       scalar_t* __restrict__ out, scalar_t* __restrict__ gate,
+                                       int64_t rows, int64_t hidden, int64_t group, float eps) {
+  using Traits = RowVecTraits<scalar_t>;
+  constexpr int kElems = Traits::kElems;
+  __shared__ float shared[kThreads / 32];
+  const int tid = threadIdx.x;
+  const int64_t nvec = hidden / kElems;
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const int64_t mod_row = row / group;
+    const scalar_t* mod = modulation + mod_row * (3 * hidden);
+    const scalar_t* scale_p = mod;
+    const scalar_t* shift_p = mod + hidden;
+    const bool write_gate = (row % group) == 0;
+    const typename Traits::Raw* xv =
+        reinterpret_cast<const typename Traits::Raw*>(x + row * hidden);
+    const typename Traits::Raw* sv = reinterpret_cast<const typename Traits::Raw*>(scale_p);
+    const typename Traits::Raw* shv = reinterpret_cast<const typename Traits::Raw*>(shift_p);
+    typename Traits::Raw* yv =
+        reinterpret_cast<typename Traits::Raw*>(out + row * hidden);
+    float cached[kVecs][kElems];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        Traits::Unpack(xv[i], cached[j]);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          sum_sq += cached[j][k] * cached[j][k];
+        }
+      }
+    }
+    const float inv_rms =
+        rsqrtf(BlockReduceSum<kThreads>(sum_sq, shared) / static_cast<float>(hidden) + eps);
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        float s[kElems];
+        float sh[kElems];
+        Traits::Unpack(sv[i], s);
+        Traits::Unpack(shv[i], sh);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          cached[j][k] = cached[j][k] * inv_rms * (1.0f + s[k]) + sh[k];
+        }
+        yv[i] = Traits::Pack(cached[j]);
+      }
+    }
+    if (write_gate) {
+      const typename Traits::Raw* gv =
+          reinterpret_cast<const typename Traits::Raw*>(mod + 2 * hidden);
+      typename Traits::Raw* gov =
+          reinterpret_cast<typename Traits::Raw*>(gate + mod_row * hidden);
+      for (int64_t i = tid; i < nvec; i += kThreads) {
+        gov[i] = gv[i];
+      }
+    }
+  }
+}
+
 template <typename scalar_t>
 void LaunchAdaRmsNormCuda(const scalar_t* x, const scalar_t* modulation, scalar_t* out,
                           scalar_t* gate, int64_t rows, int64_t hidden, int64_t group, float eps,
                           cudaStream_t stream) {
+  constexpr int64_t kMaxBlocks = 65535;
+  const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
   if constexpr (!std::is_same_v<scalar_t, double>) {
     constexpr int kElems = RowVecTraits<scalar_t>::kElems;
     const bool vectorized = hidden % kElems == 0 && IsAligned16(x) && IsAligned16(modulation) &&
                             IsAligned16(out) && IsAligned16(gate);
-    const int64_t work = vectorized ? hidden / kElems : hidden;
-    constexpr int64_t kMaxBlocks = 65535;
-    const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
-    if (work <= 32) {
-      AdaRmsNormKernel<scalar_t, 32><<<blocks, 32, 0, stream>>>(x, modulation, out, gate, rows,
-                                                                hidden, group, eps, vectorized);
-    } else if (work <= 64) {
-      AdaRmsNormKernel<scalar_t, 64><<<blocks, 64, 0, stream>>>(x, modulation, out, gate, rows,
-                                                                hidden, group, eps, vectorized);
-    } else if (work <= 128) {
-      AdaRmsNormKernel<scalar_t, 128><<<blocks, 128, 0, stream>>>(x, modulation, out, gate, rows,
-                                                                  hidden, group, eps, vectorized);
-    } else {
-      AdaRmsNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, modulation, out, gate, rows,
-                                                                  hidden, group, eps, vectorized);
+    if (vectorized) {
+      const int64_t nvec = hidden / kElems;
+      if (nvec <= 32) {
+        AdaRmsNormCachedKernel<scalar_t, 32, 1><<<blocks, 32, 0, stream>>>(
+            x, modulation, out, gate, rows, hidden, group, eps);
+      } else if (nvec <= 64) {
+        AdaRmsNormCachedKernel<scalar_t, 64, 1><<<blocks, 64, 0, stream>>>(
+            x, modulation, out, gate, rows, hidden, group, eps);
+      } else if (nvec <= 128) {
+        AdaRmsNormCachedKernel<scalar_t, 128, 1><<<blocks, 128, 0, stream>>>(
+            x, modulation, out, gate, rows, hidden, group, eps);
+      } else if (nvec <= 256) {
+        AdaRmsNormCachedKernel<scalar_t, 256, 1><<<blocks, 256, 0, stream>>>(
+            x, modulation, out, gate, rows, hidden, group, eps);
+      } else if (nvec <= 512) {
+        AdaRmsNormCachedKernel<scalar_t, 256, 2><<<blocks, 256, 0, stream>>>(
+            x, modulation, out, gate, rows, hidden, group, eps);
+      } else if (nvec <= 1024) {
+        AdaRmsNormCachedKernel<scalar_t, 256, 4><<<blocks, 256, 0, stream>>>(
+            x, modulation, out, gate, rows, hidden, group, eps);
+      } else if (nvec <= 2048) {
+        AdaRmsNormCachedKernel<scalar_t, 256, 8><<<blocks, 256, 0, stream>>>(
+            x, modulation, out, gate, rows, hidden, group, eps);
+      } else {
+        AdaRmsNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, modulation, out, gate, rows,
+                                                                    hidden, group, eps, true);
+      }
+      return;
     }
+    if (hidden <= 32) {
+      AdaRmsNormKernel<scalar_t, 32><<<blocks, 32, 0, stream>>>(x, modulation, out, gate, rows,
+                                                                hidden, group, eps, false);
+    } else if (hidden <= 64) {
+      AdaRmsNormKernel<scalar_t, 64><<<blocks, 64, 0, stream>>>(x, modulation, out, gate, rows,
+                                                                hidden, group, eps, false);
+    } else if (hidden <= 128) {
+      AdaRmsNormKernel<scalar_t, 128><<<blocks, 128, 0, stream>>>(
+          x, modulation, out, gate, rows, hidden, group, eps, false);
+    } else {
+      AdaRmsNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(
+          x, modulation, out, gate, rows, hidden, group, eps, false);
+    }
+    return;
   }
 }
 

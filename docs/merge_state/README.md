@@ -88,12 +88,13 @@ v: (S, K, H, D)   s: (S, K, H) fp32
 
 | 算子 | dtype | seq_len=1 | seq_len=16 | seq_len=64 | seq_len=256 |
 |---|---|---:|---:|---:|---:|
-| `merge_state` | fp32 | 0.0078 ms (9.9x) | 0.0074 ms (10.6x) | 0.0082 ms (8.5x) | 0.0263 ms (3.6x) |
-| `merge_state` | bf16 | 0.0077 ms (12.6x) | 0.0076 ms (13.5x) | 0.0078 ms (12.7x) | 0.0194 ms (5.9x) |
-| `merge_state_in_place` | fp32 | 0.0054 ms (15.9x) | 0.0062 ms (15.2x) | 0.0091 ms (9.2x) | 0.0279 ms (3.8x) |
-| `merge_state_in_place` | bf16 | 0.0050 ms (22.1x) | 0.0060 ms (18.1x) | 0.0085 ms (12.0x) | 0.0225 ms (5.6x) |
-| `merge_states` | fp32 | 0.0074 ms (37.9x) | 0.0077 ms (37.2x) | 0.0132 ms (21.0x) | 0.0359 ms (8.0x) |
-| `merge_states` | bf16 | 0.0069 ms (46.6x) | 0.0080 ms (44.4x) | 0.0133 ms (26.5x) | 0.0342 ms (10.9x) |
+| `merge_state` | fp32 | 0.0075 ms (10.5x) | 0.0083 ms (9.3x) | 0.0078 ms (11.7x) | 0.0209 ms (4.7x) |
+| `merge_state` | bf16 | 0.0107 ms (9.5x) | 0.0103 ms (10.8x) | 0.0080 ms (11.7x) | 0.0116 ms (9.9x) |
+| `merge_state_in_place` | fp32 | 0.0054 ms (16.6x) | 0.0052 ms (17.7x) | 0.0068 ms (13.0x) | 0.0210 ms (5.2x) |
+| `merge_state_in_place` | bf16 | 0.0051 ms (21.9x) | 0.0063 ms (18.6x) | 0.0069 ms (16.6x) | 0.0117 ms (10.9x) |
+| `merge_states` | fp32 | 0.0073 ms (38.0x) | 0.0094 ms (30.8x) | 0.0088 ms (32.9x) | 0.0313 ms (9.4x) |
+| `merge_states` | bf16 | 0.0070 ms (48.2x) | 0.0075 ms (48.8x) | 0.0085 ms (41.3x) | 0.0213 ms (17.7x) |
 
-- 小 `seq_len` 时受 kernel launch 开销主导（约 5–8 µs）；`seq_len=256` 时达到 330–605 GB/s（理论峰值的 36%–66%）。
-- 相比 PyTorch 组合实现（多次逐元素 kernel + 中间张量），单 kernel 实现获得 3.6x–22x（两路归并）与 8x–52x（K=4 归并）加速。
+- 小 `seq_len` 时受 kernel launch 开销主导（约 5–10 µs）；`seq_len=256` 时达到 500–819 GB/s（理论峰值的 55%–90%），其中 `merge_state_in_place` 采用原地写回，fp32/bf16 分别达到 806/819 GB/s。
+- 相比 PyTorch 组合实现（多次逐元素 kernel + 中间张量），单 kernel 实现获得 4.7x–22x（两路归并）与 9.4x–49x（K=4 归并）加速。
+- 优化要点：`dim` 方向使用 128-bit 向量化读写（`float4`/`uint4` 并对齐校验）；`merge_states` 将每个状态的 softmax 权重 `exp2(s_k - max)` 预计算到共享内存，避免按元素重复做 `exp2f`。

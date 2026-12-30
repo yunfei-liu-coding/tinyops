@@ -58,11 +58,11 @@ group(i)  = [ (i // group_size) * group_size, (i // group_size + 1) * group_size
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
-| float32 | 2.1180 | 633.7 | 5.6682 | 236.8 | 2.68x |
-| float16 | 0.9133 | 734.8 | 8.1142 | 82.7 | 8.88x |
-| bfloat16 | 0.9128 | 735.2 | 8.1115 | 82.7 | 8.89x |
+| float32 | 1.6323 | 822.3 | 5.6654 | 236.9 | 3.47x |
+| float16 | 0.8196 | 818.9 | 8.1121 | 82.7 | 9.90x |
+| bfloat16 | 0.8198 | 818.7 | 8.1122 | 82.7 | 9.90x |
 
-- 大尺寸达到 ~635 GB/s（fp32）/ ~735 GB/s（fp16、bf16，约 81% 峰值带宽），fp16/bf16 上比 PyTorch eager 组合实现快 ~8.9x，fp32 快 ~2.7x；小 `rows`（1–16，chunk 数少、launch 开销主导）也有 8.7–14.8x 加速。
+- 单次全局读取 `x`（fp32 寄存器缓存）后大尺寸达到 ~819–822 GB/s（约 90% 峰值带宽），fp16/bf16 上比 PyTorch eager 组合实现快 ~9.9x，fp32 快 ~3.5x；小 `rows`（1–16，chunk 数少、launch 开销主导）也有 8.7–14.8x 加速。
 - `rows = 1` 时仅 4 个 chunk（4 个 block），带宽利用率低属正常；`rows >= 128` 后进入带宽受限区。
 
 ### 复现

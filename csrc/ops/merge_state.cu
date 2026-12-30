@@ -18,6 +18,7 @@
 
 #include "tinyops/common.h"
 #include "tinyops/ops.h"
+#include "tinyops/row_norm.h"
 
 namespace tinyops {
 namespace {
@@ -186,6 +187,175 @@ __global__ void MergeStatesKernel(const T* __restrict__ v, const float* __restri
   }
 }
 
+// 128-bit vectorized merge kernels: the per-row weights are scalar, so the
+// elementwise loop over ``dim`` is a pure streaming pass.
+template <typename T, int kThreads>
+__global__ void MergeStateVecKernel(const T* __restrict__ v_a, const float* __restrict__ s_a,
+                                    const T* __restrict__ v_b, const float* __restrict__ s_b,
+                                    T* __restrict__ v_out, float* __restrict__ s_out,
+                                    int64_t rows, int64_t heads, int64_t dim) {
+  using Traits = RowVecTraits<T>;
+  constexpr int kElems = Traits::kElems;
+  const int64_t sh = static_cast<int64_t>(blockIdx.x);
+  if (sh >= rows * heads) {
+    return;
+  }
+  const float sa = s_a[sh];
+  const float sb = s_b[sh];
+  const float m = fmaxf(sa, sb);
+  float ea = 0.0f;
+  float eb = 0.0f;
+  if (m > kNegInf) {
+    if (sa > kNegInf) {
+      ea = exp2f(sa - m);
+    }
+    if (sb > kNegInf) {
+      eb = exp2f(sb - m);
+    }
+  }
+  const float denom = ea + eb;
+  const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+  if (threadIdx.x == 0) {
+    s_out[sh] = denom > 0.0f ? m + log2f(denom) : kNegInf;
+  }
+  const int64_t nvec = dim / kElems;
+  const int64_t base = sh * dim;
+  const typename Traits::Raw* av = reinterpret_cast<const typename Traits::Raw*>(v_a + base);
+  const typename Traits::Raw* bv = reinterpret_cast<const typename Traits::Raw*>(v_b + base);
+  typename Traits::Raw* ov = reinterpret_cast<typename Traits::Raw*>(v_out + base);
+  for (int64_t i = threadIdx.x; i < nvec; i += kThreads) {
+    float fa[kElems];
+    float fb[kElems];
+    Traits::Unpack(av[i], fa);
+    Traits::Unpack(bv[i], fb);
+#pragma unroll
+    for (int k = 0; k < kElems; ++k) {
+      fa[k] = (fa[k] * ea + fb[k] * eb) * inv;
+    }
+    ov[i] = Traits::Pack(fa);
+  }
+}
+
+template <typename T, int kThreads>
+__global__ void MergeStateInPlaceVecKernel(T* __restrict__ v, float* __restrict__ s,
+                                           const T* __restrict__ v_other,
+                                           const float* __restrict__ s_other,
+                                           const void* __restrict__ mask, bool has_mask,
+                                           bool mask64, bool mask_bool, int64_t rows,
+                                           int64_t heads, int64_t dim) {
+  using Traits = RowVecTraits<T>;
+  constexpr int kElems = Traits::kElems;
+  const int64_t sh = static_cast<int64_t>(blockIdx.x);
+  if (sh >= rows * heads) {
+    return;
+  }
+  const int64_t r = sh / heads;
+  if (has_mask) {
+    const int64_t mv = mask_bool ? static_cast<const uint8_t*>(mask)[r]
+                                 : (mask64 ? static_cast<const int64_t*>(mask)[r]
+                                           : static_cast<const int32_t*>(mask)[r]);
+    if (mv == 0) {
+      return;
+    }
+  }
+  const float sa = s[sh];
+  const float sb = s_other[sh];
+  const float m = fmaxf(sa, sb);
+  float ea = 0.0f;
+  float eb = 0.0f;
+  if (m > kNegInf) {
+    if (sa > kNegInf) {
+      ea = exp2f(sa - m);
+    }
+    if (sb > kNegInf) {
+      eb = exp2f(sb - m);
+    }
+  }
+  const float denom = ea + eb;
+  const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+  if (threadIdx.x == 0) {
+    s[sh] = denom > 0.0f ? m + log2f(denom) : kNegInf;
+  }
+  const int64_t nvec = dim / kElems;
+  const int64_t base = sh * dim;
+  typename Traits::Raw* av = reinterpret_cast<typename Traits::Raw*>(v + base);
+  const typename Traits::Raw* bv =
+      reinterpret_cast<const typename Traits::Raw*>(v_other + base);
+  for (int64_t i = threadIdx.x; i < nvec; i += kThreads) {
+    float fa[kElems];
+    float fb[kElems];
+    Traits::Unpack(av[i], fa);
+    Traits::Unpack(bv[i], fb);
+#pragma unroll
+    for (int k = 0; k < kElems; ++k) {
+      fa[k] = (fa[k] * ea + fb[k] * eb) * inv;
+    }
+    av[i] = Traits::Pack(fa);
+  }
+}
+
+// Weights exp2(s_k - max) do not depend on ``dim``: compute them once per row
+// into shared memory (sw[num_states] = 1 / denom) instead of per element.
+template <typename T, int kThreads>
+__global__ void MergeStatesVecKernel(const T* __restrict__ v, const float* __restrict__ s,
+                                     T* __restrict__ v_out, float* __restrict__ s_out,
+                                     int64_t rows, int64_t num_states, int64_t heads,
+                                     int64_t dim) {
+  using Traits = RowVecTraits<T>;
+  constexpr int kElems = Traits::kElems;
+  extern __shared__ float sw[];
+  const int64_t sh = static_cast<int64_t>(blockIdx.x);
+  if (sh >= rows * heads) {
+    return;
+  }
+  const int64_t r = sh / heads;
+  const int64_t h = sh % heads;
+  if (threadIdx.x == 0) {
+    float M = kNegInf;
+    for (int64_t k = 0; k < num_states; ++k) {
+      M = fmaxf(M, s[(r * num_states + k) * heads + h]);
+    }
+    float denom = 0.0f;
+    for (int64_t k = 0; k < num_states; ++k) {
+      const float s_k = s[(r * num_states + k) * heads + h];
+      const float e = (s_k > kNegInf && M > kNegInf) ? exp2f(s_k - M) : 0.0f;
+      sw[k] = e;
+      denom += e;
+    }
+    sw[num_states] = denom > 0.0f ? 1.0f / denom : 0.0f;
+    s_out[sh] = denom > 0.0f ? M + log2f(denom) : kNegInf;
+  }
+  __syncthreads();
+  const float inv = sw[num_states];
+  const int64_t nvec = dim / kElems;
+  const int64_t base = sh * dim;
+  typename Traits::Raw* ov = reinterpret_cast<typename Traits::Raw*>(v_out + base);
+  for (int64_t i = threadIdx.x; i < nvec; i += kThreads) {
+    float acc[kElems];
+#pragma unroll
+    for (int j = 0; j < kElems; ++j) {
+      acc[j] = 0.0f;
+    }
+    for (int64_t k = 0; k < num_states; ++k) {
+      const int64_t sk = (r * num_states + k) * heads + h;
+      const typename Traits::Raw* vv =
+          reinterpret_cast<const typename Traits::Raw*>(v + sk * dim);
+      float fv[kElems];
+      Traits::Unpack(vv[i], fv);
+      const float w = sw[k];
+#pragma unroll
+      for (int j = 0; j < kElems; ++j) {
+        acc[j] += w * fv[j];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kElems; ++j) {
+      acc[j] *= inv;
+    }
+    ov[i] = Traits::Pack(acc);
+  }
+}
+
 template <typename T>
 void MergeStatesCpu(const T* v, const float* s, T* v_out, float* s_out, int64_t rows,
                     int64_t num_states, int64_t heads, int64_t dim) {
@@ -242,6 +412,102 @@ void MergeStatesCpu(const T* v, const float* s, T* v_out, float* s_out, int64_t 
                       : kNegInf;
     }
   }
+}
+
+template <typename T>
+void LaunchMergeStateCuda(const T* v_a, const float* s_a, const T* v_b, const float* s_b,
+                          T* v_out, float* s_out, int64_t rows, int64_t heads, int64_t dim,
+                          cudaStream_t stream) {
+  const unsigned int blocks = static_cast<unsigned int>(rows * heads);
+  if constexpr (!std::is_same_v<T, double>) {
+    using Traits = RowVecTraits<T>;
+    constexpr int kElems = Traits::kElems;
+    const bool vec = dim % kElems == 0 && IsAligned16(v_a) && IsAligned16(v_b) &&
+                     IsAligned16(v_out);
+    if (vec) {
+      const int64_t nvec = dim / kElems;
+      if (nvec <= 32) {
+        MergeStateVecKernel<T, 32><<<blocks, 32, 0, stream>>>(v_a, s_a, v_b, s_b, v_out, s_out,
+                                                               rows, heads, dim);
+      } else if (nvec <= 64) {
+        MergeStateVecKernel<T, 64><<<blocks, 64, 0, stream>>>(v_a, s_a, v_b, s_b, v_out, s_out,
+                                                               rows, heads, dim);
+      } else if (nvec <= 128) {
+        MergeStateVecKernel<T, 128><<<blocks, 128, 0, stream>>>(v_a, s_a, v_b, s_b, v_out, s_out,
+                                                                 rows, heads, dim);
+      } else {
+        MergeStateVecKernel<T, 256><<<blocks, 256, 0, stream>>>(v_a, s_a, v_b, s_b, v_out, s_out,
+                                                                 rows, heads, dim);
+      }
+      return;
+    }
+  }
+  MergeStateKernel<T><<<blocks, 256, 0, stream>>>(v_a, s_a, v_b, s_b, v_out, s_out, rows, heads,
+                                                  dim);
+}
+
+template <typename T>
+void LaunchMergeStateInPlaceCuda(T* v, float* s, const T* v_other, const float* s_other,
+                                 const void* mask, bool has_mask, bool mask64, bool mask_bool,
+                                 int64_t rows, int64_t heads, int64_t dim,
+                                 cudaStream_t stream) {
+  const unsigned int blocks = static_cast<unsigned int>(rows * heads);
+  if constexpr (!std::is_same_v<T, double>) {
+    using Traits = RowVecTraits<T>;
+    constexpr int kElems = Traits::kElems;
+    const bool vec = dim % kElems == 0 && IsAligned16(v) && IsAligned16(v_other);
+    if (vec) {
+      const int64_t nvec = dim / kElems;
+      if (nvec <= 32) {
+        MergeStateInPlaceVecKernel<T, 32><<<blocks, 32, 0, stream>>>(
+            v, s, v_other, s_other, mask, has_mask, mask64, mask_bool, rows, heads, dim);
+      } else if (nvec <= 64) {
+        MergeStateInPlaceVecKernel<T, 64><<<blocks, 64, 0, stream>>>(
+            v, s, v_other, s_other, mask, has_mask, mask64, mask_bool, rows, heads, dim);
+      } else if (nvec <= 128) {
+        MergeStateInPlaceVecKernel<T, 128><<<blocks, 128, 0, stream>>>(
+            v, s, v_other, s_other, mask, has_mask, mask64, mask_bool, rows, heads, dim);
+      } else {
+        MergeStateInPlaceVecKernel<T, 256><<<blocks, 256, 0, stream>>>(
+            v, s, v_other, s_other, mask, has_mask, mask64, mask_bool, rows, heads, dim);
+      }
+      return;
+    }
+  }
+  MergeStateInPlaceKernel<T><<<blocks, 256, 0, stream>>>(
+      v, s, v_other, s_other, mask, has_mask, mask64, mask_bool, rows, heads, dim);
+}
+
+template <typename T>
+void LaunchMergeStatesCuda(const T* v, const float* s, T* v_out, float* s_out, int64_t rows,
+                           int64_t num_states, int64_t heads, int64_t dim, cudaStream_t stream) {
+  const unsigned int blocks = static_cast<unsigned int>(rows * heads);
+  if constexpr (!std::is_same_v<T, double>) {
+    using Traits = RowVecTraits<T>;
+    constexpr int kElems = Traits::kElems;
+    const size_t smem = static_cast<size_t>(num_states + 1) * sizeof(float);
+    const bool vec = dim % kElems == 0 && IsAligned16(v) && IsAligned16(v_out) &&
+                     smem <= 48 * 1024;
+    if (vec) {
+      const int64_t nvec = dim / kElems;
+      if (nvec <= 32) {
+        MergeStatesVecKernel<T, 32><<<blocks, 32, smem, stream>>>(v, s, v_out, s_out, rows,
+                                                                  num_states, heads, dim);
+      } else if (nvec <= 64) {
+        MergeStatesVecKernel<T, 64><<<blocks, 64, smem, stream>>>(v, s, v_out, s_out, rows,
+                                                                  num_states, heads, dim);
+      } else if (nvec <= 128) {
+        MergeStatesVecKernel<T, 128><<<blocks, 128, smem, stream>>>(v, s, v_out, s_out, rows,
+                                                                    num_states, heads, dim);
+      } else {
+        MergeStatesVecKernel<T, 256><<<blocks, 256, smem, stream>>>(v, s, v_out, s_out, rows,
+                                                                    num_states, heads, dim);
+      }
+      return;
+    }
+  }
+  MergeStatesKernel<T><<<blocks, 256, 0, stream>>>(v, s, v_out, s_out, rows, num_states, heads,
+                                                   dim);
 }
 
 void CheckMergeInputs(const torch::Tensor& v_a, const torch::Tensor& s_a, const torch::Tensor& v_b,
@@ -304,12 +570,11 @@ std::tuple<torch::Tensor, torch::Tensor> MergeState(const torch::Tensor& v_a,
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, v_a.scalar_type(),
                                     "merge_state_cuda", [&] {
-                                      MergeStateKernel<scalar_t>
-                                          <<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
-                                              v_a.data_ptr<scalar_t>(), s_a.data_ptr<float>(),
-                                              v_b.data_ptr<scalar_t>(), s_b.data_ptr<float>(),
-                                              v_out.data_ptr<scalar_t>(),
-                                              s_out.data_ptr<float>(), rows, heads, dim);
+                                      LaunchMergeStateCuda<scalar_t>(
+                                          v_a.data_ptr<scalar_t>(), s_a.data_ptr<float>(),
+                                          v_b.data_ptr<scalar_t>(), s_b.data_ptr<float>(),
+                                          v_out.data_ptr<scalar_t>(), s_out.data_ptr<float>(),
+                                          rows, heads, dim, stream);
                                       TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
                                     });
   }
@@ -396,11 +661,10 @@ void MergeStateInPlace(torch::Tensor v, torch::Tensor s, const torch::Tensor& v_
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, v.scalar_type(), "merge_state_in_place_cuda", [&] {
-          MergeStateInPlaceKernel<scalar_t>
-              <<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
-                  v.data_ptr<scalar_t>(), s.data_ptr<float>(),
-                  v_other.data_ptr<scalar_t>(), s_other.data_ptr<float>(), mask_ptr, has_mask,
-                  mask64, mask_bool, rows, heads, dim);
+          LaunchMergeStateInPlaceCuda<scalar_t>(
+              v.data_ptr<scalar_t>(), s.data_ptr<float>(), v_other.data_ptr<scalar_t>(),
+              s_other.data_ptr<float>(), mask_ptr, has_mask, mask64, mask_bool, rows, heads, dim,
+              stream);
           TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
         });
   }
@@ -446,11 +710,10 @@ std::tuple<torch::Tensor, torch::Tensor> MergeStates(const torch::Tensor& v,
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, v.scalar_type(),
                                     "merge_states_cuda", [&] {
-                                      MergeStatesKernel<scalar_t>
-                                          <<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
-                                              v.data_ptr<scalar_t>(), s.data_ptr<float>(),
-                                              v_out.data_ptr<scalar_t>(), s_out.data_ptr<float>(),
-                                              rows, num_states, heads, dim);
+                                      LaunchMergeStatesCuda<scalar_t>(
+                                          v.data_ptr<scalar_t>(), s.data_ptr<float>(),
+                                          v_out.data_ptr<scalar_t>(), s_out.data_ptr<float>(),
+                                          rows, num_states, heads, dim, stream);
                                       TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
                                     });
   }

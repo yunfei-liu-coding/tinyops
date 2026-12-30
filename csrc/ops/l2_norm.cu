@@ -95,24 +95,88 @@ __global__ void L2NormKernel(const scalar_t* __restrict__ x, scalar_t* __restric
   }
 }
 
+// Single global read of x: fp32 values are cached in registers between the
+// sum-of-squares pass and the scale pass.
+template <typename scalar_t, int kThreads, int kVecs>
+__global__ void L2NormCachedKernel(const scalar_t* __restrict__ x, scalar_t* __restrict__ y,
+                                   int64_t rows, int64_t hidden, float eps) {
+  using Traits = RowVecTraits<scalar_t>;
+  constexpr int kElems = Traits::kElems;
+  __shared__ float shared[kThreads / 32];
+  const int tid = threadIdx.x;
+  const int64_t nvec = hidden / kElems;
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const typename Traits::Raw* xv =
+        reinterpret_cast<const typename Traits::Raw*>(x + row * hidden);
+    typename Traits::Raw* yv = reinterpret_cast<typename Traits::Raw*>(y + row * hidden);
+    float cached[kVecs][kElems];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        Traits::Unpack(xv[i], cached[j]);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          sum_sq += cached[j][k] * cached[j][k];
+        }
+      }
+    }
+    const float total = BlockReduceSum<kThreads>(sum_sq, shared);
+    const float inv_norm = rsqrtf(total + eps);
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          cached[j][k] *= inv_norm;
+        }
+        yv[i] = Traits::Pack(cached[j]);
+      }
+    }
+  }
+}
+
 template <typename scalar_t>
 void LaunchL2NormCuda(const scalar_t* x, scalar_t* y, int64_t rows, int64_t hidden, float eps,
                       cudaStream_t stream) {
+  constexpr int64_t kMaxBlocks = 65535;
+  const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
   if constexpr (!std::is_same_v<scalar_t, double>) {
     constexpr int kElems = RowVecTraits<scalar_t>::kElems;
     const bool vectorized = hidden % kElems == 0 && IsAligned16(x) && IsAligned16(y);
-    const int64_t work = vectorized ? hidden / kElems : hidden;
-    constexpr int64_t kMaxBlocks = 65535;
-    const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
-    if (work <= 32) {
-      L2NormKernel<scalar_t, 32><<<blocks, 32, 0, stream>>>(x, y, rows, hidden, eps, vectorized);
-    } else if (work <= 64) {
-      L2NormKernel<scalar_t, 64><<<blocks, 64, 0, stream>>>(x, y, rows, hidden, eps, vectorized);
-    } else if (work <= 128) {
-      L2NormKernel<scalar_t, 128><<<blocks, 128, 0, stream>>>(x, y, rows, hidden, eps, vectorized);
-    } else {
-      L2NormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, y, rows, hidden, eps, vectorized);
+    if (vectorized) {
+      const int64_t nvec = hidden / kElems;
+      if (nvec <= 32) {
+        L2NormCachedKernel<scalar_t, 32, 1><<<blocks, 32, 0, stream>>>(x, y, rows, hidden, eps);
+      } else if (nvec <= 64) {
+        L2NormCachedKernel<scalar_t, 64, 1><<<blocks, 64, 0, stream>>>(x, y, rows, hidden, eps);
+      } else if (nvec <= 128) {
+        L2NormCachedKernel<scalar_t, 128, 1><<<blocks, 128, 0, stream>>>(x, y, rows, hidden, eps);
+      } else if (nvec <= 256) {
+        L2NormCachedKernel<scalar_t, 256, 1><<<blocks, 256, 0, stream>>>(x, y, rows, hidden, eps);
+      } else if (nvec <= 512) {
+        L2NormCachedKernel<scalar_t, 256, 2><<<blocks, 256, 0, stream>>>(x, y, rows, hidden, eps);
+      } else if (nvec <= 1024) {
+        L2NormCachedKernel<scalar_t, 256, 4><<<blocks, 256, 0, stream>>>(x, y, rows, hidden, eps);
+      } else if (nvec <= 2048) {
+        L2NormCachedKernel<scalar_t, 256, 8><<<blocks, 256, 0, stream>>>(x, y, rows, hidden, eps);
+      } else {
+        L2NormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, y, rows, hidden, eps, true);
+      }
+      return;
     }
+    if (hidden <= 32) {
+      L2NormKernel<scalar_t, 32><<<blocks, 32, 0, stream>>>(x, y, rows, hidden, eps, false);
+    } else if (hidden <= 64) {
+      L2NormKernel<scalar_t, 64><<<blocks, 64, 0, stream>>>(x, y, rows, hidden, eps, false);
+    } else if (hidden <= 128) {
+      L2NormKernel<scalar_t, 128><<<blocks, 128, 0, stream>>>(x, y, rows, hidden, eps, false);
+    } else {
+      L2NormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, y, rows, hidden, eps, false);
+    }
+    return;
   }
 }
 

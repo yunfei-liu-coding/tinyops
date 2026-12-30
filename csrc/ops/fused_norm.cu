@@ -31,6 +31,7 @@
 
 #include "tinyops/common.h"
 #include "tinyops/ops.h"
+#include "tinyops/row_norm.h"
 
 namespace tinyops {
 namespace {
@@ -110,66 +111,264 @@ void FusedQkNormRopeCpu(const scalar_t* q, const scalar_t* k, const scalar_t* q_
 // ---------------------------------------------------------------------------
 // CUDA
 // ---------------------------------------------------------------------------
-constexpr int kNormThreads = 256;
-constexpr int kNormWarps = kNormThreads / 32;
 
-__device__ __forceinline__ float WarpSumAll(float v) {
+// fused_add_rmsnorm: 128-bit vectorized with register-cached fp32 residual sum
+// so x / residual are read from global memory exactly once.
+template <typename T, int kThreads, int kVecs>
+__global__ void FusedAddRmsnormVecKernel(const T* __restrict__ x,
+                                         const T* __restrict__ residual,
+                                         const T* __restrict__ weight, T* __restrict__ normed,
+                                         T* __restrict__ res_out, int64_t rows, int64_t D,
+                                         float eps) {
+  using Traits = RowVecTraits<T>;
+  constexpr int kElems = Traits::kElems;
+  __shared__ float shared[kThreads / 32];
+  const int tid = threadIdx.x;
+  const int64_t nvec = D / kElems;
+  const typename Traits::Raw* wv = reinterpret_cast<const typename Traits::Raw*>(weight);
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const typename Traits::Raw* xv = reinterpret_cast<const typename Traits::Raw*>(x + row * D);
+    const typename Traits::Raw* rv =
+        reinterpret_cast<const typename Traits::Raw*>(residual + row * D);
+    typename Traits::Raw* rov = reinterpret_cast<typename Traits::Raw*>(res_out + row * D);
+    typename Traits::Raw* nv = reinterpret_cast<typename Traits::Raw*>(normed + row * D);
+    float cached[kVecs][kElems];
+    float sum = 0.0f;
 #pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_down_sync(0xffffffffu, v, offset);
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        float xf[kElems];
+        float rf[kElems];
+        Traits::Unpack(xv[i], xf);
+        Traits::Unpack(rv[i], rf);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          const float v = xf[k] + rf[k];
+          cached[j][k] = v;
+          sum += v * v;
+        }
+        rov[i] = Traits::Pack(cached[j]);
+      }
+    }
+    const float total = BlockReduceSum<kThreads>(sum, shared);
+    const float inv = rsqrtf(total / static_cast<float>(D) + eps);
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        float wf[kElems];
+        Traits::Unpack(wv[i], wf);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          cached[j][k] = cached[j][k] * inv * wf[k];
+        }
+        nv[i] = Traits::Pack(cached[j]);
+      }
+    }
   }
-  return v;
 }
 
-__device__ __forceinline__ float BlockSumAll(float v, float* warp_sums) {
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  v = WarpSumAll(v);
-  if (lane == 0) {
-    warp_sums[warp] = v;
-  }
-  __syncthreads();
-  float total = 0.0f;
-  if (threadIdx.x == 0) {
+// Fallback for very large hidden sizes: 128-bit vectorized, two global passes.
+template <typename T, int kThreads>
+__global__ void FusedAddRmsnormVecPassKernel(const T* __restrict__ x,
+                                             const T* __restrict__ residual,
+                                             const T* __restrict__ weight, T* __restrict__ normed,
+                                             T* __restrict__ res_out, int64_t rows, int64_t D,
+                                             float eps) {
+  using Traits = RowVecTraits<T>;
+  constexpr int kElems = Traits::kElems;
+  __shared__ float shared[kThreads / 32];
+  const int tid = threadIdx.x;
+  const int64_t nvec = D / kElems;
+  const typename Traits::Raw* wv = reinterpret_cast<const typename Traits::Raw*>(weight);
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const typename Traits::Raw* xv = reinterpret_cast<const typename Traits::Raw*>(x + row * D);
+    const typename Traits::Raw* rv =
+        reinterpret_cast<const typename Traits::Raw*>(residual + row * D);
+    typename Traits::Raw* rov = reinterpret_cast<typename Traits::Raw*>(res_out + row * D);
+    typename Traits::Raw* nv = reinterpret_cast<typename Traits::Raw*>(normed + row * D);
+    float sum = 0.0f;
+    for (int64_t i = tid; i < nvec; i += kThreads) {
+      float xf[kElems];
+      float rf[kElems];
+      Traits::Unpack(xv[i], xf);
+      Traits::Unpack(rv[i], rf);
 #pragma unroll
-    for (int w = 0; w < kNormWarps; ++w) {
-      total += warp_sums[w];
+      for (int k = 0; k < kElems; ++k) {
+        xf[k] += rf[k];
+        sum += xf[k] * xf[k];
+      }
+      rov[i] = Traits::Pack(xf);
     }
-    warp_sums[0] = total;
+    const float total = BlockReduceSum<kThreads>(sum, shared);
+    const float inv = rsqrtf(total / static_cast<float>(D) + eps);
+    for (int64_t i = tid; i < nvec; i += kThreads) {
+      float xf[kElems];
+      float rf[kElems];
+      float wf[kElems];
+      Traits::Unpack(xv[i], xf);
+      Traits::Unpack(rv[i], rf);
+      Traits::Unpack(wv[i], wf);
+#pragma unroll
+      for (int k = 0; k < kElems; ++k) {
+        xf[k] = (xf[k] + rf[k]) * inv * wf[k];
+      }
+      nv[i] = Traits::Pack(xf);
+    }
   }
-  __syncthreads();
-  return warp_sums[0];
+}
+
+template <typename T, int kThreads>
+__global__ void FusedAddRmsnormScalarKernel(const T* __restrict__ x,
+                                            const T* __restrict__ residual,
+                                            const T* __restrict__ weight, T* __restrict__ normed,
+                                            T* __restrict__ res_out, int64_t rows, int64_t D,
+                                            float eps) {
+  __shared__ float shared[kThreads / 32];
+  const int tid = threadIdx.x;
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const T* xr = x + row * D;
+    const T* rr = residual + row * D;
+    T* ro = res_out + row * D;
+    T* nr = normed + row * D;
+    float sum = 0.0f;
+    for (int64_t d = tid; d < D; d += kThreads) {
+      const float v = static_cast<float>(xr[d]) + static_cast<float>(rr[d]);
+      ro[d] = static_cast<T>(v);
+      sum += v * v;
+    }
+    const float total = BlockReduceSum<kThreads>(sum, shared);
+    const float inv = rsqrtf(total / static_cast<float>(D) + eps);
+    for (int64_t d = tid; d < D; d += kThreads) {
+      const float v = static_cast<float>(xr[d]) + static_cast<float>(rr[d]);
+      nr[d] = static_cast<T>(v * inv * static_cast<float>(weight[d]));
+    }
+  }
 }
 
 template <typename T>
-__global__ void FusedAddRmsnormKernel(const T* __restrict__ x, const T* __restrict__ residual,
-                                      const T* __restrict__ weight, T* __restrict__ normed,
-                                      T* __restrict__ res_out, int64_t rows, int64_t D,
-                                      float eps) {
-  __shared__ float warp_sums[kNormWarps];
-  const int64_t row = blockIdx.x;
-  if (row >= rows) {
+void LaunchFusedAddRmsnormCuda(const T* x, const T* residual, const T* weight, T* normed,
+                               T* res_out, int64_t rows, int64_t D, float eps,
+                               cudaStream_t stream) {
+  constexpr int64_t kMaxBlocks = 65535;
+  const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
+  if constexpr (!std::is_same_v<T, double>) {
+    using Traits = RowVecTraits<T>;
+    constexpr int kElems = Traits::kElems;
+    const bool vectorized = D % kElems == 0 && IsAligned16(x) && IsAligned16(residual) &&
+                            IsAligned16(weight) && IsAligned16(normed) && IsAligned16(res_out);
+    if (vectorized) {
+      const int64_t nvec = D / kElems;
+      if (nvec <= 32) {
+        FusedAddRmsnormVecKernel<T, 32, 1><<<blocks, 32, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      } else if (nvec <= 64) {
+        FusedAddRmsnormVecKernel<T, 64, 1><<<blocks, 64, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      } else if (nvec <= 128) {
+        FusedAddRmsnormVecKernel<T, 128, 1><<<blocks, 128, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      } else if (nvec <= 256) {
+        FusedAddRmsnormVecKernel<T, 256, 1><<<blocks, 256, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      } else if (nvec <= 512) {
+        FusedAddRmsnormVecKernel<T, 256, 2><<<blocks, 256, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      } else if (nvec <= 1024) {
+        FusedAddRmsnormVecKernel<T, 256, 4><<<blocks, 256, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      } else if (nvec <= 2048) {
+        FusedAddRmsnormVecKernel<T, 256, 8><<<blocks, 256, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      } else {
+        FusedAddRmsnormVecPassKernel<T, 256><<<blocks, 256, 0, stream>>>(
+            x, residual, weight, normed, res_out, rows, D, eps);
+      }
+      return;
+    }
+  }
+  if (D <= 32) {
+    FusedAddRmsnormScalarKernel<T, 32><<<blocks, 32, 0, stream>>>(
+        x, residual, weight, normed, res_out, rows, D, eps);
+  } else if (D <= 64) {
+    FusedAddRmsnormScalarKernel<T, 64><<<blocks, 64, 0, stream>>>(
+        x, residual, weight, normed, res_out, rows, D, eps);
+  } else if (D <= 128) {
+    FusedAddRmsnormScalarKernel<T, 128><<<blocks, 128, 0, stream>>>(
+        x, residual, weight, normed, res_out, rows, D, eps);
+  } else {
+    FusedAddRmsnormScalarKernel<T, 256><<<blocks, 256, 0, stream>>>(
+        x, residual, weight, normed, res_out, rows, D, eps);
+  }
+}
+
+// fused_qk_norm_rope fast path: full rotary (R == D), one thread per rotary
+// pair. Each thread caches its two input elements in registers so q/k are read
+// once, and the block shrinks to the rotary pair count so no threads are idle.
+template <typename T, int kThreads, int kPairs>
+__global__ void FusedQkNormRopeFullKernel(const T* __restrict__ q, const T* __restrict__ k,
+                                          const T* __restrict__ q_weight,
+                                          const T* __restrict__ k_weight,
+                                          const float* __restrict__ cos_sin_cache,
+                                          const void* __restrict__ positions, bool pos64,
+                                          T* __restrict__ q_out, T* __restrict__ k_out,
+                                          int64_t num_tokens, int64_t Hq, int64_t Hk, int64_t D,
+                                          float eps, bool neox) {
+  __shared__ float shared[kThreads / 32];
+  const int64_t t = blockIdx.x;
+  const int64_t h = blockIdx.y;
+  if (t >= num_tokens || h >= Hq + Hk) {
     return;
   }
-  const T* xr = x + row * D;
-  const T* rr = residual + row * D;
-  T* ro = res_out + row * D;
-  T* nr = normed + row * D;
+  const bool is_q = h < Hq;
+  const int64_t local = is_q ? h : h - Hq;
+  const int64_t heads = is_q ? Hq : Hk;
+  const int64_t base = (t * heads + local) * D;
+  const T* x = (is_q ? q : k) + base;
+  T* out = (is_q ? q_out : k_out) + base;
+  const T* w = is_q ? q_weight : k_weight;
+  const int64_t half = D / 2;
+  const int tid = threadIdx.x;
+
+  float x1[kPairs];
+  float x2[kPairs];
   float sum = 0.0f;
-  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
-    const float v = static_cast<float>(xr[d]) + static_cast<float>(rr[d]);
-    ro[d] = static_cast<T>(v);
-    sum += v * v;
+#pragma unroll
+  for (int j = 0; j < kPairs; ++j) {
+    const int64_t p = tid + static_cast<int64_t>(j) * kThreads;
+    if (p < half) {
+      const int64_t i1 = neox ? p : 2 * p;
+      const int64_t i2 = neox ? p + half : 2 * p + 1;
+      x1[j] = static_cast<float>(x[i1]);
+      x2[j] = static_cast<float>(x[i2]);
+      sum += x1[j] * x1[j] + x2[j] * x2[j];
+    }
   }
-  sum = BlockSumAll(sum, warp_sums);
-  const float inv = rsqrtf(sum / static_cast<float>(D) + eps);
-  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
-    const float v = static_cast<float>(xr[d]) + static_cast<float>(rr[d]);
-    nr[d] = static_cast<T>(v * inv * static_cast<float>(weight[d]));
+  const float total = BlockReduceSum<kThreads>(sum, shared);
+  const float inv = rsqrtf(total / static_cast<float>(D) + eps);
+
+  const int64_t pos = pos64 ? reinterpret_cast<const int64_t*>(positions)[t]
+                            : static_cast<int64_t>(reinterpret_cast<const int32_t*>(positions)[t]);
+  const float* crow = cos_sin_cache + pos * D;
+#pragma unroll
+  for (int j = 0; j < kPairs; ++j) {
+    const int64_t p = tid + static_cast<int64_t>(j) * kThreads;
+    if (p < half) {
+      const int64_t i1 = neox ? p : 2 * p;
+      const int64_t i2 = neox ? p + half : 2 * p + 1;
+      const float n1 = RoundNorm<T>(x1[j] * inv * static_cast<float>(w[i1]));
+      const float n2 = RoundNorm<T>(x2[j] * inv * static_cast<float>(w[i2]));
+      const float c = crow[p];
+      const float s = crow[half + p];
+      out[i1] = static_cast<T>(n1 * c - n2 * s);
+      out[i2] = static_cast<T>(n2 * c + n1 * s);
+    }
   }
 }
 
-template <typename T>
+// General fused_qk_norm_rope path: partial rotary (R < D) or large rotary dims.
+template <typename T, int kThreads>
 __global__ void FusedQkNormRopeKernel(const T* __restrict__ q, const T* __restrict__ k,
                                       const T* __restrict__ q_weight,
                                       const T* __restrict__ k_weight,
@@ -178,7 +377,7 @@ __global__ void FusedQkNormRopeKernel(const T* __restrict__ q, const T* __restri
                                       T* __restrict__ q_out, T* __restrict__ k_out,
                                       int64_t num_tokens, int64_t Hq, int64_t Hk, int64_t D,
                                       int64_t R, float eps, bool neox) {
-  __shared__ float warp_sums[kNormWarps];
+  __shared__ float shared[kThreads / 32];
   const int64_t t = blockIdx.x;
   const int64_t h = blockIdx.y;
   if (t >= num_tokens || h >= Hq + Hk) {
@@ -193,18 +392,18 @@ __global__ void FusedQkNormRopeKernel(const T* __restrict__ q, const T* __restri
   const T* w = is_q ? q_weight : k_weight;
 
   float sum = 0.0f;
-  for (int64_t d = threadIdx.x; d < D; d += blockDim.x) {
+  for (int64_t d = threadIdx.x; d < D; d += kThreads) {
     const float v = static_cast<float>(x[d]);
     sum += v * v;
   }
-  sum = BlockSumAll(sum, warp_sums);
-  const float inv = rsqrtf(sum / static_cast<float>(D) + eps);
+  const float total = BlockReduceSum<kThreads>(sum, shared);
+  const float inv = rsqrtf(total / static_cast<float>(D) + eps);
 
   const int64_t pos = pos64 ? reinterpret_cast<const int64_t*>(positions)[t]
                             : static_cast<int64_t>(reinterpret_cast<const int32_t*>(positions)[t]);
   const float* crow = cos_sin_cache + pos * R;
   const int64_t half = R / 2;
-  for (int64_t p = threadIdx.x; p < half; p += blockDim.x) {
+  for (int64_t p = threadIdx.x; p < half; p += kThreads) {
     const int64_t i1 = neox ? p : 2 * p;
     const int64_t i2 = neox ? p + half : 2 * p + 1;
     const float n1 = RoundNorm<T>(static_cast<float>(x[i1]) * inv * static_cast<float>(w[i1]));
@@ -214,9 +413,68 @@ __global__ void FusedQkNormRopeKernel(const T* __restrict__ q, const T* __restri
     out[i1] = static_cast<T>(n1 * c - n2 * s);
     out[i2] = static_cast<T>(n2 * c + n1 * s);
   }
-  for (int64_t d = R + threadIdx.x; d < D; d += blockDim.x) {
+  for (int64_t d = R + threadIdx.x; d < D; d += kThreads) {
     out[d] = static_cast<T>(
         RoundNorm<T>(static_cast<float>(x[d]) * inv * static_cast<float>(w[d])));
+  }
+}
+
+template <typename T>
+void LaunchFusedQkNormRopeCuda(const T* q, const T* k, const T* q_weight, const T* k_weight,
+                               const float* cos_sin_cache, const void* positions, bool pos64,
+                               T* q_out, T* k_out, int64_t Tn, int64_t Hq, int64_t Hk,
+                               int64_t D, int64_t R, float eps, bool neox,
+                               cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned int>(Tn), static_cast<unsigned int>(Hq + Hk));
+  const int64_t half = R / 2;
+  if (R == D && half <= 256 * 8) {
+    if (half <= 32) {
+      FusedQkNormRopeFullKernel<T, 32, 1><<<grid, 32, 0, stream>>>(
+          q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D,
+          eps, neox);
+    } else if (half <= 64) {
+      FusedQkNormRopeFullKernel<T, 64, 1><<<grid, 64, 0, stream>>>(
+          q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D,
+          eps, neox);
+    } else if (half <= 128) {
+      FusedQkNormRopeFullKernel<T, 128, 1><<<grid, 128, 0, stream>>>(
+          q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D,
+          eps, neox);
+    } else if (half <= 256) {
+      FusedQkNormRopeFullKernel<T, 256, 1><<<grid, 256, 0, stream>>>(
+          q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D,
+          eps, neox);
+    } else if (half <= 512) {
+      FusedQkNormRopeFullKernel<T, 256, 2><<<grid, 256, 0, stream>>>(
+          q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D,
+          eps, neox);
+    } else if (half <= 1024) {
+      FusedQkNormRopeFullKernel<T, 256, 4><<<grid, 256, 0, stream>>>(
+          q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D,
+          eps, neox);
+    } else {
+      FusedQkNormRopeFullKernel<T, 256, 8><<<grid, 256, 0, stream>>>(
+          q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D,
+          eps, neox);
+    }
+    return;
+  }
+  if (D <= 32) {
+    FusedQkNormRopeKernel<T, 32><<<grid, 32, 0, stream>>>(
+        q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D, R,
+        eps, neox);
+  } else if (D <= 64) {
+    FusedQkNormRopeKernel<T, 64><<<grid, 64, 0, stream>>>(
+        q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D, R,
+        eps, neox);
+  } else if (D <= 128) {
+    FusedQkNormRopeKernel<T, 128><<<grid, 128, 0, stream>>>(
+        q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D, R,
+        eps, neox);
+  } else {
+    FusedQkNormRopeKernel<T, 256><<<grid, 256, 0, stream>>>(
+        q, k, q_weight, k_weight, cos_sin_cache, positions, pos64, q_out, k_out, Tn, Hq, Hk, D, R,
+        eps, neox);
   }
 }
 
@@ -269,9 +527,9 @@ std::tuple<torch::Tensor, torch::Tensor> FusedAddRmsnorm(const torch::Tensor& x,
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, x.scalar_type(), "fused_add_rmsnorm_cuda", [&] {
-          FusedAddRmsnormKernel<scalar_t><<<static_cast<unsigned int>(rows), kNormThreads, 0, stream>>>(
+          LaunchFusedAddRmsnormCuda<scalar_t>(
               x.data_ptr<scalar_t>(), residual.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
-              normed.data_ptr<scalar_t>(), res_out.data_ptr<scalar_t>(), rows, D, feps);
+              normed.data_ptr<scalar_t>(), res_out.data_ptr<scalar_t>(), rows, D, feps, stream);
           TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
         });
   }
@@ -356,14 +614,13 @@ std::tuple<torch::Tensor, torch::Tensor> FusedQkNormRope(
   } else {
     c10::cuda::CUDAGuard guard(q.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    const dim3 grid(static_cast<unsigned int>(T), static_cast<unsigned int>(Hq + Hk));
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, q.scalar_type(), "fused_qk_norm_rope_cuda", [&] {
-          FusedQkNormRopeKernel<scalar_t><<<grid, kNormThreads, 0, stream>>>(
+          LaunchFusedQkNormRopeCuda<scalar_t>(
               q.data_ptr<scalar_t>(), k.data_ptr<scalar_t>(), q_weight.data_ptr<scalar_t>(),
               k_weight.data_ptr<scalar_t>(), cos_sin_cache.data_ptr<float>(), positions.data_ptr(),
               pos64, q_out.data_ptr<scalar_t>(), k_out.data_ptr<scalar_t>(), T, Hq, Hk, D,
-              rotary_dim, feps, is_neox_style);
+              rotary_dim, feps, is_neox_style, stream);
           TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
         });
   }

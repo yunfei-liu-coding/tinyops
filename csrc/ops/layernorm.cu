@@ -133,30 +133,124 @@ __global__ void LayerNormKernel(const scalar_t* __restrict__ x,
   }
 }
 
+// Single global read of x: fp32 values are cached in registers across the
+// mean, variance and affine stages.
+template <typename scalar_t, int kThreads, int kVecs>
+__global__ void LayerNormCachedKernel(const scalar_t* __restrict__ x,
+                                      const scalar_t* __restrict__ weight,
+                                      const scalar_t* __restrict__ bias, scalar_t* __restrict__ y,
+                                      int64_t rows, int64_t hidden, float eps) {
+  using Traits = RowVecTraits<scalar_t>;
+  constexpr int kElems = Traits::kElems;
+  __shared__ float shared[kThreads / 32];
+  const int tid = threadIdx.x;
+  const int64_t nvec = hidden / kElems;
+  const typename Traits::Raw* wv = reinterpret_cast<const typename Traits::Raw*>(weight);
+  const typename Traits::Raw* bv = reinterpret_cast<const typename Traits::Raw*>(bias);
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const typename Traits::Raw* xv =
+        reinterpret_cast<const typename Traits::Raw*>(x + row * hidden);
+    typename Traits::Raw* yv = reinterpret_cast<typename Traits::Raw*>(y + row * hidden);
+    float cached[kVecs][kElems];
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        Traits::Unpack(xv[i], cached[j]);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          sum += cached[j][k];
+        }
+      }
+    }
+    const float mean = BlockReduceSum<kThreads>(sum, shared) / static_cast<float>(hidden);
+
+    float var_sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          const float d = cached[j][k] - mean;
+          var_sum += d * d;
+        }
+      }
+    }
+    const float inv_std =
+        rsqrtf(BlockReduceSum<kThreads>(var_sum, shared) / static_cast<float>(hidden) + eps);
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        float w[kElems];
+        float b[kElems];
+        Traits::Unpack(wv[i], w);
+        Traits::Unpack(bv[i], b);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          cached[j][k] = (cached[j][k] - mean) * inv_std * w[k] + b[k];
+        }
+        yv[i] = Traits::Pack(cached[j]);
+      }
+    }
+  }
+}
+
 template <typename scalar_t>
 void LaunchLayerNormCuda(const scalar_t* x, const scalar_t* weight, const scalar_t* bias,
                          scalar_t* y, int64_t rows, int64_t hidden, float eps,
                          cudaStream_t stream) {
+  constexpr int64_t kMaxBlocks = 65535;
+  const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
   if constexpr (!std::is_same_v<scalar_t, double>) {
     constexpr int kElems = RowVecTraits<scalar_t>::kElems;
     const bool vectorized = hidden % kElems == 0 && IsAligned16(x) && IsAligned16(weight) &&
                             IsAligned16(bias) && IsAligned16(y);
-    const int64_t work = vectorized ? hidden / kElems : hidden;
-    constexpr int64_t kMaxBlocks = 65535;
-    const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
-    if (work <= 32) {
+    if (vectorized) {
+      const int64_t nvec = hidden / kElems;
+      if (nvec <= 32) {
+        LayerNormCachedKernel<scalar_t, 32, 1><<<blocks, 32, 0, stream>>>(x, weight, bias, y, rows,
+                                                                          hidden, eps);
+      } else if (nvec <= 64) {
+        LayerNormCachedKernel<scalar_t, 64, 1><<<blocks, 64, 0, stream>>>(x, weight, bias, y, rows,
+                                                                          hidden, eps);
+      } else if (nvec <= 128) {
+        LayerNormCachedKernel<scalar_t, 128, 1><<<blocks, 128, 0, stream>>>(
+            x, weight, bias, y, rows, hidden, eps);
+      } else if (nvec <= 256) {
+        LayerNormCachedKernel<scalar_t, 256, 1><<<blocks, 256, 0, stream>>>(
+            x, weight, bias, y, rows, hidden, eps);
+      } else if (nvec <= 512) {
+        LayerNormCachedKernel<scalar_t, 256, 2><<<blocks, 256, 0, stream>>>(
+            x, weight, bias, y, rows, hidden, eps);
+      } else if (nvec <= 1024) {
+        LayerNormCachedKernel<scalar_t, 256, 4><<<blocks, 256, 0, stream>>>(
+            x, weight, bias, y, rows, hidden, eps);
+      } else if (nvec <= 2048) {
+        LayerNormCachedKernel<scalar_t, 256, 8><<<blocks, 256, 0, stream>>>(
+            x, weight, bias, y, rows, hidden, eps);
+      } else {
+        LayerNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, weight, bias, y, rows,
+                                                                   hidden, eps, true);
+      }
+      return;
+    }
+    if (hidden <= 32) {
       LayerNormKernel<scalar_t, 32><<<blocks, 32, 0, stream>>>(x, weight, bias, y, rows, hidden,
-                                                               eps, vectorized);
-    } else if (work <= 64) {
+                                                               eps, false);
+    } else if (hidden <= 64) {
       LayerNormKernel<scalar_t, 64><<<blocks, 64, 0, stream>>>(x, weight, bias, y, rows, hidden,
-                                                               eps, vectorized);
-    } else if (work <= 128) {
+                                                               eps, false);
+    } else if (hidden <= 128) {
       LayerNormKernel<scalar_t, 128><<<blocks, 128, 0, stream>>>(x, weight, bias, y, rows, hidden,
-                                                                 eps, vectorized);
+                                                                 eps, false);
     } else {
       LayerNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, weight, bias, y, rows, hidden,
-                                                                 eps, vectorized);
+                                                                 eps, false);
     }
+    return;
   }
 }
 

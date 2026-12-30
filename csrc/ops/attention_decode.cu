@@ -24,6 +24,147 @@ __device__ __forceinline__ int64_t LoadIndex(const void* p, bool is64, int64_t i
   return static_cast<const int32_t*>(p)[i];
 }
 
+// Lane-contiguous vector load/store: each lane owns ``kPerLane`` consecutive
+// elements of a head row, so a warp covers 32 * kPerLane consecutive elements
+// per vector instruction. Callers guarantee the row base is aligned to the
+// vector width (``head_dim`` is a multiple of 32 * kPerLane's element size
+// divisibility; see the alignment checks in LaunchAttentionDecodeForD).
+template <typename T, int kPerLane>
+__device__ __forceinline__ void LoadLaneVec(const T* __restrict__ ptr, float* out) {
+  if constexpr (std::is_same_v<T, float>) {
+    if constexpr (kPerLane == 8) {
+      const float4 a = *reinterpret_cast<const float4*>(ptr);
+      const float4 b = *reinterpret_cast<const float4*>(ptr + 4);
+      out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+      out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+    } else if constexpr (kPerLane == 4) {
+      const float4 a = *reinterpret_cast<const float4*>(ptr);
+      out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+    } else if constexpr (kPerLane == 2) {
+      const float2 a = *reinterpret_cast<const float2*>(ptr);
+      out[0] = a.x; out[1] = a.y;
+    } else {
+      out[0] = ptr[0];
+    }
+  } else if constexpr (std::is_same_v<T, __half>) {
+    if constexpr (kPerLane == 8) {
+      const uint4 v = *reinterpret_cast<const uint4*>(ptr);
+      const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[k]));
+        out[2 * k] = f.x;
+        out[2 * k + 1] = f.y;
+      }
+    } else if constexpr (kPerLane == 4) {
+      const uint2 v = *reinterpret_cast<const uint2*>(ptr);
+      const uint32_t bits[2] = {v.x, v.y};
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[k]));
+        out[2 * k] = f.x;
+        out[2 * k + 1] = f.y;
+      }
+    } else if constexpr (kPerLane == 2) {
+      const uint32_t bits = *reinterpret_cast<const uint32_t*>(ptr);
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+      out[0] = f.x;
+      out[1] = f.y;
+    } else {
+      out[0] = __half2float(ptr[0]);
+    }
+  } else {
+    if constexpr (kPerLane == 8) {
+      const uint4 v = *reinterpret_cast<const uint4*>(ptr);
+      const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits[k]));
+        out[2 * k] = f.x;
+        out[2 * k + 1] = f.y;
+      }
+    } else if constexpr (kPerLane == 4) {
+      const uint2 v = *reinterpret_cast<const uint2*>(ptr);
+      const uint32_t bits[2] = {v.x, v.y};
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits[k]));
+        out[2 * k] = f.x;
+        out[2 * k + 1] = f.y;
+      }
+    } else if constexpr (kPerLane == 2) {
+      const uint32_t bits = *reinterpret_cast<const uint32_t*>(ptr);
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits));
+      out[0] = f.x;
+      out[1] = f.y;
+    } else {
+      out[0] = __bfloat162float(ptr[0]);
+    }
+  }
+}
+
+template <typename T, int kPerLane>
+__device__ __forceinline__ void StoreLaneVec(T* __restrict__ ptr, const float* in) {
+  if constexpr (std::is_same_v<T, float>) {
+    if constexpr (kPerLane == 8) {
+      *reinterpret_cast<float4*>(ptr) = make_float4(in[0], in[1], in[2], in[3]);
+      *reinterpret_cast<float4*>(ptr + 4) = make_float4(in[4], in[5], in[6], in[7]);
+    } else if constexpr (kPerLane == 4) {
+      *reinterpret_cast<float4*>(ptr) = make_float4(in[0], in[1], in[2], in[3]);
+    } else if constexpr (kPerLane == 2) {
+      *reinterpret_cast<float2*>(ptr) = make_float2(in[0], in[1]);
+    } else {
+      ptr[0] = in[0];
+    }
+  } else if constexpr (std::is_same_v<T, __half>) {
+    if constexpr (kPerLane == 8) {
+      uint32_t bits[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const __half2 h = __float22half2_rn(make_float2(in[2 * k], in[2 * k + 1]));
+        bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+      }
+      *reinterpret_cast<uint4*>(ptr) = make_uint4(bits[0], bits[1], bits[2], bits[3]);
+    } else if constexpr (kPerLane == 4) {
+      uint32_t bits[2];
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const __half2 h = __float22half2_rn(make_float2(in[2 * k], in[2 * k + 1]));
+        bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+      }
+      *reinterpret_cast<uint2*>(ptr) = make_uint2(bits[0], bits[1]);
+    } else if constexpr (kPerLane == 2) {
+      const __half2 h = __float22half2_rn(make_float2(in[0], in[1]));
+      *reinterpret_cast<uint32_t*>(ptr) = *reinterpret_cast<const uint32_t*>(&h);
+    } else {
+      ptr[0] = __float2half_rn(in[0]);
+    }
+  } else {
+    if constexpr (kPerLane == 8) {
+      uint32_t bits[4];
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(in[2 * k], in[2 * k + 1]));
+        bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+      }
+      *reinterpret_cast<uint4*>(ptr) = make_uint4(bits[0], bits[1], bits[2], bits[3]);
+    } else if constexpr (kPerLane == 4) {
+      uint32_t bits[2];
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(in[2 * k], in[2 * k + 1]));
+        bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+      }
+      *reinterpret_cast<uint2*>(ptr) = make_uint2(bits[0], bits[1]);
+    } else if constexpr (kPerLane == 2) {
+      const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(in[0], in[1]));
+      *reinterpret_cast<uint32_t*>(ptr) = *reinterpret_cast<const uint32_t*>(&h);
+    } else {
+      ptr[0] = __float2bfloat16_rn(in[0]);
+    }
+  }
+}
+
 struct AttentionDecodeParams {
   int B;
   int Hq;
@@ -71,9 +212,10 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
 
   const T* q_row = q + (static_cast<int64_t>(b) * p.Hq + hq) * kD;
   float qv[kDPerLane];
+  LoadLaneVec<T, kDPerLane>(q_row + lane * kDPerLane, qv);
 #pragma unroll
   for (int i = 0; i < kDPerLane; ++i) {
-    qv[i] = ScalarConv<T>::ToFloat(q_row[i * 32 + lane]) * p.sm_scale;
+    qv[i] *= p.sm_scale;
   }
 
   float m = -INFINITY;
@@ -105,10 +247,12 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
       k_row = k_cache + kv_off;
       v_row = v_cache + kv_off;
     }
+    float kf[kDPerLane];
+    LoadLaneVec<T, kDPerLane>(k_row + lane * kDPerLane, kf);
     float dot = 0.f;
 #pragma unroll
     for (int i = 0; i < kDPerLane; ++i) {
-      dot += qv[i] * ScalarConv<T>::ToFloat(k_row[i * 32 + lane]);
+      dot += qv[i] * kf[i];
     }
 #pragma unroll
     for (int s = 16; s > 0; s >>= 1) {
@@ -118,9 +262,11 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
     const float alpha = (m > -INFINITY) ? __expf(m - m_new) : 0.f;
     const float pval = __expf(dot - m_new);
     l = l * alpha + pval;
+    float vf[kDPerLane];
+    LoadLaneVec<T, kDPerLane>(v_row + lane * kDPerLane, vf);
 #pragma unroll
     for (int i = 0; i < kDPerLane; ++i) {
-      o[i] = o[i] * alpha + pval * ScalarConv<T>::ToFloat(v_row[i * 32 + lane]);
+      o[i] = o[i] * alpha + pval * vf[i];
     }
     m = m_new;
   }
@@ -134,7 +280,7 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
   }
 #pragma unroll
   for (int i = 0; i < kDPerLane; ++i) {
-    sO[warp * kD + i * 32 + lane] = o[i];
+    sO[warp * kD + lane * kDPerLane + i] = o[i];
   }
   __syncthreads();
 
@@ -174,20 +320,23 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionDecodeKernel(
       partials[key * kPartialStride + kD + 1] = L;
     }
     const int64_t out_base = (static_cast<int64_t>(b) * p.Hq + hq) * kD;
+    float outv[kDPerLane];
 #pragma unroll
     for (int i = 0; i < kDPerLane; ++i) {
-      const int d = i * 32 + lane;
+      const int d = lane * kDPerLane + i;
       float acc = 0.f;
 #pragma unroll
       for (int w = 0; w < kWarps; ++w) {
         acc += sO[w * kD + d] * scale_w[w];
       }
       if (p.num_splits == 1) {
-        out[out_base + d] = ScalarConv<T>::FromFloat(
-            out_denom > 0.f ? acc * out_scale / out_denom : 0.f);
+        outv[i] = out_denom > 0.f ? acc * out_scale / out_denom : 0.f;
       } else {
         partials[key * kPartialStride + d] = acc;
       }
+    }
+    if (p.num_splits == 1) {
+      StoreLaneVec<T, kDPerLane>(out + out_base + lane * kDPerLane, outv);
     }
   }
 }
@@ -239,7 +388,7 @@ void LaunchAttentionDecodeForD(const T* q, const T* k_cache, const T* v_cache, c
                                const T* v_new, const void* block_table, const void* seq_lens,
                                T* out, float* partials, const AttentionDecodeParams& p,
                                cudaStream_t stream) {
-  constexpr int kWarps = 4;
+  constexpr int kWarps = 8;
   const dim3 grid(static_cast<unsigned int>(p.num_splits), static_cast<unsigned int>(p.Hq),
                   static_cast<unsigned int>(p.B));
   const dim3 block(32 * kWarps);

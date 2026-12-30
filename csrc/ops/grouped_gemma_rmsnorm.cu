@@ -118,6 +118,56 @@ __global__ void GroupedGemmaRmsNormKernel(const scalar_t* __restrict__ x,
   }
 }
 
+// Single global read of x: fp32 values are cached in registers between the
+// sum-of-squares pass and the normalize pass.
+template <typename scalar_t, int kThreads, int kVecs>
+__global__ void GroupedGemmaRmsNormCachedKernel(const scalar_t* __restrict__ x,
+                                                const scalar_t* __restrict__ weight,
+                                                scalar_t* __restrict__ y, int64_t group_size,
+                                                int64_t num_groups, int64_t chunks, float eps) {
+  using Traits = RowVecTraits<scalar_t>;
+  constexpr int kElems = Traits::kElems;
+  __shared__ float shared[kThreads / 32];
+  const int tid = threadIdx.x;
+  const int64_t nvec = group_size / kElems;
+  for (int64_t chunk = blockIdx.x; chunk < chunks; chunk += gridDim.x) {
+    const int64_t g = chunk % num_groups;
+    const typename Traits::Raw* xv =
+        reinterpret_cast<const typename Traits::Raw*>(x + chunk * group_size);
+    const typename Traits::Raw* wv =
+        reinterpret_cast<const typename Traits::Raw*>(weight + g * group_size);
+    typename Traits::Raw* yv = reinterpret_cast<typename Traits::Raw*>(y + chunk * group_size);
+    float cached[kVecs][kElems];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        Traits::Unpack(xv[i], cached[j]);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          sum_sq += cached[j][k] * cached[j][k];
+        }
+      }
+    }
+    const float total = BlockReduceSum<kThreads>(sum_sq, shared);
+    const float inv_rms = rsqrtf(total / static_cast<float>(group_size) + eps);
+#pragma unroll
+    for (int j = 0; j < kVecs; ++j) {
+      const int64_t i = tid + static_cast<int64_t>(j) * kThreads;
+      if (i < nvec) {
+        float w[kElems];
+        Traits::Unpack(wv[i], w);
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          cached[j][k] = cached[j][k] * inv_rms * (1.0f + w[k]);
+        }
+        yv[i] = Traits::Pack(cached[j]);
+      }
+    }
+  }
+}
+
 template <typename scalar_t>
 void LaunchGroupedGemmaRmsNormCuda(const scalar_t* x, const scalar_t* weight, scalar_t* y,
                                    int64_t rows, int64_t hidden, int64_t group_size, float eps,
@@ -131,19 +181,47 @@ void LaunchGroupedGemmaRmsNormCuda(const scalar_t* x, const scalar_t* weight, sc
     constexpr int kElems = RowVecTraits<scalar_t>::kElems;
     const bool vectorized = group_size % kElems == 0 && IsAligned16(x) && IsAligned16(weight) &&
                             IsAligned16(y);
-    const int64_t work = vectorized ? group_size / kElems : group_size;
-    if (work <= 32) {
+    if (vectorized) {
+      const int64_t nvec = group_size / kElems;
+      if (nvec <= 32) {
+        GroupedGemmaRmsNormCachedKernel<scalar_t, 32, 1><<<blocks, 32, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps);
+      } else if (nvec <= 64) {
+        GroupedGemmaRmsNormCachedKernel<scalar_t, 64, 1><<<blocks, 64, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps);
+      } else if (nvec <= 128) {
+        GroupedGemmaRmsNormCachedKernel<scalar_t, 128, 1><<<blocks, 128, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps);
+      } else if (nvec <= 256) {
+        GroupedGemmaRmsNormCachedKernel<scalar_t, 256, 1><<<blocks, 256, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps);
+      } else if (nvec <= 512) {
+        GroupedGemmaRmsNormCachedKernel<scalar_t, 256, 2><<<blocks, 256, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps);
+      } else if (nvec <= 1024) {
+        GroupedGemmaRmsNormCachedKernel<scalar_t, 256, 4><<<blocks, 256, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps);
+      } else if (nvec <= 2048) {
+        GroupedGemmaRmsNormCachedKernel<scalar_t, 256, 8><<<blocks, 256, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps);
+      } else {
+        GroupedGemmaRmsNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(
+            x, weight, y, group_size, num_groups, chunks, eps, true);
+      }
+      return;
+    }
+    if (group_size <= 32) {
       GroupedGemmaRmsNormKernel<scalar_t, 32><<<blocks, 32, 0, stream>>>(
-          x, weight, y, group_size, num_groups, chunks, eps, vectorized);
-    } else if (work <= 64) {
+          x, weight, y, group_size, num_groups, chunks, eps, false);
+    } else if (group_size <= 64) {
       GroupedGemmaRmsNormKernel<scalar_t, 64><<<blocks, 64, 0, stream>>>(
-          x, weight, y, group_size, num_groups, chunks, eps, vectorized);
-    } else if (work <= 128) {
+          x, weight, y, group_size, num_groups, chunks, eps, false);
+    } else if (group_size <= 128) {
       GroupedGemmaRmsNormKernel<scalar_t, 128><<<blocks, 128, 0, stream>>>(
-          x, weight, y, group_size, num_groups, chunks, eps, vectorized);
+          x, weight, y, group_size, num_groups, chunks, eps, false);
     } else {
       GroupedGemmaRmsNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(
-          x, weight, y, group_size, num_groups, chunks, eps, vectorized);
+          x, weight, y, group_size, num_groups, chunks, eps, false);
     }
   }
 }

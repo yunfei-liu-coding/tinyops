@@ -70,10 +70,11 @@ out[b, hq] = softmax(sm_scale * q[b, hq] @ K^T) @ V
 
 | seq_len | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
 |---:|---|---|---|
-| 512 | 0.0303 ms (16.5x) / 0.499 ms | 0.0264 ms (13.5x) / 0.355 ms | 0.0266 ms (12.9x) / 0.343 ms |
-| 2048 | 0.0337 ms (28.3x) / 0.952 ms | 0.0288 ms (14.7x) / 0.422 ms | 0.0290 ms (13.6x) / 0.394 ms |
-| 8192 | 0.0673 ms (40.3x) / 2.713 ms | 0.0656 ms (8.9x) / 0.583 ms | 0.0657 ms (9.1x) / 0.601 ms |
+| 512 | 0.0215 ms (21.6x) / 0.464 ms | 0.0196 ms (16.7x) / 0.328 ms | 0.0242 ms (13.6x) / 0.330 ms |
+| 2048 | 0.0275 ms (33.0x) / 0.906 ms | 0.0295 ms (12.2x) / 0.361 ms | 0.0254 ms (16.9x) / 0.429 ms |
+| 8192 | 0.0451 ms (59.4x) / 2.681 ms | 0.0431 ms (12.8x) / 0.554 ms | 0.0554 ms (13.0x) / 0.723 ms |
 
-- 小 `seq_len`（≤ 2048）主要受 kernel launch + split-K reduce 的固定开销支配（~0.027–0.034 ms）；`seq_len=8192` 时 f32 达到 ~249 GB/s（按 `2*Hk*S*D` 计，GQA 4 个 query head 共享 KV，实际 HBM 读取更少，L2 复用后带宽表现更好）。
-- 算力仅 0.07–0.50 TFLOPS（FP32 屋顶的 0.2–1.4%），远低于计算屋顶，瓶颈在访存与固定开销而非算力。
-- **后续优化方向**：CTA 内按 KV head 共享 KV 加载（GQA 组内一次加载多 query head）、`float4`/`uint4` 向量化 K/V 读取、warp 数量与 split 数按 `seq_len` 动态调优、`__expf` → `exp2f` 预缩放。
+- 基于 `seq_len=8192`（f32）的 `2*Hq*S*D` 计，达到 ~372 GB/s（f16 ~195 GB/s、bf16 ~151 GB/s）。
+- 每个 lane 连续负责 `kD/32` 个元素，使用 128-bit（f32 `float4` / f16 `uint2`/`uint4`）向量化 K/V 读取与输出写回；CTA 内 warp 数由 4 提升到 8 以提高 occupancy。优化后 `seq_len=8192` 时 f32 从 0.0673 ms 降到 0.0451 ms（+49%），f16 从 0.0656 ms 降到 0.0431 ms（+52%）。
+- 算力仅 0.09–0.78 TFLOPS（远低于 FP32 屋顶），瓶颈在访存与固定开销而非算力；小 `seq_len`（≤ 2048）主要受 kernel launch + split-K reduce 固定开销支配（~0.02–0.03 ms）。
+- **后续优化方向**：CTA 内按 KV head 共享 KV 加载（GQA 组内一次加载多 query head）、warp 数量与 split 数按 `seq_len` 动态调优、`__expf` → `exp2f` 预缩放。
