@@ -217,6 +217,7 @@ tinyops/
 - [AutoAWQ](https://github.com/casper-hansen/AutoAWQ)：AWQ int4 打包 / 量化格式
 - [CUTLASS](https://github.com/NVIDIA/cutlass)：`linear` / `linear_w8a8` 的 int8 Tensor Core GEMM 后端（`3rdparty/cutlass/`）
 - [seppia](https://github.com/sfumato-ai/seppia)：Qwen4 单卡专家缓存 / spill MoE / DFlash2 相关算子语义
+- [kernel-skills](https://github.com/tensormux/kernel-skills)：CUDA / Triton / 量化 kernel 编写、优化、调试与移植的 agent skill 集合，本地副本位于 `.agents/skills/`（按 skill 名平铺）
 - [PyTorch](https://github.com/pytorch/pytorch)：`TORCH_LIBRARY` 自定义算子扩展与 CUDA Graph 基础设施
 
 ## 新增算子
