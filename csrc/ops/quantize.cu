@@ -533,6 +533,43 @@ __global__ void SigmoidGateMulQuantVecKernel(const scalar_t* __restrict__ x,
       reinterpret_cast<const typename Traits::Raw*>(x + row * K);
   const typename Traits::Raw* gv =
       reinterpret_cast<const typename Traits::Raw*>(gate + row * K);
+  __shared__ float smem[kThreads / 32];
+  if (nvec <= kThreads) {
+    // Single pass: keep the gated values in registers across the max reduction.
+    float y[kElems];
+#pragma unroll
+    for (int j = 0; j < kElems; ++j) {
+      y[j] = 0.0f;
+    }
+    float max_abs = 0.0f;
+    if (tid < nvec) {
+      float xf[kElems];
+      float gf[kElems];
+      Traits::Unpack(xv[tid], xf);
+      Traits::Unpack(gv[tid], gf);
+#pragma unroll
+      for (int j = 0; j < kElems; ++j) {
+        y[j] = SigmoidMulQuantValue<scalar_t>(xf[j], gf[j]);
+        max_abs = fmaxf(max_abs, fabsf(y[j]));
+      }
+    }
+    const float row_max = BlockReduceMax<kThreads>(max_abs, smem);
+    const float s = row_max / 127.0f;
+    if (tid == 0) {
+      scale[row] = s;
+    }
+    if (tid < nvec) {
+      int8_t* qr = q + row * K;
+      int vals[kElems];
+#pragma unroll
+      for (int j = 0; j < kElems; ++j) {
+        const int iv = s == 0.0f ? 0 : __float2int_rn(y[j] / s);
+        vals[j] = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
+      }
+      StoreInt8Vec<kElems>(qr + tid * kElems, vals);
+    }
+    return;
+  }
   float max_abs = 0.0f;
   for (int64_t i = tid; i < nvec; i += kThreads) {
     float xf[kElems];
@@ -544,7 +581,6 @@ __global__ void SigmoidGateMulQuantVecKernel(const scalar_t* __restrict__ x,
       max_abs = fmaxf(max_abs, fabsf(SigmoidMulQuantValue<scalar_t>(xf[j], gf[j])));
     }
   }
-  __shared__ float smem[kThreads / 32];
   const float row_max = BlockReduceMax<kThreads>(max_abs, smem);
   const float s = row_max / 127.0f;
   if (tid == 0) {

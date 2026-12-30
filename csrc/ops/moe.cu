@@ -248,10 +248,117 @@ __global__ void TopkSoftmaxKernel(const scalar_t* __restrict__ logits,
   }
 }
 
+// Warp-per-row fast path for small expert counts (<= 256) and k <= 8: keeps the
+// row in registers, uses shuffle reductions and avoids shared-memory barriers.
+template <typename scalar_t, int kWarps>
+__global__ void TopkSoftmaxWarpKernel(const scalar_t* __restrict__ logits,
+                                      float* __restrict__ weights, int32_t* __restrict__ ids,
+                                      int64_t rows, int64_t experts, int64_t k, bool normalize) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarps + warp;
+  if (row >= rows) {
+    return;
+  }
+  const scalar_t* lr = logits + row * experts;
+  float v[8];
+  float p[8];
+  float local_max = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int64_t e = static_cast<int64_t>(i) * 32 + lane;
+    v[i] = (e < experts) ? static_cast<float>(lr[e]) : -INFINITY;
+    if (v[i] > local_max) {
+      local_max = v[i];
+    }
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
+  }
+  float local_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int64_t e = static_cast<int64_t>(i) * 32 + lane;
+    const float val = (e < experts) ? v[i] : -INFINITY;
+    const float pp = (val == -INFINITY) ? 0.0f : expf(val - local_max);
+    p[i] = pp;
+    local_sum += pp;
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+  }
+  const float inv_total = local_sum > 0.0f ? 1.0f / local_sum : 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    p[i] *= inv_total;
+  }
+  for (int64_t j = 0; j < k; ++j) {
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int64_t e = static_cast<int64_t>(i) * 32 + lane;
+      if (e >= experts) {
+        continue;
+      }
+      const float w = p[i];
+      const int ei = static_cast<int>(e);
+      if (w > bv || (w == bv && ei < bi)) {
+        bv = w;
+        bi = ei;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bv, offset);
+      const int oi = __shfl_down_sync(0xffffffffu, bi, offset);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    const float gv = __shfl_sync(0xffffffffu, bv, 0);
+    const int gi = __shfl_sync(0xffffffffu, bi, 0);
+    if (lane == 0) {
+      ids[row * k + j] = gi;
+      weights[row * k + j] = gv;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int64_t e = static_cast<int64_t>(i) * 32 + lane;
+      if (e == gi) {
+        p[i] = -INFINITY;
+      }
+    }
+  }
+  if (lane == 0 && normalize) {
+    float sum = 0.0f;
+    for (int64_t j = 0; j < k; ++j) {
+      sum += weights[row * k + j];
+    }
+    if (sum > 0.0f) {
+      const float inv = 1.0f / sum;
+      for (int64_t j = 0; j < k; ++j) {
+        weights[row * k + j] *= inv;
+      }
+    }
+  }
+}
+
 template <typename scalar_t>
 void LaunchTopkSoftmaxCuda(const scalar_t* logits, float* weights, int32_t* ids, int64_t rows,
                            int64_t experts, int64_t k, bool normalize, cudaStream_t stream) {
   if constexpr (!std::is_same_v<scalar_t, double>) {
+    if (experts <= 256 && k <= 8) {
+      constexpr int kWarps = 8;
+      constexpr int kBlock = kWarps * 32;
+      const unsigned int blocks = static_cast<unsigned int>(CeilDiv(rows, kWarps));
+      TopkSoftmaxWarpKernel<scalar_t, kWarps><<<blocks, kBlock, 0, stream>>>(
+          logits, weights, ids, rows, experts, k, normalize);
+      return;
+    }
     constexpr int kThreads = 256;
     constexpr int64_t kMaxBlocks = 65535;
     const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);

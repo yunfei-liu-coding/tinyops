@@ -1915,6 +1915,96 @@ void ReshapeAndCacheFlash(const torch::Tensor& key, const torch::Tensor& value,
                           const std::optional<torch::Tensor>& swa_slot_mapping, double k_scale,
                           double v_scale);
 
+/*!
+ * \brief SwiGLU + per-token int8 quantization from a concatenated gate_up tensor.
+ *
+ * Equivalent to silu_and_mul_quant(gate_up[..., :inter], gate_up[..., inter:])
+ * without materializing the two contiguous halves.
+ * \param gate_up Contiguous floating (..., 2 * inter) tensor on CPU or CUDA.
+ * \param inter Width of the gate (and up) half.
+ * \return (q, scale): q int8 (..., inter), scale float32 (...).
+ */
+std::tuple<torch::Tensor, torch::Tensor> SiluAndMulQuantSplit(const torch::Tensor& gate_up,
+                                                              int64_t inter);
+
+/*!
+ * \brief Fused MoE epilogue: assignment-order routed sum + shared-expert gate + add.
+ *
+ * down: contiguous (num_tokens * topk, H) with rows in assignment order
+ * (row t * topk + j); topk_weights: contiguous float32 (num_tokens, topk);
+ * shared: contiguous (num_tokens, H) pre-gate shared-expert output; x: (num_tokens, H);
+ * gate_w: (H,). Returns (num_tokens, H):
+ *   out[t] = routed_sum[t] + sigmoid(x[t] . gate_w) * shared[t]
+ * with the same intermediate roundings as moe_sum_reduce + shared_expert_gate + add.
+ */
+torch::Tensor MoeFinalizeShared(const torch::Tensor& down, const torch::Tensor& topk_weights,
+                                const torch::Tensor& shared, const torch::Tensor& x,
+                                const torch::Tensor& gate_w, int64_t topk, int64_t num_tokens);
+
+/*!
+ * \brief Paged KV scatter write from token positions (single kernel).
+ *
+ * k/v: contiguous (T, Hk, D); k_cache/v_cache: contiguous (num_blocks, Hk, block_size, D)
+ * with an identity block table (logical block = position / block_size); positions:
+ * contiguous int32/int64 (T,). If seq_lens is given, seq_lens[0] is set to seq_len.
+ */
+void KvCacheWritePos(const torch::Tensor& k, const torch::Tensor& v,
+                     const torch::Tensor& k_cache, const torch::Tensor& v_cache,
+                     const torch::Tensor& positions, int64_t block_size,
+                     const std::optional<torch::Tensor>& seq_lens, int64_t seq_len);
+
+/*!
+ * \brief DFlash2 block-local dynamic grouped causal conv.
+ *
+ * x: (B, H); delta: (B, taps * num_groups); base: (taps, H); H = num_groups * group_size.
+ * out[b, j] = sum_tap (base[tap, j] + delta[b, tap, j / group_size]) * x[b - tap, j].
+ */
+torch::Tensor Dflash2GroupedConv(const torch::Tensor& x, const torch::Tensor& delta,
+                                 const torch::Tensor& base, int64_t num_groups, int64_t group_size,
+                                 int64_t taps, int64_t delta_offset);
+
+/*!
+ * \brief Fused DFlash2 conv + residual add + RMSNorm.
+ *
+ * Returns (h, updated): updated = round(residual + grouped_conv(x, delta, base)),
+ * h = rmsnorm(updated, norm_weight, eps). ``delta_offset`` selects the tap slice
+ * inside the full ``delta`` row (avoiding a strided slice copy).
+ */
+std::tuple<torch::Tensor, torch::Tensor> Dflash2ConvAddNorm(
+    const torch::Tensor& x, const torch::Tensor& delta, const torch::Tensor& base,
+    const torch::Tensor& residual, const torch::Tensor& norm_weight, int64_t num_groups,
+    int64_t group_size, int64_t taps, double eps, int64_t delta_offset);
+
+/*!
+ * \brief Fused DFlash2 greedy candidate-selector walk.
+ *
+ * unary: float32 (P, topk); cand_ids: int64 (P, topk); h_sel: float32 (P, rank);
+ * pred_q/succ_q: int8 (V, rank) with float32 scales (V,); anchor: int64 (1,).
+ * Returns int64 (P,) selected token ids (slot s depends on slot s-1's selection).
+ */
+torch::Tensor Dflash2SelectorWalk(const torch::Tensor& unary, const torch::Tensor& cand_ids,
+                                  const torch::Tensor& h_sel, const torch::Tensor& pred_q,
+                                  const torch::Tensor& pred_scale, const torch::Tensor& succ_q,
+                                  const torch::Tensor& succ_scale, const torch::Tensor& anchor);
+
+/*!
+ * \brief Write a DFlash2 draft block's K/V into the draft cache.
+ *
+ * k_cache/v_cache: contiguous (T_cache, Hk, D); k_blk/v_blk: contiguous (B, Hk, D);
+ * prefix_t: int32/int64 (1,) start position; writes rows prefix_t[0] + b.
+ */
+void Dflash2BlockWriteKv(const torch::Tensor& k_cache, const torch::Tensor& v_cache,
+                         const torch::Tensor& k_blk, const torch::Tensor& v_blk,
+                         const torch::Tensor& prefix_t);
+
+/*!
+ * \brief Copy a batch of contiguous tensors in one kernel.
+ *
+ * All tensors must share dtype/device; dst[i] and src[i] must have identical
+ * shapes. Used for batched recorder snapshots.
+ */
+void BatchCopy(const std::vector<torch::Tensor>& dst, const std::vector<torch::Tensor>& src);
+
 }  // namespace tinyops
 
 #endif  // TINYOPS_OPS_H_

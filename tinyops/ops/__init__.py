@@ -29,6 +29,18 @@ from .fp8 import (
     mxfp8_group_quant,
     per_token_group_quant_fp8,
 )
+from .dflash2 import (
+    dflash2_block_write_kv,
+    dflash2_conv_add_norm,
+    dflash2_grouped_conv,
+    dflash2_selector_walk,
+)
+from .fused_extras import (
+    batch_copy,
+    kv_cache_write_pos,
+    moe_finalize_shared,
+    silu_and_mul_quant_split,
+)
 from .fused_hc_head import fused_hc_head
 from .fused_norm import (
     fused_add_rmsnorm,

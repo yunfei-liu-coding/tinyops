@@ -152,6 +152,25 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("dequantize(Tensor q, Tensor scale, ScalarType? out_dtype=None) -> Tensor");
   // Fused SwiGLU + per-token int8 quantization: returns (q int8, scale fp32)
   m.def("silu_and_mul_quant(Tensor gate, Tensor up) -> (Tensor, Tensor)");
+  m.def("silu_and_mul_quant_split(Tensor gate_up, int inter) -> (Tensor, Tensor)");
+  // Fused MoE epilogue: routed sum (assignment order) + shared expert gate + add
+  m.def("moe_finalize_shared(Tensor down, Tensor topk_weights, Tensor shared, Tensor x, "
+        "Tensor gate_w, int topk, int num_tokens) -> Tensor");
+  // Paged KV scatter write from token positions (optional seq_lens fill)
+  m.def("kv_cache_write_pos(Tensor k, Tensor v, Tensor k_cache, Tensor v_cache, "
+        "Tensor positions, int block_size, Tensor? seq_lens=None, int seq_len=-1) -> ()");
+  // DFlash2 draft fused helpers
+  m.def("dflash2_grouped_conv(Tensor x, Tensor delta, Tensor base, int num_groups, "
+        "int group_size, int taps, int delta_offset=0) -> Tensor");
+  m.def("dflash2_conv_add_norm(Tensor x, Tensor delta, Tensor base, Tensor residual, "
+        "Tensor norm_weight, int num_groups, int group_size, int taps, float eps, "
+        "int delta_offset=0) -> (Tensor, Tensor)");
+  m.def("dflash2_selector_walk(Tensor unary, Tensor cand_ids, Tensor h_sel, Tensor pred_q, "
+        "Tensor pred_scale, Tensor succ_q, Tensor succ_scale, Tensor anchor) -> Tensor");
+  m.def("dflash2_block_write_kv(Tensor k_cache, Tensor v_cache, Tensor k_blk, Tensor v_blk, "
+        "Tensor prefix_t) -> ()");
+  // Batched contiguous tensor copy in one kernel
+  m.def("batch_copy(Tensor[] dst, Tensor[] src) -> ()");
   // W8A8 int8 linear: y = (x_q @ w_q^T) dequantized per token / per channel
   m.def("linear_w8a8(Tensor x_q, Tensor x_scale, Tensor w_q, Tensor w_scale, "
         "Tensor? bias, ScalarType? out_dtype=None, Tensor? out=None) -> Tensor");
@@ -403,6 +422,14 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("quantize_per_channel", &tinyops::QuantizePerChannel);
   m.impl("dequantize", &tinyops::Dequantize);
   m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
+  m.impl("silu_and_mul_quant_split", &tinyops::SiluAndMulQuantSplit);
+  m.impl("moe_finalize_shared", &tinyops::MoeFinalizeShared);
+  m.impl("kv_cache_write_pos", &tinyops::KvCacheWritePos);
+  m.impl("dflash2_grouped_conv", &tinyops::Dflash2GroupedConv);
+  m.impl("dflash2_conv_add_norm", &tinyops::Dflash2ConvAddNorm);
+  m.impl("dflash2_selector_walk", &tinyops::Dflash2SelectorWalk);
+  m.impl("dflash2_block_write_kv", &tinyops::Dflash2BlockWriteKv);
+  m.impl("batch_copy", &tinyops::BatchCopy);
   m.impl("linear_w8a8", &tinyops::LinearW8A8);
   m.impl("pack_int4", &tinyops::PackInt4);
   m.impl("unpack_int4", &tinyops::UnpackInt4);
@@ -539,6 +566,14 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("quantize_per_channel", &tinyops::QuantizePerChannel);
   m.impl("dequantize", &tinyops::Dequantize);
   m.impl("silu_and_mul_quant", &tinyops::SiluAndMulQuant);
+  m.impl("silu_and_mul_quant_split", &tinyops::SiluAndMulQuantSplit);
+  m.impl("moe_finalize_shared", &tinyops::MoeFinalizeShared);
+  m.impl("kv_cache_write_pos", &tinyops::KvCacheWritePos);
+  m.impl("dflash2_grouped_conv", &tinyops::Dflash2GroupedConv);
+  m.impl("dflash2_conv_add_norm", &tinyops::Dflash2ConvAddNorm);
+  m.impl("dflash2_selector_walk", &tinyops::Dflash2SelectorWalk);
+  m.impl("dflash2_block_write_kv", &tinyops::Dflash2BlockWriteKv);
+  m.impl("batch_copy", &tinyops::BatchCopy);
   m.impl("linear_w8a8", &tinyops::LinearW8A8);
   m.impl("pack_int4", &tinyops::PackInt4);
   m.impl("unpack_int4", &tinyops::UnpackInt4);

@@ -1345,9 +1345,14 @@ std::vector<torch::Tensor> AttentionGdn(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     // Prefill with enough tokens to amortize the extra launches: precompute
     // gates and normalized q/k once instead of per value-row warp.
-    const bool use_precompute = !meta.has_state_indices &&
-                                (meta.seq_len > 1 || meta.has_cu_seqlens) &&
-                                meta.num_tokens >= 64;
+    // Multi-token decode (speculative verification) has the same redundant
+    // gate/norm work per value-row warp as prefill; the precomputed + float4
+    // path is ~1.8x faster for T >= 2, while T == 1 is launch-bound either way.
+    const bool decode_precompute = head_dim == 128 && meta.num_tokens >= 2;
+    const bool use_precompute =
+        !meta.has_state_indices &&
+        (((meta.seq_len > 1 || meta.has_cu_seqlens) && meta.num_tokens >= 64) ||
+         decode_precompute);
     torch::Tensor qn_t, kn_t, alpha_t, beta_t, state_work_t;
     float* qn_ptr = nullptr;
     float* kn_ptr = nullptr;
