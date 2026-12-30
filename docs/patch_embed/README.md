@@ -21,7 +21,7 @@
 
 - **校验**：dtype / 设备 / contiguous / 维度 / 通道数 / 可整除性 / bias 形状与 dtype；`K == 0` 时直接返回 `bias` 广播或 0。
 - **展平路径**：`x` 与 `weight` 直接 `view` 成 2-D，复用 `tinyops.linear`（CUTLASS Tensor Core / SIMT 后端）；`linear` 在 `M > 128` 时按 128×128 tile 的 CTA 数相对 SM 数选择 tile（`large_blocks * 2 < sm_count` 时回退到 32×128 / 64×64 tile），避免小 batch（如 256 patches → 18 CTA）填充不满 GPU。
-- **2-D 图像路径**：CUDA 上先由 `Im2Col2DKernel`（一个 block 处理一个 patch，按 `(c, kh, kw)` 顺序写出）生成 `(B*H'*W', C*kh*kw)` 的 im2col 缓冲，再调用 `linear` 并 `view` 为 `(B, H'*W', out)`；CPU 上按标量循环构造 im2col 缓冲后调用 `linear`。
+- **2-D 图像路径**：CUDA 上先生成 `(B*H'*W', C*kh*kw)` 的 im2col 缓冲（一个 block 处理一个 patch），再调用 `linear` 并 `view` 为 `(B, H'*W', out)`；当 `kw`/`W` 可被向量宽度整除且指针 16B 对齐时走 `Im2Col2DVecKernel`（128-bit 拷贝每个连续 kernel 行片段），否则回退标量 `Im2Col2DKernel`；CPU 上按标量循环构造 im2col 缓冲后调用 `linear`。
 - **CUDA 调度**：`CUDAGuard` + 当前 stream，无 host 同步，兼容 CUDA Graph。
 
 ## 测试

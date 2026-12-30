@@ -150,10 +150,10 @@ tinyops.chain_speculative_sampling(
 
 完整数据见 [benchmark_results.md](../../benchmark/sampling/benchmark_results.md)。关键观察（`V = 151936`）：
 
-- `softmax` / `log_softmax`：split-V 路径使小 batch 从 0.41 ms 降到约 0.020–0.022 ms（rows=1 fp32，快于 torch 的 0.051 ms），rows=128 fp32 约 0.378 ms（与 torch 0.380 ms 持平），fp16/bf16 rows=128 约 0.278 ms（torch 0.523 ms，1.9x）；
+- `softmax` / `log_softmax`：split-V 路径使小 batch 从 0.41 ms 降到约 0.020–0.022 ms（rows=1 fp32，快于 torch 的 0.051 ms）；partial 归约 kernel 将 chunk 值缓存到寄存器（单次全局读），rows=128 fp32 从 0.378 降到 0.324 ms（快于 torch 0.379 ms，1.17x），fp16/bf16 rows=128 从 0.278 降到 0.240 ms（torch 0.523 ms，2.2x）；
 - `top_k`：radix-select 路径使 `k=50` 从 7–15 ms 降到约 0.53 ms（rows=1/8）与 1.0–1.05 ms（rows=32/128），相比旧实现约 14–15x 提升；仍慢于 `torch.topk`（0.12–0.85 ms，约 1.2–4.4x），后续可通过 multi-block split-V radix 进一步提升小 batch；
 - `top_p_renorm_probs` 在 rows>=8 与 sort+cumsum 基线相当或更快（fp32 rows=128 约 1.46x），`min_p_renorm_prob` 与 `sampling_from_logits` 在大 rows 保持优势（`sampling_from_logits` rows=128 约 1.8x）；fp16/bf16 的 top_p 因单 block/行读取 fp16 较慢，仍有优化空间；
-- `row_logsumexp`：fp32 rows=1/8/32/128 约 0.045/0.046/0.089/0.188 ms，对比 torch 组合实现 0.071/0.092/0.240/0.743 ms（最高 3.9x）；fp16/bf16 因标量读取较慢，小 batch 慢于 torch，大 rows 仍有优势（rows=128 约 2.3x）；
+- `row_logsumexp`：fp32 rows=1/8/32/128 约 0.045/0.046/0.089/0.189 ms，对比 torch 组合实现 0.071/0.092/0.240/0.743 ms（最高 3.9x）；fp16/bf16 采用在线 max + exp-sum 单次全局读取（fp32 保持两趟无分支循环），rows=128 从约 0.386 降到 0.236 ms（约 3.8x）；
 - `chain_speculative_sampling`（B=rows, S=2）：B=1/8/32/128 约 0.14/0.20/0.26/0.99 ms（fp32），延迟主要来自最终残差/目标分布的逆 CDF 扫描。
 
 ### 复现

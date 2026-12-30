@@ -93,11 +93,12 @@ HND: k_cache[phys, h, entry, :] = k_rot[t, h]; v_cache[phys, h, entry, :] = v[t,
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | speedup |
 |---|---:|---:|---:|---:|
-| float32 | 0.0486 | 528.1 | 0.4595 | 9.44x |
-| float16 | 0.0589 | 222.7 | 0.5884 | 10.00x |
-| bfloat16 | 0.0598 | 219.3 | 0.7975 | 13.34x |
+| float32 | 0.0367 | 700.3 | 0.4621 | 12.60x |
+| float16 | 0.0253 | 517.6 | 0.5575 | 22.01x |
+| bfloat16 | 0.0266 | 492.6 | 0.5690 | 21.38x |
 
-decode 小批量（`tokens=4/16`）下单 kernel 融合相对 PyTorch 组合实现提速 42–57x（主要为多次 kernel launch 与中间张量开销的消除）。
+- 满旋转（`rotary_dim == head_dim`）快路径：每个 warp 处理一个 `(token, head)` 项，按 pair group 使用 128-bit 向量化读写，`x`/`weight`/`cos`/`sin` 各读取一次并寄存器缓存，warp shuffle 归约免去 block barrier；V 的 paged cache 拷贝同样 128-bit 向量化。`tokens=1024` 相比标量两趟实现 fp32 528→700 GB/s、fp16 223→518 GB/s、bf16 219→493 GB/s。
+- decode 小批量（`tokens=4/16`）下单 kernel 融合相对 PyTorch 组合实现提速 41–56x（主要为多次 kernel launch 与中间张量开销的消除）。
 
 ### 复现
 

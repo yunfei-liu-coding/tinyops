@@ -20,9 +20,12 @@
 #include <ATen/Dispatch.h>
 #include <cuda_runtime.h>
 
+#include <type_traits>
+
 #include "tinyops/common.h"
 #include "tinyops/convert.h"
 #include "tinyops/ops.h"
+#include "tinyops/rope_vec.h"
 
 namespace tinyops {
 namespace {
@@ -170,6 +173,78 @@ __global__ void ApplyRopeInplaceWithKvcacheKernel(
   }
 }
 
+// Fast path for full rotary (R == D): one warp per (token, slot) item,
+// 128-bit vectorized pair-group loads/stores and vectorized V copy.
+template <typename T, int kGroups>
+__global__ void ApplyRopeInplaceWithKvcacheVecKernel(
+    T* __restrict__ q, T* __restrict__ k, const T* __restrict__ v, T* __restrict__ k_cache,
+    T* __restrict__ v_cache, const float* __restrict__ cos_sin_cache,
+    const void* __restrict__ positions, bool pos64, const void* __restrict__ out_loc,
+    bool loc64, int64_t num_tokens, int64_t Hq, int64_t Hk, int64_t D, int64_t cache_row,
+    bool neox) {
+  using RV = RopeVec<T>;
+  constexpr int kElems = RV::kElems;
+  constexpr int kWarps = 4;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int64_t t = blockIdx.x;
+  const int64_t slot = static_cast<int64_t>(blockIdx.y) * kWarps + warp;
+  if (t >= num_tokens || slot >= Hq + 2 * Hk) {
+    return;
+  }
+
+  if (slot >= Hq + Hk) {
+    const int64_t head = slot - Hq - Hk;
+    const int64_t loc = LoadIdx(out_loc, loc64, t);
+    const int64_t src = (t * Hk + head) * D;
+    const int64_t dst = loc * cache_row + head * D;
+    const int64_t nvec = D / kElems;
+    for (int64_t i = lane; i < nvec; i += 32) {
+      RV::StoreRaw(v_cache + dst + i * kElems, RV::LoadRaw(v + src + i * kElems));
+    }
+    return;
+  }
+
+  const bool is_q = slot < Hq;
+  const int64_t head = is_q ? slot : slot - Hq;
+  const int64_t heads = is_q ? Hq : Hk;
+  const int64_t base = (t * heads + head) * D;
+  T* row = (is_q ? q : k) + base;
+  const int64_t pos = LoadIdx(positions, pos64, t);
+  const float* crow = cos_sin_cache + pos * D;
+  T* dst_row = nullptr;
+  if (!is_q) {
+    const int64_t loc = LoadIdx(out_loc, loc64, t);
+    dst_row = k_cache + loc * cache_row + head * D;
+  }
+  const int64_t half = D / 2;
+  const int64_t ngroups = half / kElems;
+#pragma unroll
+  for (int j = 0; j < kGroups; ++j) {
+    const int64_t g = lane + static_cast<int64_t>(j) * 32;
+    if (g < ngroups) {
+      float x1[kElems];
+      float x2[kElems];
+      float c[kElems];
+      float s[kElems];
+      float o1[kElems];
+      float o2[kElems];
+      LoadPairGroup<T>(row, g, half, neox, x1, x2);
+      LoadFloatChunk<kElems>(crow + g * kElems, c);
+      LoadFloatChunk<kElems>(crow + half + g * kElems, s);
+#pragma unroll
+      for (int kk = 0; kk < kElems; ++kk) {
+        o1[kk] = x1[kk] * c[kk] - x2[kk] * s[kk];
+        o2[kk] = x2[kk] * c[kk] + x1[kk] * s[kk];
+      }
+      StorePairGroup<T>(row, g, half, neox, o1, o2);
+      if (!is_q) {
+        StorePairGroup<T>(dst_row, g, half, neox, o1, o2);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void ApplyRopeInplaceWithKvcache(const torch::Tensor& q, const torch::Tensor& k,
@@ -268,6 +343,37 @@ void ApplyRopeInplaceWithKvcache(const torch::Tensor& q, const torch::Tensor& k,
   const dim3 grid(static_cast<unsigned int>(T), static_cast<unsigned int>(Hq + 2 * Hk));
   AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "rope_kvcache_cuda", [&] {
     using raw_t = typename DeviceType<scalar_t>::Type;
+    using RV = RopeVec<raw_t>;
+    constexpr int kElems = RV::kElems;
+    const int64_t half = rope_dim / 2;
+    const int64_t ngroups = half / kElems;
+    const bool fast = rope_dim == D && half % kElems == 0 && D % 8 == 0 && ngroups >= 1 &&
+                      ngroups <= 128 && IsAligned16(q.data_ptr()) && IsAligned16(k.data_ptr()) &&
+                      IsAligned16(v.data_ptr()) && IsAligned16(k_cache.data_ptr()) &&
+                      IsAligned16(v_cache.data_ptr()) && IsAligned16(cos_sin_cache.data_ptr());
+    if (fast) {
+      const dim3 vec_grid(static_cast<unsigned int>(T),
+                          static_cast<unsigned int>((Hq + 2 * Hk + 3) / 4));
+      auto launch = [&](auto groups_tag) {
+        constexpr int kGroups = decltype(groups_tag)::value;
+        ApplyRopeInplaceWithKvcacheVecKernel<raw_t, kGroups><<<vec_grid, 128, 0, stream>>>(
+            reinterpret_cast<raw_t*>(q.data_ptr()), reinterpret_cast<raw_t*>(k.data_ptr()),
+            reinterpret_cast<const raw_t*>(v.data_ptr()),
+            reinterpret_cast<raw_t*>(k_cache.data_ptr()),
+            reinterpret_cast<raw_t*>(v_cache.data_ptr()), cos_sin_cache.data_ptr<float>(),
+            positions.data_ptr(), pos64, out_loc.data_ptr(), loc64, T, Hq, Hk, D, cache_row,
+            is_neox);
+      };
+      if (ngroups <= 32) {
+        launch(std::integral_constant<int, 1>{});
+      } else if (ngroups <= 64) {
+        launch(std::integral_constant<int, 2>{});
+      } else {
+        launch(std::integral_constant<int, 4>{});
+      }
+      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      return;
+    }
     ApplyRopeInplaceWithKvcacheKernel<raw_t><<<grid, kRopeKvThreads, 0, stream>>>(
         reinterpret_cast<raw_t*>(q.data_ptr()), reinterpret_cast<raw_t*>(k.data_ptr()),
         reinterpret_cast<const raw_t*>(v.data_ptr()),

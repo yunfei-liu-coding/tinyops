@@ -45,9 +45,11 @@ moe_topk_sum(x, weights):
 
 | dtype | tokens=1 ours (ms) | tokens=128 ours (ms) | tokens=512 ours (ms) | tokens=512 GB/s | speedup 范围 |
 |---|---:|---:|---:|---:|---:|
-| float32 | 0.0106 | 0.0221 | 0.0698 | 675.8 | 1.33–2.43x |
-| float16 | 0.0106 | 0.0116 | 0.0419 | 563.8 | 2.57–6.82x |
-| bfloat16 | 0.0095 | 0.0116 | 0.0419 | 563.4 | 2.91–6.81x |
+| float32 | 0.0070 | 0.0189 | 0.0624 | 756.3 | 2.23–3.32x |
+| float16 | 0.0106 | 0.0070 | 0.0339 | 696.0 | 2.41–11.25x |
+| bfloat16 | 0.0105 | 0.0073 | 0.0340 | 694.9 | 2.72–10.80x |
+
+- 隐藏维使用 128-bit 向量化加权累加（按 `hidden` 自适应选择 block 大小），`tokens=512` 时 fp32 676→756 GB/s、fp16/bf16 564→696 GB/s（约 83% 峰值带宽）。
 
 完整数据见 [benchmark/moe_topk_sum/benchmark_results.md](../../benchmark/moe_topk_sum/benchmark_results.md)。
 

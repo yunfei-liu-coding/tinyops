@@ -64,9 +64,9 @@ out = x * cos + rotate_half(x) * sin
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
-| float32 | 0.1415 | 652.3 | 0.5917 | 156.0 | 4.18x |
-| float16 | 0.1347 | 373.6 | 0.3874 | 129.9 | 2.88x |
-| bfloat16 | 0.1478 | 340.6 | 0.3978 | 126.5 | 2.69x |
+| float32 | 0.1411 | 654.2 | 0.5913 | 156.1 | 4.19x |
+| float16 | 0.1325 | 379.8 | 0.3945 | 127.6 | 2.98x |
+| bfloat16 | 0.1258 | 400.1 | 0.3885 | 129.6 | 3.09x |
 
 ![Apply RoPE partial benchmark](../../benchmark/apply_rope/benchmark_partial.png)
 
@@ -74,11 +74,11 @@ partial rotary 完整数据见 [benchmark_partial_results.md](../../benchmark/ap
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|
-| float32 | 0.4361 | 788.6 | 1.0478 | 328.2 | 2.40x |
-| float16 | 0.4219 | 417.6 | 0.7116 | 247.5 | 1.69x |
-| bfloat16 | 0.4216 | 417.8 | 0.7151 | 246.4 | 1.70x |
+| float32 | 0.4366 | 787.8 | 1.0496 | 327.7 | 2.40x |
+| float16 | 0.2420 | 728.0 | 0.7158 | 246.1 | 2.96x |
+| bfloat16 | 0.4199 | 419.5 | 0.7114 | 247.6 | 1.69x |
 
-结论：full rotary 比 PyTorch 组合实现快 2.7–4.3x（小 token 数可达 10–15x）；partial rotary 下 Qwen3.5 形状达到 ~789 GB/s（fp32），比 PyTorch 组合实现快 1.7–2.4x。fp16/bf16 带宽低于 fp32，主要因为每行需按 `cos`/`sin` 标量读取且旋转仅占 1/4 通道；后续可把多个 head 合并到一个 block 或向量化读取 cos/sin 以提升低精度带宽。
+结论：full rotary 比 PyTorch 组合实现快 3.0–4.2x（小 token 数可达 10–15x）；partial rotary 下 Qwen3.5 形状达到 ~788 GB/s（fp32），比 PyTorch 组合实现快 1.7–3.0x。cos/sin 已按 chunk 向量化读取（fp16 partial 从 418 提升到 728 GB/s）；fp16/bf16 full rotary 带宽仍低于 fp32，主要因为旋转只覆盖 1/2 通道且 16-bit 向量宽度下每个 warp 的活跃 lane 较少。
 
 ### 复现
 

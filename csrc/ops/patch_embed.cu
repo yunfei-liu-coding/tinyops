@@ -44,18 +44,80 @@ __global__ void Im2Col2DKernel(const T* __restrict__ img, T* __restrict__ col,
   }
 }
 
+template <typename T>
+struct PatchVec;
+template <>
+struct PatchVec<float> {
+  using Raw = float4;
+  static constexpr int kElems = 4;
+};
+template <>
+struct PatchVec<__half> {
+  using Raw = uint4;
+  static constexpr int kElems = 8;
+};
+template <>
+struct PatchVec<__nv_bfloat16> {
+  using Raw = uint4;
+  static constexpr int kElems = 8;
+};
+
+// Vectorized im2col fast path: copies whole 128-bit chunks of each contiguous
+// kernel-row segment instead of scalar elements.
+template <typename T>
+__global__ void Im2Col2DVecKernel(const T* __restrict__ img, T* __restrict__ col,
+                                  int64_t total_patches, int C, int H, int W, int kh, int kw,
+                                  int out_h, int out_w) {
+  using Raw = typename PatchVec<T>::Raw;
+  constexpr int kElems = PatchVec<T>::kElems;
+  const int64_t kwv = kw / kElems;
+  const int64_t kKv = static_cast<int64_t>(C) * kh * kwv;
+  const int64_t patches_per_img = static_cast<int64_t>(out_h) * out_w;
+  const int64_t img_stride = static_cast<int64_t>(C) * H * W;
+  const int64_t kK = static_cast<int64_t>(C) * kh * kw;
+  for (int64_t p = blockIdx.x; p < total_patches; p += gridDim.x) {
+    const int64_t b = p / patches_per_img;
+    const int64_t rem = p - b * patches_per_img;
+    const int ph = static_cast<int>(rem / out_w);
+    const int pw = static_cast<int>(rem % out_w);
+    const T* img_b = img + b * img_stride;
+    Raw* dstv = reinterpret_cast<Raw*>(col + p * kK);
+    for (int64_t t = threadIdx.x; t < kKv; t += blockDim.x) {
+      const int c = static_cast<int>(t / (kh * kwv));
+      const int rem2 = static_cast<int>(t - static_cast<int64_t>(c) * kh * kwv);
+      const int r = rem2 / kwv;
+      const int q = rem2 - r * kwv;
+      const int ih = ph * kh + r;
+      const int iw = pw * kw + q * kElems;
+      const Raw* srcv =
+          reinterpret_cast<const Raw*>(img_b + (static_cast<int64_t>(c) * H + ih) * W + iw);
+      dstv[t] = *srcv;
+    }
+  }
+}
+
 template <typename scalar_t>
 void LaunchIm2Col2DCuda(const scalar_t* img, scalar_t* col, int64_t total_patches, int64_t C,
                         int64_t H, int64_t W, int64_t kh, int64_t kw, int64_t out_h,
                         int64_t out_w, cudaStream_t stream) {
+  constexpr int kElems = PatchVec<scalar_t>::kElems;
+  const bool vec = kw % kElems == 0 && W % kElems == 0 && IsAligned16(img) &&
+                   IsAligned16(col);
   const int64_t kK = C * kh * kw;
   const int threads = kK <= 64 ? 64 : (kK <= 128 ? 128 : 256);
   const unsigned int blocks =
       static_cast<unsigned int>(total_patches < 65535 ? total_patches : 65535);
-  Im2Col2DKernel<scalar_t><<<blocks, threads, 0, stream>>>(
-      img, col, total_patches, static_cast<int>(C), static_cast<int>(H), static_cast<int>(W),
-      static_cast<int>(kh), static_cast<int>(kw), static_cast<int>(out_h),
-      static_cast<int>(out_w));
+  if (vec) {
+    Im2Col2DVecKernel<scalar_t><<<blocks, threads, 0, stream>>>(
+        img, col, total_patches, static_cast<int>(C), static_cast<int>(H), static_cast<int>(W),
+        static_cast<int>(kh), static_cast<int>(kw), static_cast<int>(out_h),
+        static_cast<int>(out_w));
+  } else {
+    Im2Col2DKernel<scalar_t><<<blocks, threads, 0, stream>>>(
+        img, col, total_patches, static_cast<int>(C), static_cast<int>(H), static_cast<int>(W),
+        static_cast<int>(kh), static_cast<int>(kw), static_cast<int>(out_h),
+        static_cast<int>(out_w));
+  }
   TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
 }
 

@@ -32,6 +32,7 @@
 #include "tinyops/common.h"
 #include "tinyops/convert.h"
 #include "tinyops/ops.h"
+#include "tinyops/rope_vec.h"
 
 namespace tinyops {
 namespace {
@@ -275,6 +276,102 @@ __global__ void FusedQkRopeReshapeCacheKernel(
   }
 }
 
+// Fast path for full rotary (R == D) with compact cos/sin: one warp per
+// (token, slot) item, 128-bit vectorized pair-group rotate and output store.
+// Cache stores stay layout-aware/scalar because the key cache layout is opaque.
+template <typename T, typename TCache, int kGroups>
+__global__ void FusedQkRopeReshapeCacheVecKernel(
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    TCache* __restrict__ k_cache, TCache* __restrict__ v_cache,
+    const float* __restrict__ cos_sin, const void* __restrict__ slot_mapping,
+    const void* __restrict__ positions, const void* __restrict__ offs,
+    T* __restrict__ q_out, T* __restrict__ k_out, const RopeCacheParams p,
+    int64_t num_tokens, int64_t Hq, int64_t Hk, int64_t D, bool neox) {
+  using RV = RopeVec<T>;
+  constexpr int kElems = RV::kElems;
+  constexpr int kWarps = 4;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int64_t t = blockIdx.x;
+  const int64_t slot_id = static_cast<int64_t>(blockIdx.y) * kWarps + warp;
+  if (t >= num_tokens || slot_id >= Hq + 2 * Hk) {
+    return;
+  }
+
+  if (slot_id >= Hq + Hk) {
+    const int64_t head = slot_id - Hq - Hk;
+    const int64_t slot = LoadIdx(slot_mapping, p.slot64, t);
+    if (slot < 0) {
+      return;
+    }
+    const int64_t block = slot / p.block_size;
+    const int64_t entry = slot - block * p.block_size;
+    const int64_t src = (t * Hk + head) * D;
+    for (int64_t d = lane; d < D; d += 32) {
+      const int64_t off = ValueCacheOffset(p, block, head, entry, d);
+      StoreCache<T, TCache>(v_cache + off, v[src + d], p.v_scale);
+    }
+    return;
+  }
+
+  const bool is_q = slot_id < Hq;
+  const int64_t head = is_q ? slot_id : slot_id - Hq;
+  const int64_t heads = is_q ? Hq : Hk;
+  const int64_t base = (t * heads + head) * D;
+  const T* x = (is_q ? q : k) + base;
+  T* out = (is_q ? q_out : k_out) + base;
+  int64_t block = 0, entry = 0;
+  bool store_kv = false;
+  if (!is_q) {
+    const int64_t slot = LoadIdx(slot_mapping, p.slot64, t);
+    if (slot >= 0) {
+      block = slot / p.block_size;
+      entry = slot - block * p.block_size;
+      store_kv = true;
+    }
+  }
+  int64_t pos = LoadIdx(positions, p.pos64, t);
+  if (p.has_offs) {
+    pos += LoadIdx(offs, p.offs64, t);
+  }
+  const float* crow = cos_sin + pos * D;
+  const int64_t half = D / 2;
+  const int64_t ngroups = half / kElems;
+#pragma unroll
+  for (int j = 0; j < kGroups; ++j) {
+    const int64_t g = lane + static_cast<int64_t>(j) * 32;
+    if (g < ngroups) {
+      float x1[kElems];
+      float x2[kElems];
+      float c[kElems];
+      float s[kElems];
+      float o1[kElems];
+      float o2[kElems];
+      LoadPairGroup<T>(x, g, half, neox, x1, x2);
+      LoadFloatChunk<kElems>(crow + g * kElems, c);
+      LoadFloatChunk<kElems>(crow + half + g * kElems, s);
+#pragma unroll
+      for (int kk = 0; kk < kElems; ++kk) {
+        o1[kk] = x1[kk] * c[kk] - x2[kk] * s[kk];
+        o2[kk] = x2[kk] * c[kk] + x1[kk] * s[kk];
+      }
+      StorePairGroup<T>(out, g, half, neox, o1, o2);
+      if (!is_q && store_kv) {
+        const int64_t pp = g * kElems;
+#pragma unroll
+        for (int kk = 0; kk < kElems; ++kk) {
+          const int64_t i1 = neox ? pp + kk : 2 * (pp + kk);
+          const int64_t i2 = neox ? pp + kk + half : 2 * (pp + kk) + 1;
+          const int64_t off1 = KeyCacheOffset(p, block, head, entry, i1);
+          const int64_t off2 = KeyCacheOffset(p, block, head, entry, i2);
+          StoreCache<T, TCache>(k_cache + off1, FromFloatDev<T>(o1[kk]), p.k_scale);
+          StoreCache<T, TCache>(k_cache + off2, FromFloatDev<T>(o2[kk]), p.k_scale);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> FusedQkRopeReshapeAndCache(
@@ -487,6 +584,48 @@ std::tuple<torch::Tensor, torch::Tensor> FusedQkRopeReshapeAndCache(
   AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "fused_qk_rope_cache_cuda",
                                   [&] {
     using raw_t = typename DeviceType<scalar_t>::Type;
+    using RV = RopeVec<raw_t>;
+    constexpr int kElems = RV::kElems;
+    const int64_t half = rotary_dim / 2;
+    const int64_t ngroups = half / kElems;
+    const bool fast = rotary_dim == D && cols == rotary_dim && half % kElems == 0 &&
+                      D % 8 == 0 && ngroups >= 1 && ngroups <= 128 &&
+                      IsAligned16(q.data_ptr()) && IsAligned16(k.data_ptr()) &&
+                      IsAligned16(v.data_ptr()) && IsAligned16(cos_sin.data_ptr()) &&
+                      IsAligned16(q_out.data_ptr()) && IsAligned16(k_out.data_ptr());
+    if (fast) {
+      const dim3 vec_grid(static_cast<unsigned int>(T),
+                          static_cast<unsigned int>((Hq + 2 * Hk + 3) / 4));
+      const auto launch = [&](auto groups_tag, auto cache_tag) {
+        constexpr int kGroups = decltype(groups_tag)::value;
+        using cache_t = decltype(cache_tag);
+        FusedQkRopeReshapeCacheVecKernel<raw_t, cache_t, kGroups><<<vec_grid, 128, 0, stream>>>(
+            reinterpret_cast<const raw_t*>(q.data_ptr()),
+            reinterpret_cast<const raw_t*>(k.data_ptr()),
+            reinterpret_cast<const raw_t*>(v.data_ptr()),
+            reinterpret_cast<cache_t*>(key_cache.data_ptr()),
+            reinterpret_cast<cache_t*>(value_cache.data_ptr()), cos_sin.data_ptr<float>(),
+            slot_mapping.data_ptr(), positions.data_ptr(), offs_ptr,
+            reinterpret_cast<raw_t*>(q_out.data_ptr()),
+            reinterpret_cast<raw_t*>(k_out.data_ptr()), p, T, Hq, Hk, D, is_neox);
+      };
+      auto dispatch_groups = [&](auto cache_tag) {
+        if (ngroups <= 32) {
+          launch(std::integral_constant<int, 1>{}, cache_tag);
+        } else if (ngroups <= 64) {
+          launch(std::integral_constant<int, 2>{}, cache_tag);
+        } else {
+          launch(std::integral_constant<int, 4>{}, cache_tag);
+        }
+      };
+      if (cache_dtype == at::kFloat8_e4m3fn) {
+        dispatch_groups(c10::Float8_e4m3fn{});
+      } else {
+        dispatch_groups(raw_t{});
+      }
+      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      return;
+    }
     if (cache_dtype == at::kFloat8_e4m3fn) {
       FusedQkRopeReshapeCacheKernel<raw_t, c10::Float8_e4m3fn>
           <<<grid, kRopeCacheThreads, 0, stream>>>(

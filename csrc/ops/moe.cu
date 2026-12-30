@@ -1098,22 +1098,71 @@ void MoeTopkSumCpu(const scalar_t* x, const float* weights, scalar_t* y, int64_t
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, bool kVectorized>
 __global__ void MoeTopkSumKernel(const scalar_t* __restrict__ x,
                                  const float* __restrict__ weights, scalar_t* __restrict__ y,
                                  int64_t rows, int64_t topk, int64_t H) {
-  constexpr int kThreads = 256;
+  using Traits = RowVecTraits<scalar_t>;
+  constexpr int kElems = Traits::kElems;
   const int tid = static_cast<int>(threadIdx.x);
+  const int threads = static_cast<int>(blockDim.x);
   for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
     const scalar_t* xrow = x + row * topk * H;
     const float* wrow = weights + row * topk;
     scalar_t* yrow = y + row * H;
-    for (int64_t h = tid; h < H; h += kThreads) {
-      float acc = 0.0f;
-      for (int64_t j = 0; j < topk; ++j) {
-        acc += wrow[j] * static_cast<float>(xrow[j * H + h]);
+    if constexpr (kVectorized) {
+      const int64_t nvec = H / kElems;
+      typename Traits::Raw* yv = reinterpret_cast<typename Traits::Raw*>(yrow);
+      for (int64_t i = tid; i < nvec; i += threads) {
+        float acc[kElems];
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          acc[k] = 0.0f;
+        }
+        for (int64_t j = 0; j < topk; ++j) {
+          const float w = wrow[j];
+          const typename Traits::Raw rv =
+              reinterpret_cast<const typename Traits::Raw*>(xrow + j * H)[i];
+          float f[kElems];
+          Traits::Unpack(rv, f);
+#pragma unroll
+          for (int k = 0; k < kElems; ++k) {
+            acc[k] += w * f[k];
+          }
+        }
+        yv[i] = Traits::Pack(acc);
       }
-      yrow[h] = static_cast<scalar_t>(acc);
+    } else {
+      for (int64_t h = tid; h < H; h += threads) {
+        float acc = 0.0f;
+        for (int64_t j = 0; j < topk; ++j) {
+          acc += wrow[j] * static_cast<float>(xrow[j * H + h]);
+        }
+        yrow[h] = static_cast<scalar_t>(acc);
+      }
+    }
+  }
+}
+
+template <typename scalar_t>
+void LaunchMoeTopkSumCuda(const scalar_t* x, const float* weights, scalar_t* y, int64_t rows,
+                          int64_t topk, int64_t H, unsigned int blocks, cudaStream_t stream) {
+  if constexpr (!std::is_same_v<scalar_t, double>) {
+    constexpr int kElems = RowVecTraits<scalar_t>::kElems;
+    const bool vec = H % kElems == 0 && IsAligned16(x) && IsAligned16(y);
+    if (vec) {
+      const int64_t nvec = H / kElems;
+      if (nvec <= 32) {
+        MoeTopkSumKernel<scalar_t, true><<<blocks, 32, 0, stream>>>(x, weights, y, rows, topk, H);
+      } else if (nvec <= 64) {
+        MoeTopkSumKernel<scalar_t, true><<<blocks, 64, 0, stream>>>(x, weights, y, rows, topk, H);
+      } else if (nvec <= 128) {
+        MoeTopkSumKernel<scalar_t, true><<<blocks, 128, 0, stream>>>(x, weights, y, rows, topk, H);
+      } else {
+        MoeTopkSumKernel<scalar_t, true><<<blocks, 256, 0, stream>>>(x, weights, y, rows, topk, H);
+      }
+    } else {
+      MoeTopkSumKernel<scalar_t, false><<<blocks, 256, 0, stream>>>(x, weights, y, rows, topk, H);
     }
   }
 }
@@ -1606,11 +1655,8 @@ torch::Tensor MoeTopkSum(const torch::Tensor& x, const torch::Tensor& weights) {
     const unsigned int blocks = static_cast<unsigned int>(rows < kMaxBlocks ? rows : kMaxBlocks);
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, x.scalar_type(), "moe_topk_sum_cuda", [&] {
-          if constexpr (!std::is_same_v<scalar_t, double>) {
-            MoeTopkSumKernel<scalar_t><<<blocks, 256, 0, stream>>>(
-                x.data_ptr<scalar_t>(), weights.data_ptr<float>(), y.data_ptr<scalar_t>(), rows,
-                topk, H);
-          }
+          LaunchMoeTopkSumCuda<scalar_t>(x.data_ptr<scalar_t>(), weights.data_ptr<float>(),
+                                         y.data_ptr<scalar_t>(), rows, topk, H, blocks, stream);
         });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
     return y;

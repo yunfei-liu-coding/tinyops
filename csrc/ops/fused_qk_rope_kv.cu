@@ -25,6 +25,7 @@
 #include "tinyops/common.h"
 #include "tinyops/convert.h"
 #include "tinyops/ops.h"
+#include "tinyops/rope_vec.h"
 
 namespace tinyops {
 namespace {
@@ -256,6 +257,111 @@ __global__ void FusedQkNormRopeAppendKvKernel(
   }
 }
 
+// Fast path for full rotary (R == D): one warp per (token, slot) item, 128-bit
+// vectorized loads/stores of pair groups, inputs cached in registers (x and w
+// read once), and warp-shuffle RMS reduction (no block barrier).
+template <typename T, int kGroups>
+__global__ void FusedQkNormRopeAppendKvVecKernel(
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    const T* __restrict__ q_weight, const T* __restrict__ k_weight,
+    const float* __restrict__ cos_sin_cache, const void* __restrict__ positions, bool pos64,
+    const void* __restrict__ batch_indices, bool batch64, T* __restrict__ q_out,
+    T* __restrict__ k_cache, T* __restrict__ v_cache, const void* __restrict__ kv_indices,
+    bool ki64, const void* __restrict__ kv_indptr, bool kp64, const QkRopeAppendKvParams p,
+    int64_t num_tokens, int64_t Hq, int64_t Hk, int64_t D, float eps, bool neox) {
+  using RV = RopeVec<T>;
+  constexpr int kElems = RV::kElems;
+  constexpr int kWarps = 4;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int64_t t = blockIdx.x;
+  const int64_t slot = static_cast<int64_t>(blockIdx.y) * kWarps + warp;
+  if (t >= num_tokens || slot >= Hq + 2 * Hk) {
+    return;
+  }
+  const int64_t pos = LoadIdx(positions, pos64, t);
+
+  if (slot >= Hq + Hk) {
+    const int64_t head = slot - Hq - Hk;
+    const int64_t b = LoadIdx(batch_indices, batch64, t);
+    const int64_t page_offset = pos / p.page_size;
+    const int64_t entry = pos - page_offset * p.page_size;
+    const int64_t page_iter = LoadIdx(kv_indptr, kp64, b) + page_offset;
+    const int64_t phys = LoadIdx(kv_indices, ki64, page_iter);
+    const int64_t dst = phys * p.page_stride + head * p.head_stride + entry * p.token_stride;
+    const int64_t src = (t * Hk + head) * D;
+    const int64_t nvec = D / kElems;
+    for (int64_t i = lane; i < nvec; i += 32) {
+      RV::StoreRaw(v_cache + dst + i * kElems, RV::LoadRaw(v + src + i * kElems));
+    }
+    return;
+  }
+
+  const bool is_q = slot < Hq;
+  const int64_t head = is_q ? slot : slot - Hq;
+  const int64_t heads = is_q ? Hq : Hk;
+  const int64_t src_base = (t * heads + head) * D;
+  const T* x = (is_q ? q : k) + src_base;
+  const T* w = is_q ? q_weight : k_weight;
+  T* out;
+  if (is_q) {
+    out = q_out + src_base;
+  } else {
+    const int64_t b = LoadIdx(batch_indices, batch64, t);
+    const int64_t page_offset = pos / p.page_size;
+    const int64_t entry = pos - page_offset * p.page_size;
+    const int64_t page_iter = LoadIdx(kv_indptr, kp64, b) + page_offset;
+    const int64_t phys = LoadIdx(kv_indices, ki64, page_iter);
+    out = k_cache + phys * p.page_stride + head * p.head_stride + entry * p.token_stride;
+  }
+  const int64_t half = D / 2;
+  const int64_t ngroups = half / kElems;
+  const float* crow = cos_sin_cache + pos * D;
+
+  float x1[kGroups][kElems];
+  float x2[kGroups][kElems];
+  float w1[kGroups][kElems];
+  float w2[kGroups][kElems];
+  float c[kGroups][kElems];
+  float s[kGroups][kElems];
+  float sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kGroups; ++j) {
+    const int64_t g = lane + static_cast<int64_t>(j) * 32;
+    if (g < ngroups) {
+      LoadPairGroup<T>(x, g, half, neox, x1[j], x2[j]);
+      LoadPairGroup<T>(w, g, half, neox, w1[j], w2[j]);
+      LoadFloatChunk<kElems>(crow + g * kElems, c[j]);
+      LoadFloatChunk<kElems>(crow + half + g * kElems, s[j]);
+#pragma unroll
+      for (int kk = 0; kk < kElems; ++kk) {
+        sum += x1[j][kk] * x1[j][kk] + x2[j][kk] * x2[j][kk];
+      }
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+  }
+  const float inv = rsqrtf(sum / static_cast<float>(D) + eps);
+#pragma unroll
+  for (int j = 0; j < kGroups; ++j) {
+    const int64_t g = lane + static_cast<int64_t>(j) * 32;
+    if (g < ngroups) {
+      float o1[kElems];
+      float o2[kElems];
+#pragma unroll
+      for (int kk = 0; kk < kElems; ++kk) {
+        const float n1 = RoundNormDev<T>(x1[j][kk] * inv * w1[j][kk]);
+        const float n2 = RoundNormDev<T>(x2[j][kk] * inv * w2[j][kk]);
+        o1[kk] = n1 * c[j][kk] - n2 * s[j][kk];
+        o2[kk] = n2 * c[j][kk] + n1 * s[j][kk];
+      }
+      StorePairGroup<T>(out, g, half, neox, o1, o2);
+    }
+  }
+}
+
 }  // namespace
 
 torch::Tensor FusedQkNormRopeAppendPagedKvCache(
@@ -398,6 +504,44 @@ torch::Tensor FusedQkNormRopeAppendPagedKvCache(
   const dim3 grid(static_cast<unsigned int>(T), static_cast<unsigned int>(Hq + 2 * Hk));
   AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "fused_qk_rope_kv_cuda", [&] {
     using raw_t = typename DeviceType<scalar_t>::Type;
+    using RV = RopeVec<raw_t>;
+    constexpr int kElems = RV::kElems;
+    const int64_t half = rotary_dim / 2;
+    const int64_t ngroups = half / kElems;
+    const bool fast = rotary_dim == D && half % kElems == 0 && D % 8 == 0 && ngroups >= 1 &&
+                      ngroups <= 128 && IsAligned16(q.data_ptr()) && IsAligned16(k.data_ptr()) &&
+                      IsAligned16(v.data_ptr()) && IsAligned16(q_weight.data_ptr()) &&
+                      IsAligned16(k_weight.data_ptr()) && IsAligned16(cos_sin_cache.data_ptr()) &&
+                      IsAligned16(q_out.data_ptr()) && IsAligned16(k_cache.data_ptr()) &&
+                      IsAligned16(v_cache.data_ptr()) && p.page_stride % kElems == 0 &&
+                      p.head_stride % kElems == 0 && p.token_stride % kElems == 0;
+    if (fast) {
+      const dim3 vec_grid(static_cast<unsigned int>(T),
+                          static_cast<unsigned int>((Hq + 2 * Hk + 3) / 4));
+      auto launch = [&](auto groups_tag) {
+        constexpr int kGroups = decltype(groups_tag)::value;
+        FusedQkNormRopeAppendKvVecKernel<raw_t, kGroups><<<vec_grid, 128, 0, stream>>>(
+            reinterpret_cast<const raw_t*>(q.data_ptr()),
+            reinterpret_cast<const raw_t*>(k.data_ptr()),
+            reinterpret_cast<const raw_t*>(v.data_ptr()),
+            reinterpret_cast<const raw_t*>(q_weight.data_ptr()),
+            reinterpret_cast<const raw_t*>(k_weight.data_ptr()), cos_sin_cache.data_ptr<float>(),
+            positions.data_ptr(), p.pos64, batch_indices.data_ptr(), p.batch64,
+            reinterpret_cast<raw_t*>(q_out.data_ptr()),
+            reinterpret_cast<raw_t*>(k_cache.data_ptr()),
+            reinterpret_cast<raw_t*>(v_cache.data_ptr()), kv_indices.data_ptr(), p.kv_indices64,
+            kv_indptr.data_ptr(), p.kv_indptr64, p, T, Hq, Hk, D, feps, is_neox_style);
+      };
+      if (ngroups <= 32) {
+        launch(std::integral_constant<int, 1>{});
+      } else if (ngroups <= 64) {
+        launch(std::integral_constant<int, 2>{});
+      } else {
+        launch(std::integral_constant<int, 4>{});
+      }
+      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      return;
+    }
     FusedQkNormRopeAppendKvKernel<raw_t><<<grid, kQkRopeThreads, 0, stream>>>(
         reinterpret_cast<const raw_t*>(q.data_ptr()),
         reinterpret_cast<const raw_t*>(k.data_ptr()),

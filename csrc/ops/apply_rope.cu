@@ -92,20 +92,49 @@ __global__ void ApplyRopeKernel(const q_t* __restrict__ x, const cos_t* __restri
       typename Traits::Raw* yv1 = reinterpret_cast<typename Traits::Raw*>(yr + half);
       for (int64_t i = tid; i < nvec; i += kThreads) {
         const int64_t j = i * Traits::kElems;
-        float a[Traits::kElems];
-        float b[Traits::kElems];
+        constexpr int kQElems = Traits::kElems;
+        constexpr int kCosElems = RowVecTraits<cos_t>::kElems;
+        float a[kQElems];
+        float b[kQElems];
         Traits::Unpack(xv0[i], a);
         Traits::Unpack(xv1[i], b);
-        float oa[Traits::kElems];
-        float ob[Traits::kElems];
+        float ca[kQElems];
+        float sa[kQElems];
+        float cb[kQElems];
+        float sb[kQElems];
+        if constexpr (kQElems % kCosElems == 0) {
+          using CosTraits = RowVecTraits<cos_t>;
+          constexpr int kChunks = kQElems / kCosElems;
+          const typename CosTraits::Raw* cv0 =
+              reinterpret_cast<const typename CosTraits::Raw*>(c + j);
+          const typename CosTraits::Raw* sv0 =
+              reinterpret_cast<const typename CosTraits::Raw*>(s + j);
+          const typename CosTraits::Raw* cv1 =
+              reinterpret_cast<const typename CosTraits::Raw*>(c + half + j);
+          const typename CosTraits::Raw* sv1 =
+              reinterpret_cast<const typename CosTraits::Raw*>(s + half + j);
 #pragma unroll
-        for (int kk = 0; kk < Traits::kElems; ++kk) {
-          const float c0 = LoadAsFloat(c + j + kk);
-          const float s0 = LoadAsFloat(s + j + kk);
-          const float c1 = LoadAsFloat(c + half + j + kk);
-          const float s1 = LoadAsFloat(s + half + j + kk);
-          oa[kk] = a[kk] * c0 - b[kk] * s0;
-          ob[kk] = b[kk] * c1 + a[kk] * s1;
+          for (int ch = 0; ch < kChunks; ++ch) {
+            CosTraits::Unpack(cv0[ch], ca + ch * kCosElems);
+            CosTraits::Unpack(sv0[ch], sa + ch * kCosElems);
+            CosTraits::Unpack(cv1[ch], cb + ch * kCosElems);
+            CosTraits::Unpack(sv1[ch], sb + ch * kCosElems);
+          }
+        } else {
+#pragma unroll
+          for (int kk = 0; kk < kQElems; ++kk) {
+            ca[kk] = LoadAsFloat(c + j + kk);
+            sa[kk] = LoadAsFloat(s + j + kk);
+            cb[kk] = LoadAsFloat(c + half + j + kk);
+            sb[kk] = LoadAsFloat(s + half + j + kk);
+          }
+        }
+        float oa[kQElems];
+        float ob[kQElems];
+#pragma unroll
+        for (int kk = 0; kk < kQElems; ++kk) {
+          oa[kk] = a[kk] * ca[kk] - b[kk] * sa[kk];
+          ob[kk] = b[kk] * cb[kk] + a[kk] * sb[kk];
         }
         yv0[i] = Traits::Pack(oa);
         yv1[i] = Traits::Pack(ob);
@@ -163,12 +192,13 @@ void LaunchApplyRopeCuda(const q_t* q, const q_t* k, const cos_t* cos, const cos
                          q_t* q_out, q_t* k_out, int64_t tokens, int64_t q_heads,
                          int64_t k_heads, int64_t head_dim, int64_t rotary_dim,
                          cudaStream_t stream) {
-  if constexpr (!std::is_same_v<q_t, double>) {
+  if constexpr (!std::is_same_v<q_t, double> && !std::is_same_v<cos_t, double>) {
     constexpr int kElems = RowVecTraits<q_t>::kElems;
     const int64_t half = rotary_dim / 2;
     const int64_t tail = head_dim - rotary_dim;
     const bool vectorized = half % kElems == 0 && head_dim % kElems == 0 && IsAligned16(q) &&
-                            IsAligned16(k) && IsAligned16(q_out) && IsAligned16(k_out);
+                            IsAligned16(k) && IsAligned16(q_out) && IsAligned16(k_out) &&
+                            IsAligned16(cos) && IsAligned16(sin);
     const int64_t work = vectorized ? (half + tail) / kElems : head_dim;
     const int64_t q_items = tokens * q_heads;
     const int64_t k_items = tokens * k_heads;

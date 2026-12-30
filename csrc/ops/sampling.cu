@@ -442,6 +442,54 @@ __global__ void SoftmaxPartialKernel(const T* __restrict__ x, float* __restrict_
   }
 }
 
+// Single global read of the chunk: fp32 values are cached in registers between
+// the max pass and the exp-sum pass (same accumulation order as the two-pass
+// kernel, so results are bit-identical).
+template <typename T, int kIters>
+__global__ void SoftmaxPartialCachedKernel(const T* __restrict__ x,
+                                           float* __restrict__ partial_max,
+                                           float* __restrict__ partial_sum, int64_t rows,
+                                           int64_t V, int64_t chunks, int64_t chunk) {
+  __shared__ float warp_s[kRowWarps];
+  const int64_t block = static_cast<int64_t>(blockIdx.x);
+  const int64_t row = block / chunks;
+  const int64_t c = block - row * chunks;
+  if (row >= rows || c >= chunks) {
+    return;
+  }
+  const T* xr = x + row * V;
+  const int64_t start = c * chunk;
+  const int64_t end = start + chunk < V ? start + chunk : V;
+  const int tid = static_cast<int>(threadIdx.x);
+  float vals[kIters];
+  float mx = -std::numeric_limits<float>::infinity();
+#pragma unroll
+  for (int it = 0; it < kIters; ++it) {
+    const int64_t d = start + tid + static_cast<int64_t>(it) * kRowThreads;
+    if (d < end) {
+      const float v = LoadF(xr, d);
+      vals[it] = v;
+      mx = fmaxf(mx, v);
+    } else {
+      vals[it] = -std::numeric_limits<float>::infinity();
+    }
+  }
+  mx = BlockMax(mx, warp_s);
+  float sum = 0.0f;
+#pragma unroll
+  for (int it = 0; it < kIters; ++it) {
+    const int64_t d = start + tid + static_cast<int64_t>(it) * kRowThreads;
+    if (d < end) {
+      sum += expf(vals[it] - mx);
+    }
+  }
+  sum = BlockSum(sum, warp_s);
+  if (tid == 0) {
+    partial_max[row * chunks + c] = mx;
+    partial_sum[row * chunks + c] = sum;
+  }
+}
+
 template <typename T>
 __global__ void SoftmaxFinalizeKernel(const T* __restrict__ x, float* __restrict__ out,
                                       const float* __restrict__ partial_max,
@@ -489,7 +537,7 @@ __global__ void SoftmaxFinalizeKernel(const T* __restrict__ x, float* __restrict
   }
 }
 
-template <typename T>
+template <typename T, bool kOnline>
 __global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ out_max,
                                    float* __restrict__ out_logsum, int64_t rows, int64_t V) {
   __shared__ float warp_s[kRowWarps];
@@ -499,28 +547,68 @@ __global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ 
   }
   const T* xr = x + row * V;
   const int tid = static_cast<int>(threadIdx.x);
-  float mx = -std::numeric_limits<float>::infinity();
-  bool has_nan = false;
-  for (int64_t d = tid; d < V; d += blockDim.x) {
-    const float v = LoadF(xr, d);
-    if (v != v) {
-      has_nan = true;
-    } else {
-      mx = fmaxf(mx, v);
-    }
-  }
-  mx = BlockMax(mx, warp_s);
-  const bool any_nan = BlockSum(has_nan ? 1.0f : 0.0f, warp_s) > 0.0f;
+  float mx;
   float sum = 0.0f;
-  if (!any_nan) {
-    if (mx == std::numeric_limits<float>::infinity() ||
-        mx == -std::numeric_limits<float>::infinity()) {
-      sum = 1.0f;
-    } else {
-      for (int64_t d = tid; d < V; d += blockDim.x) {
-        sum += expf(LoadF(xr, d) - mx);
+  bool any_nan;
+  if constexpr (kOnline) {
+    // Online per-thread max + exp-sum: reads x from global memory once instead
+    // of twice. The running sum is rescaled only when a new local maximum is
+    // found, then combined across threads with rescale against the block max.
+    // Used for 16-bit inputs where the extra instructions are hidden by the
+    // larger L2/HBM traffic of a second pass; fp32 keeps the two-pass loop
+    // below because its branchless expf chain is faster than the online update.
+    float mx_local = -std::numeric_limits<float>::infinity();
+    float s = 0.0f;
+    bool has_nan = false;
+    for (int64_t d = tid; d < V; d += blockDim.x) {
+      const float v = LoadF(xr, d);
+      if (v != v) {
+        has_nan = true;
+      } else if (v > mx_local) {
+        s = (mx_local > -std::numeric_limits<float>::infinity())
+                ? s * expf(mx_local - v) + 1.0f
+                : 1.0f;
+        mx_local = v;
+      } else if (v > -std::numeric_limits<float>::infinity()) {
+        s += expf(v - mx_local);
       }
-      sum = BlockSum(sum, warp_s);
+    }
+    mx = BlockMax(mx_local, warp_s);
+    any_nan = BlockSum(has_nan ? 1.0f : 0.0f, warp_s) > 0.0f;
+    if (!any_nan) {
+      if (mx == std::numeric_limits<float>::infinity() ||
+          mx == -std::numeric_limits<float>::infinity()) {
+        sum = 1.0f;
+      } else {
+        const float s_scaled = (mx_local > -std::numeric_limits<float>::infinity())
+                                   ? s * expf(mx_local - mx)
+                                   : 0.0f;
+        sum = BlockSum(s_scaled, warp_s);
+      }
+    }
+  } else {
+    float mx_local = -std::numeric_limits<float>::infinity();
+    bool has_nan = false;
+    for (int64_t d = tid; d < V; d += blockDim.x) {
+      const float v = LoadF(xr, d);
+      if (v != v) {
+        has_nan = true;
+      } else {
+        mx_local = fmaxf(mx_local, v);
+      }
+    }
+    mx = BlockMax(mx_local, warp_s);
+    any_nan = BlockSum(has_nan ? 1.0f : 0.0f, warp_s) > 0.0f;
+    if (!any_nan) {
+      if (mx == std::numeric_limits<float>::infinity() ||
+          mx == -std::numeric_limits<float>::infinity()) {
+        sum = 1.0f;
+      } else {
+        for (int64_t d = tid; d < V; d += blockDim.x) {
+          sum += expf(LoadF(xr, d) - mx);
+        }
+        sum = BlockSum(sum, warp_s);
+      }
     }
   }
   if (tid == 0) {
@@ -1690,11 +1778,27 @@ torch::Tensor Softmax(const torch::Tensor& x, bool log_softmax) {
                                             {rows * chunks}, x.options().dtype(at::kFloat));
                                         const unsigned int blocks =
                                             static_cast<unsigned int>(rows * chunks);
-                                        SoftmaxPartialKernel<scalar_t>
-                                            <<<blocks, kRowThreads, 0, stream>>>(
-                                                xp, partial_max.data_ptr<float>(),
-                                                partial_sum.data_ptr<float>(), rows, V, chunks,
-                                                chunk);
+                                        if (chunk == kSoftmaxChunkSmall) {
+                                          SoftmaxPartialCachedKernel<
+                                              scalar_t, kSoftmaxChunkSmall / kRowThreads>
+                                              <<<blocks, kRowThreads, 0, stream>>>(
+                                                  xp, partial_max.data_ptr<float>(),
+                                                  partial_sum.data_ptr<float>(), rows, V, chunks,
+                                                  chunk);
+                                        } else if (chunk == kSoftmaxChunkLarge) {
+                                          SoftmaxPartialCachedKernel<
+                                              scalar_t, kSoftmaxChunkLarge / kRowThreads>
+                                              <<<blocks, kRowThreads, 0, stream>>>(
+                                                  xp, partial_max.data_ptr<float>(),
+                                                  partial_sum.data_ptr<float>(), rows, V, chunks,
+                                                  chunk);
+                                        } else {
+                                          SoftmaxPartialKernel<scalar_t>
+                                              <<<blocks, kRowThreads, 0, stream>>>(
+                                                  xp, partial_max.data_ptr<float>(),
+                                                  partial_sum.data_ptr<float>(), rows, V, chunks,
+                                                  chunk);
+                                        }
                                         TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
                                         SoftmaxFinalizeKernel<scalar_t>
                                             <<<blocks, kRowThreads, 0, stream>>>(
@@ -1978,7 +2082,8 @@ std::tuple<torch::Tensor, torch::Tensor> RowLogsumexp(const torch::Tensor& x) {
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, x.scalar_type(), "row_logsumexp_cuda", [&] {
-          RowLogsumexpKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+          RowLogsumexpKernel<scalar_t, sizeof(scalar_t) == 2>
+              <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
               x.data_ptr<scalar_t>(), out_max.data_ptr<float>(), out_logsum.data_ptr<float>(), rows,
               V);
           TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());

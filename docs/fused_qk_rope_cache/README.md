@@ -94,11 +94,12 @@ out[i2] = cast_T(x2 * c2 + x1 * s2)
 
 | dtype | tinyops (ms) | tinyops GB/s | torch (ms) | speedup |
 |---|---:|---:|---:|---:|
-| float32 | 0.0446 | 623.2 | 0.6512 | 14.61x |
-| float16 | 0.0491 | 288.5 | 0.4433 | 9.03x |
-| bfloat16 | 0.0521 | 271.8 | 0.4462 | 8.57x |
+| float32 | 0.0405 | 686.8 | 0.2677 | 6.62x |
+| float16 | 0.0387 | 366.1 | 0.3430 | 8.87x |
+| bfloat16 | 0.0378 | 374.7 | 0.4476 | 11.85x |
 
-decode 小批量（`tokens=4/16`）相对 PyTorch 组合实现提速 16–50x（主要消除多次 kernel launch 与中间张量）。
+- 满旋转（`rotary_dim == head_dim`）且 compact cos/sin 时走 warp 级快路径：每个 warp 处理一个 `(token, head)` 项，pair group 128-bit 向量化读取旋转输入并写回 `q_out`/`k_out`；key cache 写入保持按 layout 计算偏移。`tokens=1024` 相比标量实现 fp32 623→687 GB/s、fp16 289→366 GB/s、bf16 272→375 GB/s。
+- decode 小批量（`tokens=4/16`）相对 PyTorch 组合实现提速 21–29x（主要消除多次 kernel launch 与中间张量）。
 
 ### 复现
 
