@@ -207,6 +207,18 @@ tinyops/
     └── roadmap.md         # pi0.5 算子优先级与 hpc-ops / phyai 规划算子清单
 ```
 
+## 参考与致谢
+
+部分算子的接口与数值语义对齐以下开源项目（仅用于语义对照，非运行时依赖）：
+
+- [SGLang](https://github.com/sgl-project/sglang)：mHC（`hyperconnection` / `hc_combine_norm`）、`reshape_and_cache_flash` slot 写入、Qwen4 融合算子语义
+- [FlashInfer](https://github.com/flashinfer-ai/flashinfer)：paged KV cache 追加、`merge_state`（base-2 LSE）、RMSNorm / 门控激活融合算子语义
+- [vLLM](https://github.com/vllm-project/vllm)：`moe_align_block_size` MoE 分块布局与 AWQ 打包顺序约定
+- [AutoAWQ](https://github.com/casper-hansen/AutoAWQ)：AWQ int4 打包 / 量化格式
+- [CUTLASS](https://github.com/NVIDIA/cutlass)：`linear` / `linear_w8a8` 的 int8 Tensor Core GEMM 后端（`3rdparty/cutlass/`）
+- [seppia](https://github.com/sfumato-ai/seppia)：Qwen4 单卡专家缓存 / spill MoE / DFlash2 相关算子语义
+- [PyTorch](https://github.com/pytorch/pytorch)：`TORCH_LIBRARY` 自定义算子扩展与 CUDA Graph 基础设施
+
 ## 新增算子
 
 1. 在 `csrc/ops/` 下新增 `<op>.cu`，实现 kernel 与入口函数，并在 `csrc/include/tinyops/ops.h` 中声明；
