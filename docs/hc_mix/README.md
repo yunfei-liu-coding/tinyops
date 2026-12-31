@@ -35,9 +35,9 @@ y = mean_{hc}(g * x.reshape(..., hc, hs))   # fp32 计算，单次舍入到 x.dt
 - **校验**：`x` 在 CPU 或 CUDA、dtype 为 f32/f16/bf16、contiguous、`dim >= 1`；`w_down` / `w_up` 与 `x` 同 dtype、contiguous、2-D、同设备；`K > 0`、`L > 0`、`hc >= 1`、`K % hc == 0`、`w_down.shape == (L, K)`、`w_up.shape == (K, L)`；`M = prod(x.shape[:-1]) == 0` 时返回空张量。
 - **数值实现**：两次 GEMM 均 fp32 累加；stage 1 输出 `silu(acc / hc)` 先舍入到 `x.dtype`（与参考实现中间张量 `t` 的 dtype 一致）；stage 2 在 fp32 下计算 `sigmoid(acc) * x` 并对 `hc` 条流求平均，最后一次性舍入到 `x.dtype`。CPU 端为朴素参考实现。
 - **CUDA（fp16 / bf16）**：两个手写 Tensor Core kernel，复用 [csrc/include/tinyops/awq.h](../../csrc/include/tinyops/awq.h) 的 `MmaF16`（`mma.sync.m16n8k16`，fp32 累加）、`LdMatrixX4` / `LdMatrixX2` 与 `StoreOut2`；`128` 线程、`BN = 64`、`BK = 32`、`BM = 16`（`M <= 16` decode）或 `64`（prefill）。`M == 1`、`K % 16 == 0`、`L % 8 == 0` 且输入/权重/输出 16B 对齐时改走 warp GEMV fast path（`HcMixDownGemvKernel` 每 warp 一个 lowrank 输出、shared 缓存 x；`HcMixUpGemvKernel` 每 warp 一个输出通道、shared 缓存 t；4 warps/block，warp shuffle 归约），避免 Tensor Core 路径对单 token 的填充与共享内存开销。
-  - **Stage 1（down）**：`t = cast(silu((x @ w_down^T) / hc))`。`K % 32 == 0` 且 `x` / `w_down` 16B 对齐时走 fast 路径（`uint4` 16 字节向量化加载、双缓冲 shared memory + 寄存器预取）；否则走带边界检查的通用慢路径。输出 tile 数不足时按 K 维 split-K（最多 64 路，`split` 使 block 数接近 320），partial 存 fp32 后由 `HcMixDownReduceKernel` 归约并写回 `t`。
-  - **Stage 2（up + 门控平均）**：外层循环 `g = 0 .. hc-1`，每个 `g` 计算 `t @ w_up[g*hs : (g+1)*hs]^T`，结束后在 fp32 中累加 `sigmoid(acc) * x[..., g*hs : (g+1)*hs]`，`hc` 组全部完成再乘 `1 / hc` 一次性写回；`blockIdx.x` 为 m-tile 以提升权重 L2 复用；同样具备 fast（双缓冲向量化）与 slow 两条路径。
-- **CUDA（fp32）**：256 线程、`BK = 16`、`BM × 64` tile（`BM = 16` / `64`），每线程 4 列 × `BM/16` 行寄存器分块；stage 1 同样支持 split-K + `HcMixDownReduceKernel<float>` 归约，stage 2 外层按 `hc` 组循环累加 `sigmoid(acc) * x`。
+  - **Stage 1（down）**：`t = cast(silu((x @ w_down^T) / hc))`。`K % 32 == 0` 且 `x` / `w_down` 16B 对齐时走 fast 路径（`uint4` 16 字节向量化加载、双缓冲 shared memory + 寄存器预取）；否则走带边界检查的通用慢路径。`BM` 按 batch 选择 `16`（`M <= 16`）/ `32`（`17 <= M <= 64`）/ `64`（`M > 64`）；输出 tile 数不足时按 K 维 split-K（最多 64 路，`split` 使 block 数接近 320），partial 存 fp32 后由 `HcMixDownReduceKernel` 归约并写回 `t`。`M <= 64` 改用 `BM = 32` 后同类 block 数下 partial 缓冲减半，并让 stage 2 在 `rows = 64` 时获得 80 个 CTA。
+  - **Stage 2（up + 门控平均）**：外层循环 `g = 0 .. hc-1`，每个 `g` 计算 `t @ w_up[g*hs : (g+1)*hs]^T`，结束后在 fp32 中累加 `sigmoid(acc) * x[..., g*hs : (g+1)*hs]`，`hc` 组全部完成再乘 `1 / hc` 一次性写回；`blockIdx.x` 为 m-tile 以提升权重 L2 复用；同样具备 fast（双缓冲向量化）与 slow 两条路径。`BM` 选择同 stage 1；`M <= 16` 且 `hc > 1` 时把 `hc` 组拆到 `grid.z`（`HcMixUpKernel<..., 16, 32, true>` + `HcMixUpReduceKernel`）提升占用，`M <= 32` 用 `BN = 32`（80 个 CTA），`33 <= M <= 64` 用 `BM = 32, BN = 64`（2 × 40 = 80 个 CTA）。
+- **CUDA（fp32）**：`M == 1` 且 `K % 4 == 0`、`L % 4 == 0`、16B 对齐、shared 可容纳 `x`/`t` 时走双阶段 fp32 GEMV fast path（`float4` 向量加载 + shared 缓存 `x`/`t`、每 warp 一个输出、warp shuffle 归约，权重只读一遍）；其余为 256 线程、`BK = 16`、`BM × 64` tile（`BM = 16` / `32` / `64`，按 `M <= 16` / `<= 64` / 更大选择），每线程 4 列 × `BM/16` 行寄存器分块；stage 1 同样支持 split-K + `HcMixDownReduceKernel<float>` 归约，stage 2 对 `M <= 16 && hc > 1` 拆分 `hc` 组为 fp32 partial 后由 `HcMixUpReduceKernel<float>` 归约，外层按 `hc` 组循环累加 `sigmoid(acc) * x`。
 - **流与 Graph**：使用 `CUDAGuard` + 当前 stream（或显式 `stream=`），无 host 同步；split-K 的 partial 缓冲通过 `torch::empty` 分配，兼容 CUDA Graph capture / replay。
 
 ## 测试
@@ -63,23 +63,30 @@ y = mean_{hc}(g * x.reshape(..., hc, hs))   # fp32 计算，单次舍入到 x.dt
 
 | dtype | rows | tinyops (ms) | tinyops TFLOPS | torch (ms) | torch TFLOPS | speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| float32 | 1 | 0.1312 | 0.10 | 0.0690 | 0.19 | 0.53x |
-| float32 | 256 | 0.2978 | 11.27 | 0.3178 | 10.56 | 1.07x |
-| float32 | 4,096 | 4.7206 | 11.37 | 3.9028 | 13.76 | 0.83x |
-| float16 | 1 | 0.0542 | 0.24 | 0.0604 | 0.22 | 1.11x |
-| float16 | 16 | 0.0603 | 3.48 | 0.0873 | 2.40 | 1.45x |
-| float16 | 64 | 0.0920 | 9.12 | 0.0640 | 13.11 | 0.70x |
-| float16 | 1,024 | 0.3519 | 38.14 | 0.4980 | 26.95 | 1.42x |
-| float16 | 4,096 | 1.3735 | 39.09 | 1.6145 | 33.25 | 1.18x |
-| bfloat16 | 1 | 0.0540 | 0.24 | 0.0624 | 0.21 | 1.15x |
-| bfloat16 | 16 | 0.0602 | 3.48 | 0.0624 | 3.36 | 1.04x |
-| bfloat16 | 64 | 0.0916 | 9.16 | 0.0748 | 11.22 | 0.82x |
-| bfloat16 | 1,024 | 0.3505 | 38.29 | 0.4939 | 27.17 | 1.41x |
-| bfloat16 | 4,096 | 1.3773 | 38.98 | 1.6067 | 33.42 | 1.17x |
+| float32 | 1 | 0.0441 | 0.30 | 0.0692 | 0.19 | 1.57x |
+| float32 | 4 | 0.0823 | 0.64 | 0.0833 | 0.63 | 1.01x |
+| float32 | 16 | 0.0846 | 2.48 | 0.0952 | 2.20 | 1.13x |
+| float32 | 64 | 0.1640 | 5.11 | 0.1250 | 6.71 | 0.76x |
+| float32 | 256 | 0.3328 | 10.08 | 0.3211 | 10.45 | 0.96x |
+| float32 | 4,096 | 4.7589 | 11.28 | 3.9328 | 13.65 | 0.83x |
+| float16 | 1 | 0.0300 | 0.44 | 0.0616 | 0.21 | 2.05x |
+| float16 | 4 | 0.0452 | 1.16 | 0.0661 | 0.79 | 1.46x |
+| float16 | 16 | 0.0488 | 4.30 | 0.0595 | 3.53 | 1.22x |
+| float16 | 64 | 0.0732 | 11.46 | 0.1239 | 6.77 | 1.69x |
+| float16 | 256 | 0.1227 | 27.35 | 0.1274 | 26.34 | 1.04x |
+| float16 | 1,024 | 0.3516 | 38.18 | 0.4990 | 26.90 | 1.42x |
+| float16 | 4,096 | 1.3472 | 39.85 | 1.6189 | 33.16 | 1.20x |
+| bfloat16 | 1 | 0.0301 | 0.44 | 0.0614 | 0.21 | 2.04x |
+| bfloat16 | 4 | 0.0456 | 1.15 | 0.0609 | 0.86 | 1.33x |
+| bfloat16 | 16 | 0.0487 | 4.31 | 0.0610 | 3.44 | 1.25x |
+| bfloat16 | 64 | 0.0733 | 11.44 | 0.0659 | 12.72 | 0.90x |
+| bfloat16 | 256 | 0.1225 | 27.40 | 0.1356 | 24.75 | 1.11x |
+| bfloat16 | 1,024 | 0.3502 | 38.33 | 0.4943 | 27.16 | 1.41x |
+| bfloat16 | 4,096 | 1.3582 | 39.53 | 1.6036 | 33.48 | 1.18x |
 
-- fp16 / bf16：`rows = 1024 / 4096` 达到 ~38–39 TFLOPS（约 55–56% Tensor Core 峰值），比 PyTorch 快 1.17–1.42x；decode（`rows = 1–16`）比 PyTorch 快 1.04–1.45x；`rows = 64` 时 stage 2 仅 40 个 CTA（`ceil(hs/64) = 40`），GPU 利用率不足，略慢于 torch（0.70–0.82x）。
-- fp32：SIMT 路径在 `rows = 256` 附近约 11.3 TFLOPS（1.07x），大 batch 约 0.83–0.93x；decode 的 stage 2 仍按 16 行 tile 计算，小 `rows` 下慢于 cuBLAS（0.53–0.60x）。
-- 上述结果为当前实现的如实记录；后续可通过 stage 2 按 `hc` 组或 L 维 split-K、更细的 fp32 decode tile 进一步优化 `rows = 64` 与 fp32 小 batch。
+- fp16 / bf16：`rows = 1024 / 4096` 达到 ~38–40 TFLOPS（约 55–57% Tensor Core 峰值），比 PyTorch 快 1.18–1.42x；decode（`rows = 1–16`）比 PyTorch 快 1.22–2.05x；`rows = 64` 通过 `BM = 32` 使 stage 2 CTA 数从 40 提升到 80，延迟从 ~0.092 ms 降至 ~0.073 ms（约 1.26x），接近/超过 torch（bfloat16 仍略慢，约 0.90x）。
+- fp32：新增 `M == 1` GEMV fast path 与 `M <= 16` stage 2 split-hc 后，`rows = 1 / 4 / 16` 延迟从 ~0.133 ms 降至 0.044 / 0.082 / 0.085 ms（1.5–3x，超过或接近 PyTorch）；大 batch 仍受 SIMT 算力限制（约 11 TFLOPS，0.83–0.96x）；`rows = 64` 仍慢于 cuBLAS（0.76x）。
+- 上述结果为当前实现的如实记录；后续可通过 fp32 小 batch 多行 GEMV、stage 2 按 L 维 split-K 或更细 fp32 tile 进一步优化 `rows = 64` 与 fp32 大 batch。
 
 ### 复现
 

@@ -19,7 +19,7 @@ moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens):
 - `sorted_token_ids`：contiguous int32 / int64 1-D `(P,)`，同设备，长度等于 `x.size(0)`
 - `topk >= 1`，`num_tokens >= 0`
 - 返回新分配的 `(num_tokens, H)`，同 `x` dtype/设备；输入不被修改
-- CUDA 用 fp32 `atomicAdd` 累加到临时缓冲，求和顺序未指定（数值误差在 fp32 舍入内）
+- CUDA 大 tokens 路径按 token 归并求和（fp32 累加、单次舍入），无 H 维全局 atomic；小 tokens（`<= 8`）走低延迟 atomic scatter 路径；求和顺序未指定（数值误差在 fp32 舍入内）
 
 ## 接口
 
@@ -32,11 +32,13 @@ moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens):
 ## 设计思路
 
 - **CPU**：分配 `num_tokens * H` 的 fp32 累加缓冲，遍历 padded 行做 `acc[token, h] += w * x[p, h]`，最后统一舍入到 `x.dtype`。
-- **CUDA**：
-  1. `torch::zeros` 分配 fp32 累加缓冲 `(num_tokens, H)`（fill kernel，图捕获安全）；
-  2. scatter-add kernel：每 padded 行一个 block（256 线程，grid-stride 覆盖行），按 `id / topk`、`id % topk` 取权重，对 `H` 维向量化循环做 `atomicAdd(&acc[token, h], w * x[p, h])`，跳过 sentinel / 负 id；
-  3. 类型转换 kernel（grid-stride，256 线程）把 fp32 缓冲舍入写回 `x.dtype`。
-  - 无 host 同步、兼容 CUDA Graph。
+- **CUDA（`num_tokens > 8` 且 `padded_rows <= INT32_MAX`）**：按 token 紧凑归并，避免 fp32 临时缓冲和 H 维 `atomicAdd`：
+  1. `MoeSumReduceSetupKernel`（单 block 256 线程）：统计每个 token 的有效 assignment 数（`num_tokens <= 4096` 时用共享内存计数，否则临时全局计数），块内 warp-shuffle 前缀和写出 `offsets (num_tokens+1)` 与写游标 `cursor`；
+  2. `MoeSumReduceScatterListKernel`：遍历 padded 行，跳过 sentinel / 负 id，按 `cursor` 原子分配位置，生成紧凑的 `row_list` / `w_list`（权重按 `id = token*topk+slot` 直接读 `topk_weights[id]`）；
+  3. `MoeSumReduceGatherKernel`：每 token 一个 block（grid-stride，256 线程）；对齐时按 `RowVecTraits<scalar_t>` 128-bit 向量读取每个归并行、fp32 累加、一次 `Pack` 写回，最后统一舍入到 `x.dtype`；支持重复 id / 缺失 slot。
+  - 三次 kernel launch，与旧路径一致；无 host 同步，兼容 CUDA Graph。
+- **CUDA（`num_tokens <= 8` 或 `padded_rows > INT32_MAX`）**：保留低延迟 atomic scatter 路径（每 padded 行一个 block，对 H 维向量化 `atomicAdd` 到 fp32 累加缓冲，再用转换 kernel 写回），小 batch 下减少准备阶段开销。
+- 分配合并：`offsets` 与 `cursor` 共用一次 `torch::empty(2 * num_tokens + 1)`，仅 `num_tokens > 4096` 时额外分配计数缓冲。
 - **校验**：`x` 2-D、浮点 dtype、contiguous、`topk_weights` float32 `(num_tokens, topk)`、`sorted_token_ids` 1-D int32/int64 且长度等于 `x.size(0)`、设备一致、`topk >= 1`、`num_tokens >= 0`。
 
 ## 测试
@@ -55,11 +57,11 @@ moe_sum_reduce(x, topk_weights, sorted_token_ids, topk, num_tokens):
 
 | dtype | tokens=1 ours (ms) | tokens=128 ours (ms) | tokens=512 ours (ms) | tokens=512 GB/s | speedup 范围 |
 |---|---:|---:|---:|---:|---:|
-| float32 | 0.0173 | 0.0314 | 0.1257 | 375.6 | 5.98–21.17x |
-| float16 | 0.0160 | 0.0238 | 0.0920 | 256.7 | 8.58–23.64x |
-| bfloat16 | 0.0170 | 0.0236 | 0.0896 | 263.4 | 9.48–23.87x |
+| float32 | 0.0174 | 0.0374 | 0.0882 | 535.4 | 8.62–20.81x |
+| float16 | 0.0176 | 0.0243 | 0.0570 | 414.0 | 13.66–22.54x |
+| bfloat16 | 0.0161 | 0.0244 | 0.0569 | 414.9 | 13.86–23.08x |
 
-说明：相对 torch 多 kernel 参考（`nonzero`/掩码 + `index_add_` + cast）加速 6–24x；大 tokens 下受 fp32 临时缓冲读写与 `atomicAdd` 吞吐限制（有效带宽 250–375 GB/s），后续可考虑按 token 归并（无 atomic）或融合 cast 优化。完整数据见 [benchmark/moe_sum_reduce/benchmark_results.md](../../benchmark/moe_sum_reduce/benchmark_results.md)。
+说明：相对 torch 多 kernel 参考（`nonzero`/掩码 + `index_add_` + cast）加速 9–23x；大 tokens（512）通过按 token 归并 + 128-bit 向量读取，fp32 有效带宽从 ~376 GB/s 提升到 ~535 GB/s、fp16/bf16 从 ~257/263 GB/s 提升到 ~414/415 GB/s，延迟分别由 0.1257/0.0920/0.0896 ms 降至 0.0882/0.0570/0.0569 ms（约 1.4–1.6x）；小 tokens 保持原低延迟 atomic 路径。完整数据见 [benchmark/moe_sum_reduce/benchmark_results.md](../../benchmark/moe_sum_reduce/benchmark_results.md)。
 
 ### 复现
 

@@ -748,6 +748,110 @@ bool TryLaunchHcMixGemvCuda(const T* x, const T* w_down, const T* w_up, T* out, 
   return true;
 }
 
+__global__ void __launch_bounds__(128)
+HcMixDownGemvF32Kernel(const float* __restrict__ x, const float* __restrict__ w_down,
+                       float* __restrict__ t, int64_t N, int64_t K, float inv_hc) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  float4* x_shared = reinterpret_cast<float4*>(smem);
+  const int64_t xvec = K / 4;
+  const float4* x_vec = reinterpret_cast<const float4*>(x);
+  for (int64_t i = threadIdx.x; i < xvec; i += 128) {
+    x_shared[i] = x_vec[i];
+  }
+  __syncthreads();
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t l = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+  if (l >= N) {
+    return;
+  }
+  const float4* wrow = reinterpret_cast<const float4*>(w_down + l * K);
+  float acc = 0.0f;
+  for (int64_t i = lane; i < xvec; i += 32) {
+    const float4 wv = wrow[i];
+    const float4 xv = x_shared[i];
+    acc = fmaf(wv.x, xv.x, acc);
+    acc = fmaf(wv.y, xv.y, acc);
+    acc = fmaf(wv.z, xv.z, acc);
+    acc = fmaf(wv.w, xv.w, acc);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    acc += __shfl_down_sync(0xffffffffu, acc, offset);
+  }
+  if (lane == 0) {
+    const float a = acc * inv_hc;
+    t[l] = a * SigmoidF(a);
+  }
+}
+
+__global__ void __launch_bounds__(128)
+HcMixUpGemvF32Kernel(const float* __restrict__ t, const float* __restrict__ w_up,
+                     const float* __restrict__ x, float* __restrict__ out, int64_t L, int64_t hs,
+                     int64_t hc, float inv_hc) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  float4* t_shared = reinterpret_cast<float4*>(smem);
+  const int64_t tvec = L / 4;
+  const float4* t_vec = reinterpret_cast<const float4*>(t);
+  for (int64_t i = threadIdx.x; i < tvec; i += 128) {
+    t_shared[i] = t_vec[i];
+  }
+  __syncthreads();
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t j = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+  if (j >= hs) {
+    return;
+  }
+  float comb = 0.0f;
+  for (int64_t g = 0; g < hc; ++g) {
+    const float4* wrow = reinterpret_cast<const float4*>(w_up + (g * hs + j) * L);
+    float acc = 0.0f;
+    for (int64_t i = lane; i < tvec; i += 32) {
+      const float4 wv = wrow[i];
+      const float4 tv = t_shared[i];
+      acc = fmaf(wv.x, tv.x, acc);
+      acc = fmaf(wv.y, tv.y, acc);
+      acc = fmaf(wv.z, tv.z, acc);
+      acc = fmaf(wv.w, tv.w, acc);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+      comb += SigmoidF(acc) * x[g * hs + j];
+    }
+  }
+  if (lane == 0) {
+    out[j] = comb * inv_hc;
+  }
+}
+
+bool TryLaunchHcMixF32GemvCuda(const float* x, const float* w_down, const float* w_up, float* out,
+                               float* t_buf, int64_t M, int64_t K, int64_t L, int64_t hs,
+                               int64_t hc, cudaStream_t stream) {
+  if (M != 1 || (K & 3) != 0 || (L & 3) != 0) {
+    return false;
+  }
+  const size_t x_smem = static_cast<size_t>(K) * sizeof(float);
+  const size_t t_smem = static_cast<size_t>(L) * sizeof(float);
+  if (x_smem > 48 * 1024 || t_smem > 48 * 1024) {
+    return false;
+  }
+  if (!IsAligned16(x) || !IsAligned16(w_down) || !IsAligned16(w_up) || !IsAligned16(out) ||
+      !IsAligned16(t_buf)) {
+    return false;
+  }
+  const float inv_hc = 1.0f / static_cast<float>(hc);
+  const unsigned int down_blocks = static_cast<unsigned int>(CeilDiv(L, 4));
+  HcMixDownGemvF32Kernel<<<down_blocks, 128, x_smem, stream>>>(x, w_down, t_buf, L, K, inv_hc);
+  const unsigned int up_blocks = static_cast<unsigned int>(CeilDiv(hs, 4));
+  HcMixUpGemvF32Kernel<<<up_blocks, 128, t_smem, stream>>>(t_buf, w_up, x, out, L, hs, hc,
+                                                           inv_hc);
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // CUDA: float32 tiled SIMT kernels (256 threads, BM x 64 tile, 4 columns per
 // thread; BM = 16 for small batches and BM = 64 otherwise)
@@ -854,10 +958,11 @@ __global__ void HcMixDownF32Kernel(const float* __restrict__ x, const float* __r
   }
 }
 
-template <int BM>
+template <int BM, bool kSplitGroups>
 __global__ void HcMixUpF32Kernel(const float* __restrict__ t, const float* __restrict__ w_up,
-                                 const float* __restrict__ x, float* __restrict__ out, int64_t M,
-                                 int64_t L, int64_t K, int64_t hs, int64_t hc, float inv_hc) {
+                                 const float* __restrict__ x, float* __restrict__ out,
+                                 float* __restrict__ up_partial, int64_t M, int64_t L, int64_t K,
+                                 int64_t hs, int64_t hc, float inv_hc) {
   constexpr int BJ = 64;
   constexpr int BK = 16;
   constexpr int kRowsPerThread = BM / 16;
@@ -868,8 +973,10 @@ __global__ void HcMixUpF32Kernel(const float* __restrict__ t, const float* __res
   const int64_t m0 = static_cast<int64_t>(blockIdx.x) * BM;
   const int64_t j0 = static_cast<int64_t>(blockIdx.y) * BJ;
   float comb[kRowsPerThread][4] = {};
+  const int64_t g_begin = kSplitGroups ? static_cast<int64_t>(blockIdx.z) : 0;
+  const int64_t g_end = kSplitGroups ? g_begin + 1 : hc;
 
-  for (int64_t g = 0; g < hc; ++g) {
+  for (int64_t g = g_begin; g < g_end; ++g) {
     float acc[kRowsPerThread][4] = {};
     for (int64_t k0 = 0; k0 < L; k0 += BK) {
 #pragma unroll
@@ -925,24 +1032,31 @@ __global__ void HcMixUpF32Kernel(const float* __restrict__ t, const float* __res
         if (jj >= hs) {
           continue;
         }
-        comb[i][j] += SigmoidF(acc[i][j]) * x[gm * K + g * hs + jj];
+        const float contrib = SigmoidF(acc[i][j]) * x[gm * K + g * hs + jj];
+        if constexpr (kSplitGroups) {
+          up_partial[(g * M + gm) * hs + jj] = contrib;
+        } else {
+          comb[i][j] += contrib;
+        }
       }
     }
   }
 
+  if constexpr (!kSplitGroups) {
 #pragma unroll
-  for (int i = 0; i < kRowsPerThread; ++i) {
-    const int64_t gm = m0 + ty * kRowsPerThread + i;
-    if (gm >= M) {
-      continue;
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int64_t jj = j0 + tx * 4 + j;
-      if (jj >= hs) {
+    for (int i = 0; i < kRowsPerThread; ++i) {
+      const int64_t gm = m0 + ty * kRowsPerThread + i;
+      if (gm >= M) {
         continue;
       }
-      out[gm * hs + jj] = comb[i][j] * inv_hc;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int64_t jj = j0 + tx * 4 + j;
+        if (jj >= hs) {
+          continue;
+        }
+        out[gm * hs + jj] = comb[i][j] * inv_hc;
+      }
     }
   }
 }
@@ -956,13 +1070,16 @@ void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_bu
                      int64_t L, int64_t hs, int64_t hc, cudaStream_t stream) {
   const float inv_hc = 1.0f / static_cast<float>(hc);
   // Stage 1: t = cast(silu((x @ w_down^T) / hc))
-  const int bm1 = (M <= 16) ? 16 : 64;
+  const int bm1 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
   const dim3 grid1(static_cast<unsigned int>(CeilDiv(L, kBN)),
                    static_cast<unsigned int>(CeilDiv(M, bm1)),
                    static_cast<unsigned int>(split));
   if (split > 1) {
     if (bm1 == 16) {
       HcMixDownKernel<T, 16><<<grid1, kThreads, 0, stream>>>(x, w_down, t_buf, partial_buf, M, L,
+                                                             K, inv_hc);
+    } else if (bm1 == 32) {
+      HcMixDownKernel<T, 32><<<grid1, kThreads, 0, stream>>>(x, w_down, t_buf, partial_buf, M, L,
                                                              K, inv_hc);
     } else {
       HcMixDownKernel<T, 64><<<grid1, kThreads, 0, stream>>>(x, w_down, t_buf, partial_buf, M, L,
@@ -975,13 +1092,16 @@ void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_bu
     if (bm1 == 16) {
       HcMixDownKernel<T, 16><<<grid1, kThreads, 0, stream>>>(x, w_down, t_buf, nullptr, M, L, K,
                                                              inv_hc);
+    } else if (bm1 == 32) {
+      HcMixDownKernel<T, 32><<<grid1, kThreads, 0, stream>>>(x, w_down, t_buf, nullptr, M, L, K,
+                                                             inv_hc);
     } else {
       HcMixDownKernel<T, 64><<<grid1, kThreads, 0, stream>>>(x, w_down, t_buf, nullptr, M, L, K,
                                                              inv_hc);
     }
   }
   // Stage 2: out = mean_hc(sigmoid(t @ w_up^T) * x)
-  const int bm2 = (M <= 16) ? 16 : 64;
+  const int bm2 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
   if (bm2 == 16 && hc > 1 && up_partial_buf != nullptr) {
     // Split the hc groups across blocks (grid.z) to raise SM occupancy for
     // small batches, then reduce the fp32 partials in group order.
@@ -995,12 +1115,20 @@ void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_bu
         up_partial_buf, total, hc, inv_hc, out);
     return;
   }
-  const int bn2 = (bm2 == 16) ? 32 : kBN;
+  const int bn2 = (bm2 == 16 || M <= 32) ? 32 : kBN;
   const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, bm2)),
                    static_cast<unsigned int>(CeilDiv(hs, bn2)));
   if (bm2 == 16) {
     HcMixUpKernel<T, 16, 32, false><<<grid2, kThreads, 0, stream>>>(
         t_buf, w_up, x, out, nullptr, M, L, K, hs, hc, inv_hc);
+  } else if (bm2 == 32) {
+    if (bn2 == 32) {
+      HcMixUpKernel<T, 32, 32, false><<<grid2, kThreads, 0, stream>>>(
+          t_buf, w_up, x, out, nullptr, M, L, K, hs, hc, inv_hc);
+    } else {
+      HcMixUpKernel<T, 32, 64, false><<<grid2, kThreads, 0, stream>>>(
+          t_buf, w_up, x, out, nullptr, M, L, K, hs, hc, inv_hc);
+    }
   } else {
     HcMixUpKernel<T, 64, kBN, false><<<grid2, kThreads, 0, stream>>>(
         t_buf, w_up, x, out, nullptr, M, L, K, hs, hc, inv_hc);
@@ -1008,15 +1136,19 @@ void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_bu
 }
 
 void LaunchHcMixF32Cuda(const float* x, const float* w_down, const float* w_up, float* out,
-                        float* t_buf, float* partial_buf, int split, int64_t M, int64_t K,
-                        int64_t L, int64_t hs, int64_t hc, cudaStream_t stream) {
+                        float* t_buf, float* partial_buf, float* up_partial_buf, int split,
+                        int64_t M, int64_t K, int64_t L, int64_t hs, int64_t hc,
+                        cudaStream_t stream) {
   const float inv_hc = 1.0f / static_cast<float>(hc);
-  const int bm1 = (M <= 16) ? 16 : 64;
+  const int bm1 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
   const dim3 grid1(static_cast<unsigned int>(CeilDiv(L, 64)),
                    static_cast<unsigned int>(CeilDiv(M, bm1)),
                    static_cast<unsigned int>(split));
   if (bm1 == 16) {
     HcMixDownF32Kernel<16><<<grid1, 256, 0, stream>>>(x, w_down, t_buf, partial_buf, M, L, K,
+                                                      inv_hc);
+  } else if (bm1 == 32) {
+    HcMixDownF32Kernel<32><<<grid1, 256, 0, stream>>>(x, w_down, t_buf, partial_buf, M, L, K,
                                                       inv_hc);
   } else {
     HcMixDownF32Kernel<64><<<grid1, 256, 0, stream>>>(x, w_down, t_buf, partial_buf, M, L, K,
@@ -1027,13 +1159,29 @@ void LaunchHcMixF32Cuda(const float* x, const float* w_down, const float* w_up, 
     HcMixDownReduceKernel<float><<<NumBlocks(total), kThreadsPerBlock, 0, stream>>>(
         partial_buf, split, total, inv_hc, t_buf);
   }
-  const int bm2 = (M <= 16) ? 16 : 64;
+  const int bm2 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
+  if (bm2 == 16 && hc > 1 && up_partial_buf != nullptr) {
+    const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, bm2)),
+                     static_cast<unsigned int>(CeilDiv(hs, 64)),
+                     static_cast<unsigned int>(hc));
+    HcMixUpF32Kernel<16, true><<<grid2, 256, 0, stream>>>(t_buf, w_up, x, out, up_partial_buf, M,
+                                                          L, K, hs, hc, inv_hc);
+    const int64_t total = M * hs;
+    HcMixUpReduceKernel<float><<<NumBlocks(total), kThreadsPerBlock, 0, stream>>>(
+        up_partial_buf, total, hc, inv_hc, out);
+    return;
+  }
   const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, bm2)),
                    static_cast<unsigned int>(CeilDiv(hs, 64)));
   if (bm2 == 16) {
-    HcMixUpF32Kernel<16><<<grid2, 256, 0, stream>>>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc);
+    HcMixUpF32Kernel<16, false><<<grid2, 256, 0, stream>>>(t_buf, w_up, x, out, nullptr, M, L, K,
+                                                           hs, hc, inv_hc);
+  } else if (bm2 == 32) {
+    HcMixUpF32Kernel<32, false><<<grid2, 256, 0, stream>>>(t_buf, w_up, x, out, nullptr, M, L, K,
+                                                           hs, hc, inv_hc);
   } else {
-    HcMixUpF32Kernel<64><<<grid2, 256, 0, stream>>>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc);
+    HcMixUpF32Kernel<64, false><<<grid2, 256, 0, stream>>>(t_buf, w_up, x, out, nullptr, M, L, K,
+                                                           hs, hc, inv_hc);
   }
 }
 
@@ -1128,8 +1276,15 @@ torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     torch::Tensor t_buf = torch::empty({M, L}, x.options());
     if (x.scalar_type() == at::kFloat) {
+      if (M == 1 &&
+          TryLaunchHcMixF32GemvCuda(x.data_ptr<float>(), w_down.data_ptr<float>(),
+                                    w_up.data_ptr<float>(), out.data_ptr<float>(),
+                                    t_buf.data_ptr<float>(), M, K, L, hs, hc, stream)) {
+        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+        return out;
+      }
       // Split-K for the down GEMM when its output grid is too small to fill the GPU.
-      const int bm1 = (M <= 16) ? 16 : 64;
+      const int bm1 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
       const int64_t blocks_mn = CeilDiv(M, bm1) * CeilDiv(L, 64);
       const int64_t k_tiles = CeilDiv(K, 16);
       int split = 1;
@@ -1142,9 +1297,15 @@ torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
         partial = torch::empty({split, M, L}, x.options().dtype(at::kFloat));
         partial_ptr = partial.data_ptr<float>();
       }
+      torch::Tensor up_partial;
+      float* up_partial_ptr = nullptr;
+      if (M <= 16 && hc > 1) {
+        up_partial = torch::empty({hc, M, hs}, x.options().dtype(at::kFloat));
+        up_partial_ptr = up_partial.data_ptr<float>();
+      }
       LaunchHcMixF32Cuda(x.data_ptr<float>(), w_down.data_ptr<float>(), w_up.data_ptr<float>(),
-                         out.data_ptr<float>(), t_buf.data_ptr<float>(), partial_ptr, split, M, K,
-                         L, hs, hc, stream);
+                         out.data_ptr<float>(), t_buf.data_ptr<float>(), partial_ptr,
+                         up_partial_ptr, split, M, K, L, hs, hc, stream);
     } else {
       if (M == 1) {
         const bool launched =
@@ -1163,7 +1324,7 @@ torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
         }
       }
       // Split-K for the down GEMM when its output grid is too small to fill the GPU.
-      const int bm1 = (M <= 16) ? 16 : 64;
+      const int bm1 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
       const int64_t blocks_mn = CeilDiv(M, bm1) * CeilDiv(L, kBN);
       const int64_t k_tiles = CeilDiv(K, kBK);
       int split = 1;

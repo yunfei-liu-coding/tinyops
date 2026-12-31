@@ -94,6 +94,97 @@ __global__ void RouterGemvVecKernel(const T* __restrict__ x, const T* __restrict
   }
 }
 
+template <typename T, int kRows, int kCols, int kThreads>
+__global__ void RouterGemvTiledKernel(const T* __restrict__ x, const T* __restrict__ w,
+                                      float* __restrict__ out, int64_t M, int64_t N, int64_t K) {
+  using Traits = RowVecTraits<T>;
+  constexpr int kElems = Traits::kElems;
+  using Raw = typename Traits::Raw;
+  constexpr int kWarps = kThreads / 32;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kCols;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * kRows;
+  if (n0 >= N || m0 >= M) return;
+  const int rows_valid = (M - m0 < kRows) ? static_cast<int>(M - m0) : kRows;
+  const int cols_valid = (N - n0 < kCols) ? static_cast<int>(N - n0) : kCols;
+  const int64_t nvec = K / kElems;
+  const Raw* xv = reinterpret_cast<const Raw*>(x);
+  __shared__ float s[kWarps * kCols * kRows];
+  float acc[kCols][kRows];
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      acc[c][r] = 0.0f;
+    }
+  }
+  for (int64_t i = tid; i < nvec; i += kThreads) {
+    float wf[kCols][kElems];
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      if (c < cols_valid) {
+        Traits::Unpack(reinterpret_cast<const Raw*>(w + (n0 + c) * K)[i], wf[c]);
+      } else {
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          wf[c][k] = 0.0f;
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      if (r < rows_valid) {
+        float xf[kElems];
+        Traits::Unpack(xv[(m0 + r) * nvec + i], xf);
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) {
+          float dot = 0.0f;
+#pragma unroll
+          for (int k = 0; k < kElems; ++k) {
+            dot += xf[k] * wf[c][k];
+          }
+          acc[c][r] += dot;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      float v = acc[c][r];
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+      }
+      if (lane == 0) {
+        s[warp * kCols * kRows + c * kRows + r] = v;
+      }
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      if (c >= cols_valid) continue;
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        if (r >= rows_valid) continue;
+        float v = (lane < kWarps) ? s[lane * kCols * kRows + c * kRows + r] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          v += __shfl_down_sync(0xffffffffu, v, offset);
+        }
+        if (lane == 0) {
+          out[(m0 + r) * N + n0 + c] = v;
+        }
+      }
+    }
+  }
+}
+
 template <typename T>
 __global__ void RouterGemvScalarKernel(const T* __restrict__ x, const T* __restrict__ w,
                                        float* __restrict__ out, int64_t M, int64_t N, int64_t K) {
@@ -161,15 +252,43 @@ void RouterGemvCpu(const T* x, const T* w, float* out, int64_t M, int64_t N, int
   }
 }
 
+template <typename T, int kRows, int kCols, int kThreads>
+void LaunchRouterGemvTiled(const T* x, const T* w, float* out, int64_t M, int64_t N, int64_t K,
+                           cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned int>(CeilDiv(N, static_cast<int64_t>(kCols))),
+                  static_cast<unsigned int>(CeilDiv(M, static_cast<int64_t>(kRows))));
+  RouterGemvTiledKernel<T, kRows, kCols, kThreads><<<grid, kThreads, 0, stream>>>(x, w, out, M, N,
+                                                                                  K);
+}
+
 template <typename T>
 void LaunchRouterGemvCuda(const T* x, const T* w, float* out, int64_t M, int64_t N, int64_t K,
-                          const dim3& grid, cudaStream_t stream) {
+                          cudaStream_t stream) {
   constexpr int kElems = RowVecTraits<T>::kElems;
-  const bool vec = (K % kElems == 0) && IsAligned16(x) && IsAligned16(w);
+  const bool vec = (K % kElems == 0) && IsAligned16(x) && IsAligned16(w) && M <= 65535 * 4;
   if (vec) {
-    RouterGemvVecKernel<T><<<grid, kRouterThreads, 0, stream>>>(x, w, out, M, N, K);
+    if (M <= 1) {
+      LaunchRouterGemvTiled<T, 1, 1, 256>(x, w, out, M, N, K, stream);
+    } else if (M <= 2) {
+      LaunchRouterGemvTiled<T, 2, 1, 256>(x, w, out, M, N, K, stream);
+    } else if (M <= 4) {
+      LaunchRouterGemvTiled<T, 4, 1, 256>(x, w, out, M, N, K, stream);
+    } else if (M <= 8) {
+      LaunchRouterGemvTiled<T, 8, 1, 256>(x, w, out, M, N, K, stream);
+    } else if (M <= 16) {
+      LaunchRouterGemvTiled<T, 4, 2, 256>(x, w, out, M, N, K, stream);
+    } else {
+      LaunchRouterGemvTiled<T, 4, 4, 128>(x, w, out, M, N, K, stream);
+    }
   } else {
-    RouterGemvScalarKernel<T><<<grid, kRouterThreads, 0, stream>>>(x, w, out, M, N, K);
+    const int64_t row_tiles = CeilDiv(M, kRowsPerBlock);
+    const unsigned int gy = static_cast<unsigned int>(row_tiles < 65535 ? row_tiles : 65535);
+    const dim3 grid(static_cast<unsigned int>(N), gy);
+    if (K % kElems == 0 && IsAligned16(x) && IsAligned16(w)) {
+      RouterGemvVecKernel<T><<<grid, kRouterThreads, 0, stream>>>(x, w, out, M, N, K);
+    } else {
+      RouterGemvScalarKernel<T><<<grid, kRouterThreads, 0, stream>>>(x, w, out, M, N, K);
+    }
   }
   TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
 }
@@ -218,13 +337,10 @@ torch::Tensor RouterGemv(const torch::Tensor& x, const torch::Tensor& weight) {
   TORCH_CHECK(x.is_cuda(), "tinyops.router_gemv: x must be on CPU or CUDA");
   const c10::cuda::CUDAGuard device_guard(x.device());
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const int64_t row_tiles = CeilDiv(M, kRowsPerBlock);
-  const unsigned int gy = static_cast<unsigned int>(row_tiles < 65535 ? row_tiles : 65535);
-  const dim3 grid(static_cast<unsigned int>(N), gy);
   AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "router_gemv_cuda", [&] {
     if constexpr (!std::is_same_v<scalar_t, double>) {
       LaunchRouterGemvCuda<scalar_t>(x.data_ptr<scalar_t>(), weight.data_ptr<scalar_t>(),
-                                     out.data_ptr<float>(), M, N, K, grid, stream);
+                                     out.data_ptr<float>(), M, N, K, stream);
     }
   });
   return out;

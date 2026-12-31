@@ -1078,6 +1078,171 @@ __global__ void MoeSumReduceScatterKernel(const scalar_t* __restrict__ x,
   }
 }
 
+// Deterministic gather variant: count valid assignments per token, store the
+// padded row indices into a compact list (counting sort), then each block
+// reduces its token's rows in fp32 registers and writes the output once. No
+// global atomics over the hidden dimension and no fp32 staging buffer.
+template <typename idx_t>
+__global__ void MoeSumReduceSetupKernel(const idx_t* __restrict__ sorted_ids,
+                                        int32_t* __restrict__ counts,
+                                        int32_t* __restrict__ offsets,
+                                        int32_t* __restrict__ cursor, int64_t num_tokens,
+                                        int64_t padded_rows, int64_t topk,
+                                        int64_t num_assignments) {
+  constexpr int kThreads = 256;
+  constexpr int kSharedCap = 4096;
+  constexpr int kWarps = kThreads / 32;
+  __shared__ int32_t s_counts[kSharedCap];
+  __shared__ int32_t warp_s[kWarps];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const bool use_shared = num_tokens <= kSharedCap;
+  int32_t* cnt = use_shared ? s_counts : counts;
+  for (int64_t i = tid; i < num_tokens; i += kThreads) {
+    cnt[i] = 0;
+  }
+  __syncthreads();
+  for (int64_t p = tid; p < padded_rows; p += kThreads) {
+    const int64_t id = static_cast<int64_t>(sorted_ids[p]);
+    if (id < 0 || id >= num_assignments) {
+      continue;
+    }
+    atomicAdd(&cnt[id / topk], 1);
+  }
+  __syncthreads();
+  int32_t running = 0;
+  for (int64_t base = 0; base < num_tokens; base += kThreads) {
+    const int64_t idx = base + tid;
+    const int32_t v = (idx < num_tokens) ? cnt[idx] : 0;
+    int32_t incl = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int32_t up = __shfl_up_sync(0xffffffffu, incl, off);
+      if (lane >= off) {
+        incl += up;
+      }
+    }
+    if (lane == 31) {
+      warp_s[warp] = incl;
+    }
+    __syncthreads();
+    int32_t warp_base = 0;
+    int32_t chunk_total = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      const int32_t t = warp_s[w];
+      if (w < warp) {
+        warp_base += t;
+      }
+      chunk_total += t;
+    }
+    const int32_t excl = running + warp_base + incl - v;
+    if (idx < num_tokens) {
+      offsets[idx] = excl;
+      cursor[idx] = excl;
+    }
+    running += chunk_total;
+    __syncthreads();
+  }
+  if (tid == 0) {
+    offsets[num_tokens] = running;
+  }
+}
+
+template <typename idx_t>
+__global__ void MoeSumReduceScatterListKernel(const idx_t* __restrict__ sorted_ids,
+                                              const float* __restrict__ weights,
+                                              int32_t* __restrict__ cursor,
+                                              int32_t* __restrict__ row_list,
+                                              float* __restrict__ w_list, int64_t padded_rows,
+                                              int64_t topk, int64_t num_assignments) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < padded_rows;
+       p += stride) {
+    const int64_t id = static_cast<int64_t>(sorted_ids[p]);
+    if (id < 0 || id >= num_assignments) {
+      continue;
+    }
+    const int64_t token = id / topk;
+    const int32_t slot = atomicAdd(&cursor[token], 1);
+    row_list[slot] = static_cast<int32_t>(p);
+    w_list[slot] = weights[id];
+  }
+}
+
+template <typename scalar_t, bool kVectorized>
+__global__ void MoeSumReduceGatherKernel(const scalar_t* __restrict__ x,
+                                         const int32_t* __restrict__ row_list,
+                                         const float* __restrict__ w_list,
+                                         const int32_t* __restrict__ offsets,
+                                         scalar_t* __restrict__ y, int64_t num_tokens,
+                                         int64_t H) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int threads = static_cast<int>(blockDim.x);
+  for (int64_t token = blockIdx.x; token < num_tokens; token += gridDim.x) {
+    const int32_t start = offsets[token];
+    const int32_t cnt = offsets[token + 1] - start;
+    if constexpr (kVectorized) {
+      using Traits = RowVecTraits<scalar_t>;
+      constexpr int kElems = Traits::kElems;
+      const int64_t nvec = H / kElems;
+      typename Traits::Raw* yv = reinterpret_cast<typename Traits::Raw*>(y + token * H);
+      for (int64_t i = tid; i < nvec; i += threads) {
+        float acc[kElems];
+#pragma unroll
+        for (int k = 0; k < kElems; ++k) {
+          acc[k] = 0.0f;
+        }
+        for (int32_t j = 0; j < cnt; ++j) {
+          const int32_t p = row_list[start + j];
+          const float w = w_list[start + j];
+          float f[kElems];
+          Traits::Unpack(
+              reinterpret_cast<const typename Traits::Raw*>(x + static_cast<int64_t>(p) * H)[i], f);
+#pragma unroll
+          for (int k = 0; k < kElems; ++k) {
+            acc[k] += w * f[k];
+          }
+        }
+        yv[i] = Traits::Pack(acc);
+      }
+    } else {
+      scalar_t* yrow = y + token * H;
+      for (int64_t h = tid; h < H; h += threads) {
+        float acc = 0.0f;
+        for (int32_t j = 0; j < cnt; ++j) {
+          const int32_t p = row_list[start + j];
+          const float w = w_list[start + j];
+          acc += w * static_cast<float>(x[static_cast<int64_t>(p) * H + h]);
+        }
+        yrow[h] = static_cast<scalar_t>(acc);
+      }
+    }
+  }
+}
+
+template <typename scalar_t>
+void LaunchMoeSumReduceGatherCuda(const scalar_t* x, const int32_t* row_list,
+                                  const float* w_list, const int32_t* offsets, scalar_t* y,
+                                  int64_t num_tokens, int64_t H, unsigned int blocks,
+                                  cudaStream_t stream) {
+  if constexpr (!std::is_same_v<scalar_t, double>) {
+    constexpr int kElems = RowVecTraits<scalar_t>::kElems;
+    const bool vec = H % kElems == 0 && IsAligned16(x) && IsAligned16(y);
+    if (vec) {
+      MoeSumReduceGatherKernel<scalar_t, true><<<blocks, 256, 0, stream>>>(
+          x, row_list, w_list, offsets, y, num_tokens, H);
+    } else {
+      MoeSumReduceGatherKernel<scalar_t, false><<<blocks, 256, 0, stream>>>(
+          x, row_list, w_list, offsets, y, num_tokens, H);
+    }
+  } else {
+    MoeSumReduceGatherKernel<scalar_t, false><<<blocks, 256, 0, stream>>>(
+        x, row_list, w_list, offsets, y, num_tokens, H);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // moe_topk_sum
 // ---------------------------------------------------------------------------
@@ -1553,28 +1718,76 @@ torch::Tensor MoeSumReduce(const torch::Tensor& x, const torch::Tensor& topk_wei
   if (x.is_cuda()) {
     const c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int64_t num_assignments = num_tokens * topk;
+    if (padded_rows <= 0x7fffffffLL && num_tokens > 8) {
+      const auto int_opts = x.options().dtype(at::kInt);
+      torch::Tensor meta = torch::empty({2 * num_tokens + 1}, int_opts);
+      int32_t* offsets_ptr = meta.data_ptr<int32_t>();
+      int32_t* cursor_ptr = offsets_ptr + (num_tokens + 1);
+      torch::Tensor counts;
+      int32_t* counts_ptr = nullptr;
+      if (num_tokens > 4096) {
+        counts = torch::empty({num_tokens}, int_opts);
+        counts_ptr = counts.data_ptr<int32_t>();
+      }
+      torch::Tensor row_list = torch::empty({padded_rows}, int_opts);
+      torch::Tensor w_list = torch::empty({padded_rows}, x.options().dtype(at::kFloat));
+      if (sorted_token_ids.scalar_type() == at::kInt) {
+        MoeSumReduceSetupKernel<int32_t><<<1, 256, 0, stream>>>(
+            sorted_token_ids.data_ptr<int32_t>(), counts_ptr, offsets_ptr, cursor_ptr, num_tokens,
+            padded_rows, topk, num_assignments);
+      } else {
+        MoeSumReduceSetupKernel<int64_t><<<1, 256, 0, stream>>>(
+            sorted_token_ids.data_ptr<int64_t>(), counts_ptr, offsets_ptr, cursor_ptr, num_tokens,
+            padded_rows, topk, num_assignments);
+      }
+      if (padded_rows > 0) {
+        const unsigned int pblocks = static_cast<unsigned int>(
+            std::min<int64_t>(CeilDiv(padded_rows, 256), 65535));
+        if (sorted_token_ids.scalar_type() == at::kInt) {
+          MoeSumReduceScatterListKernel<int32_t><<<pblocks, 256, 0, stream>>>(
+              sorted_token_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(), cursor_ptr,
+              row_list.data_ptr<int32_t>(), w_list.data_ptr<float>(), padded_rows, topk,
+              num_assignments);
+        } else {
+          MoeSumReduceScatterListKernel<int64_t><<<pblocks, 256, 0, stream>>>(
+              sorted_token_ids.data_ptr<int64_t>(), topk_weights.data_ptr<float>(), cursor_ptr,
+              row_list.data_ptr<int32_t>(), w_list.data_ptr<float>(), padded_rows, topk,
+              num_assignments);
+        }
+      }
+      const unsigned int token_blocks =
+          static_cast<unsigned int>(num_tokens < 65535 ? num_tokens : 65535);
+      AT_DISPATCH_FLOATING_TYPES_AND2(
+          at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_gather_cuda", [&] {
+            LaunchMoeSumReduceGatherCuda<scalar_t>(
+                x.data_ptr<scalar_t>(), row_list.data_ptr<int32_t>(), w_list.data_ptr<float>(),
+                offsets_ptr, y.data_ptr<scalar_t>(), num_tokens, H, token_blocks, stream);
+          });
+      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      return y;
+    }
+    // Small token counts (launch-bound) or padded_rows > INT32_MAX: atomic scatter.
     torch::Tensor acc = torch::zeros({num_tokens, H}, x.options().dtype(at::kFloat));
     constexpr int64_t kMaxBlocks = 65535;
-    if (padded_rows > 0) {
-      const unsigned int blocks = static_cast<unsigned int>(
-          padded_rows < kMaxBlocks ? padded_rows : kMaxBlocks);
-      AT_DISPATCH_FLOATING_TYPES_AND2(
-          at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_scatter_cuda", [&] {
-            if constexpr (!std::is_same_v<scalar_t, double>) {
-              if (sorted_token_ids.scalar_type() == at::kInt) {
-                MoeSumReduceScatterKernel<scalar_t, int32_t><<<blocks, 256, 0, stream>>>(
-                    x.data_ptr<scalar_t>(), topk_weights.data_ptr<float>(),
-                    sorted_token_ids.data_ptr<int32_t>(), acc.data_ptr<float>(), padded_rows, H,
-                    topk, num_tokens);
-              } else {
-                MoeSumReduceScatterKernel<scalar_t, int64_t><<<blocks, 256, 0, stream>>>(
-                    x.data_ptr<scalar_t>(), topk_weights.data_ptr<float>(),
-                    sorted_token_ids.data_ptr<int64_t>(), acc.data_ptr<float>(), padded_rows, H,
-                    topk, num_tokens);
-              }
+    const unsigned int blocks =
+        static_cast<unsigned int>(padded_rows < kMaxBlocks ? padded_rows : kMaxBlocks);
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_scatter_cuda", [&] {
+          if constexpr (!std::is_same_v<scalar_t, double>) {
+            if (sorted_token_ids.scalar_type() == at::kInt) {
+              MoeSumReduceScatterKernel<scalar_t, int32_t><<<blocks, 256, 0, stream>>>(
+                  x.data_ptr<scalar_t>(), topk_weights.data_ptr<float>(),
+                  sorted_token_ids.data_ptr<int32_t>(), acc.data_ptr<float>(), padded_rows, H, topk,
+                  num_tokens);
+            } else {
+              MoeSumReduceScatterKernel<scalar_t, int64_t><<<blocks, 256, 0, stream>>>(
+                  x.data_ptr<scalar_t>(), topk_weights.data_ptr<float>(),
+                  sorted_token_ids.data_ptr<int64_t>(), acc.data_ptr<float>(), padded_rows, H, topk,
+                  num_tokens);
             }
-          });
-    }
+          }
+        });
     const int64_t total = num_tokens * H;
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, x.scalar_type(), "moe_sum_reduce_cast_cuda", [&] {

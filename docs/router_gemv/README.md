@@ -21,12 +21,14 @@ y = tinyops.router_gemv(x, weight, *, stream=None)
 ## 设计思路
 
 - **CPU**（[router_gemv.cu](../../csrc/ops/router_gemv.cu)）：逐元素 double 累加后舍入到 float32。
-- **CUDA**：grid = `(N, min(ceil(M / 8), 65535))`，每 block 256 线程，一个 block 负责一个输出通道与最多 8 个 token 行（`m0` 维 grid-stride 覆盖任意 M）：
-  - 一次读取 weight 行即可同时计算 8 个 token 的点积，decode 时权重只读一遍；
-  - `K % kElems == 0` 且 16B 对齐（`kElems = 8` for fp16/bf16、`4` for fp32）时使用 128-bit 向量加载（`RowVecTraits<T>`），否则走标量循环；
-  - 每个线程维护 8 个 fp32 累加器，warp shuffle + shared `[8 warps][8 rows]` 完成 block 归约，由 warp 0 写出 `out[(m0 + r) * N + n]`。
+- **CUDA**：基于 row/col 寄存器分块的 GEMV / 小 GEMM（`RouterGemvTiledKernel<T, kRows, kCols, kThreads>`）：
+  - decode（`M <= 8`）：`kCols = 1, kThreads = 256`，`kRows` 取 1/2/4/8 匹配实际行数，一个 block 负责一个输出通道，权重行只读一遍；
+  - `M <= 16`：`kRows = 4, kCols = 2`（两列复用 x 行加载）；
+  - `M > 16`：`kRows = 4, kCols = 4, kThreads = 128`，每 block 计算 4 token 行 × 4 输出通道（`16 x 4` 向量复用），block 数 `ceil(N/4) * ceil(M/4)` 在 M=32/64 时保持足够 SM 占用；寄存器占用约 60–80，每个线程 `nvec` 循环外先加载 4 个 weight 向量、再逐行加载 x 向量并累加到 `acc[kCols][kRows]`；
+  - `K % kElems == 0` 且 16B 对齐（`kElems = 8` for fp16/bf16、`4` for fp32）走 128-bit 向量加载（`RowVecTraits<T>`）与上述分块 kernel；奇数 K / 非对齐走原标量或单通道向量 kernel（`m0` 维 grid-stride，256 线程/8 行）；
+  - 归约：warp shuffle + shared `[kWarps][kCols][kRows]` 完成 block 归约，warp 0 写出 `out[(m0 + r) * N + n0 + c]`（`cols_valid` / `rows_valid` 处理边界 tile）。
 - 无 host 同步，兼容 CUDA Graph 与非默认 stream；输出始终 float32。
-- 适用边界：`M <= 16` 时相比 torch `F.linear` 的 decode 开销优势明显；`M` 较大（>= 32）时通用 `linear` / CUTLASS GEMM 更合适，benchmark 中已如实反映。
+- 适用边界：`M <= 32` 时整体优于或接近 torch `F.linear`（fp16/bf16 多数形状 1.2–2.6x）；`M = 64` 下 fp16/bf16 相比旧实现提升约 1.2x、fp32 提升约 1.6x，但与 cuBLAS 仍有差距，更大 M 时通用 `linear` / CUTLASS GEMM 更合适，benchmark 中已如实反映。
 
 ## 测试
 
@@ -42,11 +44,11 @@ y = tinyops.router_gemv(x, weight, *, stream=None)
 
 | dtype | M=1 | M=4 | M=8 | M=16 | M=32 | M=64 |
 |---|---:|---:|---:|---:|---:|---:|
-| bfloat16 | 1.89x | 2.07x | 1.68x | 1.38x | 2.13x | 0.65x |
-| float16 | 1.87x | 1.99x | 1.77x | 1.44x | 0.97x | 0.79x |
-| float32 | 0.97x | 1.68x | 1.28x | 0.94x | 0.71x | 0.51x |
+| bfloat16 | 2.03x | 2.20x | 1.55x | 1.44x | 1.59x | 0.80x |
+| float16 | 2.12x | 2.14x | 1.68x | 1.49x | 1.23x | 0.79x |
+| float32 | 1.08x | 1.79x | 1.26x | 1.07x | 0.79x | 0.78x |
 
-decode 区间（M=1–16）fp16/bf16 约 1.4–2.4x 加速；f32 在 M=2–8 约 1.3–1.7x，M=1 与 torch 持平；M>=32 时 torch/cuBLAS 更优（`router_gemv` 的每 block 单通道设计以低延迟为目标）。
+decode 区间（M<=16）fp16/bf16 约 1.4–2.65x 加速，f32 约 1.07–1.93x；M=32 下 fp16/bf16 仍快 1.2–1.6x；M=32/64 的 f32 与 M=64 的 fp16/bf16 仍慢于 torch/cuBLAS（约 0.78–0.80x），但 M=64 相比旧实现已提升约 1.2x（fp16/bf16 0.0244/0.0251 → 0.0206/0.0207 ms）与 1.6x（fp32 0.0365 → 0.0234 ms）。
 
 复现：
 
