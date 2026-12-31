@@ -445,6 +445,38 @@ def test_softmax_large_vocab_split(dtype, shape):
 
 
 @requires_cuda
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_sampling_large_vocab_split(dtype):
+    torch.manual_seed(21)
+    V = 20000
+    logits = (torch.randn(5, V, device="cuda:0") * 2.0).to(dtype)
+    u = torch.tensor([0.0, 0.13, 0.5, 0.87, 1.0], device="cuda:0")
+    probs = torch.softmax(logits.float(), dim=-1).to(dtype)
+    cu = u.cpu()
+    cprobs = probs.cpu()
+    torch.testing.assert_close(
+        tinyops.sampling_from_probs(probs, u).cpu(),
+        tinyops.sampling_from_probs(cprobs, cu),
+        rtol=0,
+        atol=0,
+    )
+    for temp in (0.5, 1.0, 2.0):
+        torch.testing.assert_close(
+            tinyops.sampling_from_logits(logits, u, temp).cpu(),
+            tinyops.sampling_from_logits(logits.cpu(), cu, temp),
+            rtol=0,
+            atol=0,
+        )
+    probs[0] = 0
+    torch.testing.assert_close(
+        tinyops.sampling_from_probs(probs, u).cpu(),
+        tinyops.sampling_from_probs(probs.cpu(), cu),
+        rtol=0,
+        atol=0,
+    )
+
+
+@requires_cuda
 def test_top_k_large_vocab_radix():
     torch.manual_seed(12)
     x = torch.randn(2, 20000, device="cuda:0")

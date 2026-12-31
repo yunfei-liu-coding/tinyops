@@ -113,7 +113,7 @@ tinyops.chain_speculative_sampling(
   - `TopKRenormRadixKernel`：复用同一 radix 阈值/候选收集逻辑，用 shared 位图标记选中的 top-k 索引，再 block 归约求和并写回归一化概率；`topk >= V` 在 host 侧直接 `copy_`，`topk > 1024` 回退 `TopKRenormKernel`。
   - `TopPRenormKernel`：为避免 `O(V log V)` 排序与 32 轮全量扫描，使用 **冲突自由的 per-thread 5-bit radix 直方图**（256 线程各持 33 槽 float 直方图、padding 错开 bank；6 轮 5-bit + 1 轮 2-bit 共 7 轮）按非负 float 位序选出满足 `sum_{p >= t} p >= topp * sum` 的最大阈值键，并直接从直方图得到严格大于阈值的和；`p == t` 的并列项数在最后一轮一并统计，常见情况（并列项全部或全部不保留）用单次向量化读写完成，部分并列时用向量化 tile + warp 前缀计数按索引升序保留前若干项，再归一化。非 16B 对齐行回退标量 kernel。
   - `MinPRenormKernel`：向量化扫描求 `max(p)`，阈值 `min_p * max`，第二遍归约求和，第三遍向量化读写筛选归一化。
-  - `SamplingFromProbsKernel` / `SamplingFromLogitsKernel`：每个线程负责连续 chunk（`ceil(V/256)`），计算 chunk 和并用 block inclusive scan 得到前缀；定位包含 `target = u * total` 的 chunk 后在该线程内顺序扫描找到首个 `acc > target` 的索引；`u = 1` 或无满足时回退到最后一个正值索引。`sampling_from_logits` 在同一 kernel 内先做 max 归约再计算 `exp((x - max) / temperature)`，避免物化概率张量；`temperature <= 0` 走 argmax 分支。
+  - `SamplingFromProbsKernel` / `SamplingFromLogitsKernel`：单 block 路径先用 `RowScan` 向量化合并读取求 total（logits 先求 max 再算 `sum exp((x - max) / temperature)`），再用 `BlockFindCrossing`（tile 级 warp 前缀和）按索引顺序定位首个 `acc > target = u * total` 的元素，无满足时 `BlockLastPositive` 回退最后正值索引；`temperature <= 0` 走向量化 argmax 分支。`V >= 16384` 走 **split-V 两阶段**：`SamplingProbsPartialKernel` / `SamplingLogitsPartialKernel` 按 `chunk=2048/4096` 在 `(rows * chunks)` 个 block 上并行读一遍并写 partial（logits 寄存器缓存 chunk 值、按 `inv_t` 缩放）；`SamplingProbsFinalizeKernel` / `SamplingLogitsFinalizeKernel` 每行 1 block 合并 partial 定位目标 chunk，只重读该 chunk 做逆 CDF 交叉定位。
   - `ChainSpeculativeSamplingKernel`：thread 0 串行完成每请求的接受/拒绝链与前缀输出，并统计独立接受数和实际输出前缀长度；随后全 block 协作对 `max(target - draft, 0)` 残差分布（全接受时为 `target[b, S]`）做一次 block 前缀和逆 CDF 采样，写入拒绝位置/ bonus token，尾部填 `-1`。
   - 所有 kernel 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步；`TopKKernel` / `TopKRenormKernel` / `TopKRenormRadixKernel` 的动态 shared 位图超过 48 KB 时调用 `cudaFuncSetAttribute`。
 - **CPU 路径**：逐行实现；`top_k` / renorm 使用 `std::partial_sort`（`top_k`）或排序（`top_p`）匹配并列规则；采样用双精度累加。
@@ -121,7 +121,7 @@ tinyops.chain_speculative_sampling(
 
 ## 测试
 
-[tests/test_sampling.py](../../tests/test_sampling.py) 共 213 个用例：
+[tests/test_sampling.py](../../tests/test_sampling.py) 共 216 个用例：
 
 - `softmax` / `log_softmax`：`2 device × 3 dtype × 3 shape`（1-D / 2-D / 3-D 非 2 次幂词表）；CUDA 大词表 split-V 路径 `3 dtype × shape ∈ {(1,20000),(8,20000),(40,20000)}`；
 - `argmax`：`2 device × 3 dtype` + 并列取最小索引、全相等、全负；
@@ -131,6 +131,7 @@ tinyops.chain_speculative_sampling(
 - `min_p_renorm_prob`：`2 device × 3 dtype × min_p∈{0,0.1,0.5,1.0}`；
 - `sampling_from_probs`：显式分布 + `u ∈ {0,0.1,0.25,0.45,0.55,0.9,1.0}` 边界（含 `u=0` 与 `u=1` 回退）；
 - `sampling_from_logits`：与 `softmax + sampling_from_probs` 对比、`temperature ∈ {0, -1, 0.5, 1.0, 2.0}`；
+- CUDA 大词表 split-V 采样路径：`V=20000`、`3 dtype`，`sampling_from_probs` / `sampling_from_logits`（`temperature ∈ {0.5, 1.0, 2.0}`）与 CPU 结果一致（含 `u=0`/`u=1` 与全零行回退）；
 - `row_logsumexp`：`2 device × 3 dtype × 3 shape`、大偏移/全相等/double CPU、大词表与 NaN/`-inf` 行、空 rows 与校验；
 - `chain_speculative_sampling`：手写接受/拒绝示例、全接受 bonus、前缀拒绝但独立接受计数、`S=0`、非法 draft id、`2 device × 3 dtype` 随机分布对比参考实现、空 batch 与完整校验；
 - 空 rows、完整非法输入校验（dtype、contiguous、0-d、k 范围、min_p 范围、uniform_samples 元素数/dtype/contiguous、chain 输入 shape/dtype/设备）；
@@ -154,7 +155,7 @@ tinyops.chain_speculative_sampling(
 - `top_k`：向量化 radix-select + 小 batch multi-block split-V（`rows <= 32`）使 `k=50` 达到 rows=1/8/32/128 约 0.11/0.11/0.22/0.47 ms（fp32）与 0.11/0.11/0.18/0.33 ms（fp16/bf16），对比 `torch.topk` 约 1.1–2.6x；
 - `top_p_renorm_probs`：per-thread 5-bit radix 直方图 + 单次 coalesced 输出使 fp32 rows=1/8/32/128 约 0.16/0.19/0.29/0.83 ms（对比 sort+cumsum 基线最高 9.2x），fp16/bf16 rows=128 约 0.44 ms（约 17x）；fp16/bf16 rows=1 约 0.20 ms（约 0.9x，单 block 延迟受限）；
 - `min_p_renorm_prob`：向量化三遍读写使 fp32 rows=1/128 约 0.039/0.38 ms（1.6–2.5x），fp16/bf16 rows=1/128 约 0.025/0.20 ms（约 3–6x）；
-- `sampling_from_logits` 在大 rows 保持优势（rows=128 fp32/16-bit 约 1.8x / 2.6x）；fp16/bf16 rows=1 约 0.21 ms（约 0.63x），受单 block 每线程连续 chunk 扫描延迟限制；
+- `sampling_from_logits`：split-V 两阶段使 rows=1/8/32/128 达到 fp32 约 0.024/0.026/0.047/0.116 ms（对比 `softmax + torch.multinomial` 约 5.2–9.8x），fp16/bf16 约 0.025–0.030/0.026–0.031/0.035/0.071 ms（约 4.2–18x）；`sampling_from_probs` 同结构（无 exp）延迟更低，fp32 rows=1 约 0.015 ms；
 - `row_logsumexp`：向量化扫描使 fp32 rows=1/8/32/128 约 0.028/0.029/0.054/0.185 ms（对比 torch 组合实现 0.074/0.093/0.240/0.744 ms，2.6–4.5x）；fp16/bf16 在线 max + exp-sum 单次全局读取，rows=1/8/32/128 约 0.054/0.055/0.059/0.071 ms（对比 torch 0.080/0.102/0.277/0.891 ms，最高 12.6x）；
 - `chain_speculative_sampling`（B=rows, S=2）：B=1/8/32/128 约 0.14/0.20/0.27/0.99 ms（fp32），延迟主要来自最终残差/目标分布的逆 CDF 扫描。
 

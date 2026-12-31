@@ -1582,11 +1582,108 @@ __global__ void MinPRenormKernel(const T* __restrict__ probs, T* __restrict__ ou
 // ---------------------------------------------------------------------------
 // sampling_from_probs / sampling_from_logits
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ float WarpInclusiveScan(float v) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const float n = __shfl_up_sync(0xffffffffu, v, offset);
+    if (lane >= offset) {
+      v += n;
+    }
+  }
+  return v;
+}
+
+__device__ __forceinline__ int WarpMaxInt(int v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v = max(v, __shfl_down_sync(0xffffffffu, v, offset));
+  }
+  return v;
+}
+
+// Scans [lo, hi) in index order over tiles of kRowThreads elements and returns
+// the first index d whose inclusive weight prefix exceeds ``target`` (weights
+// must be non-negative, so the crossing thread is unique). Returns -1 when the
+// range does not cross; in that case ``target`` is reduced by the total weight
+// of the range so the caller can continue with the following range.
+template <typename WeightFn>
+__device__ int BlockFindCrossing(int64_t lo, int64_t hi, float& target, float* warp_s,
+                                 int* shared_choice, WeightFn&& weight) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  float rem = fmaxf(target, 0.0f);
+  if (tid == 0) {
+    *shared_choice = -1;
+  }
+  __syncthreads();
+  for (int64_t base = lo; base < hi; base += kRowThreads) {
+    const int64_t d = base + tid;
+    const float w = (d < hi) ? weight(d) : 0.0f;
+    float inc = WarpInclusiveScan(w);
+    if (lane == 31) {
+      warp_s[warp] = inc;
+    }
+    __syncthreads();
+    float warp_off = 0.0f;
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRowWarps; ++i) {
+      const float ws = warp_s[i];
+      if (i < warp) {
+        warp_off += ws;
+      }
+      total += ws;
+    }
+    inc += warp_off;
+    const float exc = inc - w;
+    if (d < hi && exc <= rem && inc > rem) {
+      *shared_choice = static_cast<int>(d);
+    }
+    __syncthreads();
+    if (*shared_choice >= 0) {
+      target = rem;
+      return *shared_choice;
+    }
+    rem -= total;
+  }
+  target = rem;
+  return -1;
+}
+
+// Returns the largest index in [lo, hi) whose weight is strictly positive, or
+// -1 when no element is positive.
+template <typename WeightFn>
+__device__ int BlockLastPositive(int64_t lo, int64_t hi, int* warp_i, WeightFn&& weight) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  int best = -1;
+  for (int64_t d = lo + tid; d < hi; d += kRowThreads) {
+    if (weight(d) > 0.0f) {
+      best = static_cast<int>(d);
+    }
+  }
+  best = WarpMaxInt(best);
+  if (lane == 0) {
+    warp_i[warp] = best;
+  }
+  __syncthreads();
+  int result = -1;
+#pragma unroll
+  for (int i = 0; i < kRowWarps; ++i) {
+    result = max(result, warp_i[i]);
+  }
+  return result;
+}
+
 template <typename T>
 __global__ void SamplingFromProbsKernel(const T* __restrict__ probs,
                                         const float* __restrict__ uniforms,
                                         int32_t* __restrict__ out, int64_t rows, int64_t V) {
-  __shared__ float scan[kRowThreads];
+  __shared__ float warp_s[kRowWarps];
+  __shared__ int warp_i[kRowWarps];
   __shared__ int shared_choice;
   const int64_t row = blockIdx.x;
   if (row >= rows) {
@@ -1594,59 +1691,26 @@ __global__ void SamplingFromProbsKernel(const T* __restrict__ probs,
   }
   const T* pr = probs + row * V;
   const int tid = static_cast<int>(threadIdx.x);
-  if (tid == 0) {
-    shared_choice = -1;
-  }
-  const int64_t chunk = (V + kRowThreads - 1) / kRowThreads;
-  const int64_t begin = static_cast<int64_t>(tid) * chunk;
-  const int64_t end = begin + chunk < V ? begin + chunk : V;
   float local = 0.0f;
-  for (int64_t d = begin; d < end; ++d) {
-    local += LoadF(pr, d);
-  }
-  const float inclusive = BlockInclusiveScan(local, scan);
-  const float prefix = inclusive - local;
-  __syncthreads();
-  const float total = scan[kRowThreads - 1];
+  RowScan(pr, V, IsAligned16Dev(pr), [&](int64_t, float v) { local += v; });
+  const float total = BlockSum(local, warp_s);
   float u = uniforms[row];
   u = fminf(fmaxf(u, 0.0f), 1.0f);
-  const float target = u * total;
   int chosen = -1;
   if (total > 0.0f) {
-    float acc = prefix;
-    for (int64_t d = begin; d < end; ++d) {
-      acc += LoadF(pr, d);
-      if (acc > target) {
-        chosen = static_cast<int>(d);
-        break;
-      }
+    float target = u * total;
+    chosen = BlockFindCrossing(0, V, target, warp_s, &shared_choice,
+                               [&](int64_t d) { return LoadF(pr, d); });
+  }
+  if (chosen < 0) {
+    // Fallback: target at/above total, or all-zero row -> last positive index.
+    chosen = BlockLastPositive(0, V, warp_i, [&](int64_t d) { return LoadF(pr, d); });
+    if (chosen < 0) {
+      chosen = 0;
     }
   }
-  if (chosen >= 0) {
-    shared_choice = chosen;
-  }
-  __syncthreads();
-  if (shared_choice >= 0) {
-    if (tid == 0) {
-      out[row] = shared_choice;
-    }
-    return;
-  }
-  // Fallback: target at/above total, or all-zero row -> last positive index.
-  int last_pos = 0;
-  for (int64_t d = begin; d < end; ++d) {
-    if (LoadF(pr, d) > 0.0f) {
-      last_pos = static_cast<int>(d);
-    }
-  }
-  scan[tid] = static_cast<float>(last_pos);
-  __syncthreads();
   if (tid == 0) {
-    int best = 0;
-    for (int t = 0; t < kRowThreads; ++t) {
-      best = max(best, static_cast<int>(scan[t]));
-    }
-    out[row] = best;
+    out[row] = chosen;
   }
 }
 
@@ -1658,7 +1722,6 @@ __global__ void SamplingFromLogitsKernel(const T* __restrict__ logits,
   __shared__ float warp_s[kRowWarps];
   __shared__ float warp_v[kRowWarps];
   __shared__ int warp_i[kRowWarps];
-  __shared__ float scan[kRowThreads];
   __shared__ int shared_choice;
   const int64_t row = blockIdx.x;
   if (row >= rows) {
@@ -1666,19 +1729,16 @@ __global__ void SamplingFromLogitsKernel(const T* __restrict__ logits,
   }
   const T* lr = logits + row * V;
   const int tid = static_cast<int>(threadIdx.x);
-  if (tid == 0) {
-    shared_choice = -1;
-  }
+  const bool aligned = IsAligned16Dev(lr);
   if (temperature <= 0.0) {
     float bv = -std::numeric_limits<float>::infinity();
     int bi = std::numeric_limits<int>::max();
-    for (int64_t d = tid; d < V; d += blockDim.x) {
-      const float v = LoadF(lr, d);
+    RowScan(lr, V, aligned, [&](int64_t d, float v) {
       if (BetterPair(v, static_cast<int>(d), bv, bi)) {
         bv = v;
         bi = static_cast<int>(d);
       }
-    }
+    });
     BlockArgMax(bv, bi, warp_v, warp_i);
     if (tid == 0) {
       out[row] = bi == std::numeric_limits<int>::max() ? 0 : bi;
@@ -1686,60 +1746,260 @@ __global__ void SamplingFromLogitsKernel(const T* __restrict__ logits,
     return;
   }
   const float inv_t = static_cast<float>(1.0 / temperature);
-  float mx = -std::numeric_limits<float>::infinity();
-  for (int64_t d = tid; d < V; d += blockDim.x) {
-    mx = fmaxf(mx, LoadF(lr, d));
-  }
-  mx = BlockMax(mx, warp_s);
-  const int64_t chunk = (V + kRowThreads - 1) / kRowThreads;
-  const int64_t begin = static_cast<int64_t>(tid) * chunk;
-  const int64_t end = begin + chunk < V ? begin + chunk : V;
-  float local = 0.0f;
-  for (int64_t d = begin; d < end; ++d) {
-    local += expf((LoadF(lr, d) - mx) * inv_t);
-  }
-  const float inclusive = BlockInclusiveScan(local, scan);
-  const float prefix = inclusive - local;
-  __syncthreads();
-  const float total = scan[kRowThreads - 1];
+  float mx_local = -std::numeric_limits<float>::infinity();
+  RowScan(lr, V, aligned, [&](int64_t, float v) { mx_local = fmaxf(mx_local, v); });
+  const float mx = BlockMax(mx_local, warp_s);
+  float sum_local = 0.0f;
+  RowScan(lr, V, aligned, [&](int64_t, float v) { sum_local += expf((v - mx) * inv_t); });
+  const float total = BlockSum(sum_local, warp_s);
   float u = uniforms[row];
   u = fminf(fmaxf(u, 0.0f), 1.0f);
-  const float target = u * total;
   int chosen = -1;
   if (total > 0.0f) {
-    float acc = prefix;
-    for (int64_t d = begin; d < end; ++d) {
-      acc += expf((LoadF(lr, d) - mx) * inv_t);
-      if (acc > target) {
-        chosen = static_cast<int>(d);
+    float target = u * total;
+    chosen = BlockFindCrossing(0, V, target, warp_s, &shared_choice,
+                               [&](int64_t d) { return expf((LoadF(lr, d) - mx) * inv_t); });
+  }
+  if (chosen < 0) {
+    chosen = BlockLastPositive(0, V, warp_i,
+                               [&](int64_t d) { return expf((LoadF(lr, d) - mx) * inv_t); });
+    if (chosen < 0) {
+      chosen = 0;
+    }
+  }
+  if (tid == 0) {
+    out[row] = chosen;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Split-V sampling for large vocabularies: the partial kernel reads each chunk
+// once in parallel, the finalize kernel (one block per row) combines the chunk
+// sums to locate the crossing chunk and scans only that chunk in index order.
+// ---------------------------------------------------------------------------
+template <typename T>
+__global__ void SamplingProbsPartialKernel(const T* __restrict__ probs,
+                                           float* __restrict__ partial_sum, int64_t rows,
+                                           int64_t V, int64_t chunks, int64_t chunk) {
+  __shared__ float warp_s[kRowWarps];
+  const int64_t block = static_cast<int64_t>(blockIdx.x);
+  const int64_t row = block / chunks;
+  const int64_t c = block - row * chunks;
+  if (row >= rows || c >= chunks) {
+    return;
+  }
+  const T* xr = probs + row * V;
+  const int64_t start = c * chunk;
+  const int64_t end = start + chunk < V ? start + chunk : V;
+  float sum = 0.0f;
+  RowScan(xr + start, end - start, IsAligned16Dev(xr + start),
+          [&](int64_t, float v) { sum += v; });
+  sum = BlockSum(sum, warp_s);
+  if (threadIdx.x == 0) {
+    partial_sum[row * chunks + c] = sum;
+  }
+}
+
+template <typename T>
+__global__ void SamplingProbsFinalizeKernel(const T* __restrict__ probs,
+                                            const float* __restrict__ uniforms,
+                                            const float* __restrict__ partial_sum,
+                                            int32_t* __restrict__ out, int64_t rows, int64_t V,
+                                            int64_t chunks, int64_t chunk) {
+  __shared__ float warp_s[kRowWarps];
+  __shared__ int warp_i[kRowWarps];
+  __shared__ int shared_choice;
+  __shared__ int s_chunk;
+  __shared__ float s_target;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const T* xr = probs + row * V;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) {
+    const float* ps = partial_sum + row * chunks;
+    float total = 0.0f;
+    for (int64_t c = 0; c < chunks; ++c) {
+      total += ps[c];
+    }
+    int start_c = -1;
+    float rem = 0.0f;
+    if (total > 0.0f) {
+      float u = fminf(fmaxf(uniforms[row], 0.0f), 1.0f);
+      const float target = u * total;
+      float prefix = 0.0f;
+      for (int64_t c = 0; c < chunks; ++c) {
+        if (prefix + ps[c] > target) {
+          start_c = static_cast<int>(c);
+          rem = target - prefix;
+          break;
+        }
+        prefix += ps[c];
+      }
+    }
+    s_chunk = start_c;
+    s_target = rem;
+  }
+  __syncthreads();
+  const int start_c = s_chunk;
+  int chosen = -1;
+  if (start_c >= 0) {
+    float target = s_target;
+    for (int64_t c = start_c; c < chunks; ++c) {
+      const int64_t start = c * chunk;
+      const int64_t end = start + chunk < V ? start + chunk : V;
+      chosen = BlockFindCrossing(start, end, target, warp_s, &shared_choice,
+                                 [&](int64_t d) { return LoadF(xr, d); });
+      if (chosen >= 0) {
         break;
       }
     }
   }
-  if (chosen >= 0) {
-    shared_choice = chosen;
-  }
-  __syncthreads();
-  if (shared_choice >= 0) {
-    if (tid == 0) {
-      out[row] = shared_choice;
+  if (chosen < 0) {
+    chosen = BlockLastPositive(0, V, warp_i, [&](int64_t d) { return LoadF(xr, d); });
+    if (chosen < 0) {
+      chosen = 0;
     }
+  }
+  if (tid == 0) {
+    out[row] = chosen;
+  }
+}
+
+template <typename T, int kIters>
+__global__ void SamplingLogitsPartialKernel(const T* __restrict__ logits,
+                                            float* __restrict__ partial_max,
+                                            float* __restrict__ partial_sum, int64_t rows,
+                                            int64_t V, int64_t chunks, int64_t chunk,
+                                            float inv_t) {
+  __shared__ float warp_s[kRowWarps];
+  const int64_t block = static_cast<int64_t>(blockIdx.x);
+  const int64_t row = block / chunks;
+  const int64_t c = block - row * chunks;
+  if (row >= rows || c >= chunks) {
     return;
   }
-  int last_pos = 0;
-  for (int64_t d = begin; d < end; ++d) {
-    if (expf((LoadF(lr, d) - mx) * inv_t) > 0.0f) {
-      last_pos = static_cast<int>(d);
+  const T* xr = logits + row * V;
+  const int64_t start = c * chunk;
+  const int64_t end = start + chunk < V ? start + chunk : V;
+  const int tid = static_cast<int>(threadIdx.x);
+  float vals[kIters];
+  float mx = -std::numeric_limits<float>::infinity();
+#pragma unroll
+  for (int it = 0; it < kIters; ++it) {
+    const int64_t d = start + tid + static_cast<int64_t>(it) * kRowThreads;
+    if (d < end) {
+      const float v = LoadF(xr, d);
+      vals[it] = v;
+      mx = fmaxf(mx, v);
+    } else {
+      vals[it] = -std::numeric_limits<float>::infinity();
     }
   }
-  scan[tid] = static_cast<float>(last_pos);
-  __syncthreads();
-  if (tid == 0) {
-    int best = 0;
-    for (int t = 0; t < kRowThreads; ++t) {
-      best = max(best, static_cast<int>(scan[t]));
+  mx = BlockMax(mx, warp_s);
+  float sum = 0.0f;
+#pragma unroll
+  for (int it = 0; it < kIters; ++it) {
+    const int64_t d = start + tid + static_cast<int64_t>(it) * kRowThreads;
+    if (d < end) {
+      sum += expf((vals[it] - mx) * inv_t);
     }
-    out[row] = best;
+  }
+  sum = BlockSum(sum, warp_s);
+  if (tid == 0) {
+    partial_max[row * chunks + c] = mx;
+    partial_sum[row * chunks + c] = sum;
+  }
+}
+
+template <typename T>
+__global__ void SamplingLogitsFinalizeKernel(const T* __restrict__ logits,
+                                             const float* __restrict__ uniforms,
+                                             const float* __restrict__ partial_max,
+                                             const float* __restrict__ partial_sum,
+                                             int32_t* __restrict__ out, int64_t rows, int64_t V,
+                                             int64_t chunks, int64_t chunk,
+                                             double temperature) {
+  __shared__ float warp_s[kRowWarps];
+  __shared__ int warp_i[kRowWarps];
+  __shared__ int shared_choice;
+  __shared__ float s_mx;
+  __shared__ int s_chunk;
+  __shared__ float s_target;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const T* lr = logits + row * V;
+  const int tid = static_cast<int>(threadIdx.x);
+  const float inv_t = static_cast<float>(1.0 / temperature);
+  if (tid == 0) {
+    const float* pm = partial_max + row * chunks;
+    const float* ps = partial_sum + row * chunks;
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int64_t c = 0; c < chunks; ++c) {
+      mx = fmaxf(mx, pm[c]);
+    }
+    float total = 0.0f;
+    for (int64_t c = 0; c < chunks; ++c) {
+      const float m = pm[c];
+      if (m == mx) {
+        total += ps[c];
+      } else if (m > -std::numeric_limits<float>::infinity()) {
+        total += ps[c] * expf((m - mx) * inv_t);
+      }
+    }
+    int start_c = -1;
+    float rem = 0.0f;
+    if (total > 0.0f) {
+      float u = fminf(fmaxf(uniforms[row], 0.0f), 1.0f);
+      const float target = u * total;
+      float prefix = 0.0f;
+      for (int64_t c = 0; c < chunks; ++c) {
+        const float m = pm[c];
+        float w = 0.0f;
+        if (m == mx) {
+          w = ps[c];
+        } else if (m > -std::numeric_limits<float>::infinity()) {
+          w = ps[c] * expf((m - mx) * inv_t);
+        }
+        if (prefix + w > target) {
+          start_c = static_cast<int>(c);
+          rem = target - prefix;
+          break;
+        }
+        prefix += w;
+      }
+    }
+    s_mx = mx;
+    s_chunk = start_c;
+    s_target = rem;
+  }
+  __syncthreads();
+  const float mx = s_mx;
+  auto weight = [&](int64_t d) { return expf((LoadF(lr, d) - mx) * inv_t); };
+  const int start_c = s_chunk;
+  int chosen = -1;
+  if (start_c >= 0) {
+    float target = s_target;
+    for (int64_t c = start_c; c < chunks; ++c) {
+      const int64_t start = c * chunk;
+      const int64_t end = start + chunk < V ? start + chunk : V;
+      chosen = BlockFindCrossing(start, end, target, warp_s, &shared_choice, weight);
+      if (chosen >= 0) {
+        break;
+      }
+    }
+  }
+  if (chosen < 0) {
+    chosen = BlockLastPositive(0, V, warp_i, weight);
+    if (chosen < 0) {
+      chosen = 0;
+    }
+  }
+  if (tid == 0) {
+    out[row] = chosen;
   }
 }
 
@@ -2615,11 +2875,27 @@ torch::Tensor SamplingFromProbs(const torch::Tensor& probs, const torch::Tensor&
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, probs.scalar_type(), "sampling_from_probs_cuda", [&] {
-          SamplingFromProbsKernel<scalar_t>
-              <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
-                  probs.data_ptr<scalar_t>(), uniform_samples.data_ptr<float>(),
-                  out.data_ptr<int32_t>(), rows, V);
-          TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          const auto* pp = probs.data_ptr<scalar_t>();
+          const auto* up = uniform_samples.data_ptr<float>();
+          auto* op = out.data_ptr<int32_t>();
+          if (V >= kSoftmaxSplitMinV) {
+            const int64_t chunk = (rows <= 16) ? kSoftmaxChunkSmall : kSoftmaxChunkLarge;
+            const int64_t chunks = (V + chunk - 1) / chunk;
+            auto partial_sum = torch::empty({rows * chunks}, probs.options().dtype(at::kFloat));
+            SamplingProbsPartialKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows * chunks), kRowThreads, 0, stream>>>(
+                    pp, partial_sum.data_ptr<float>(), rows, V, chunks, chunk);
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+            SamplingProbsFinalizeKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+                    pp, up, partial_sum.data_ptr<float>(), op, rows, V, chunks, chunk);
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          } else {
+            SamplingFromProbsKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(pp, up, op, rows,
+                                                                            V);
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          }
         });
   }
   return out;
@@ -2647,11 +2923,39 @@ torch::Tensor SamplingFromLogits(const torch::Tensor& logits, const torch::Tenso
     auto stream = at::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, logits.scalar_type(), "sampling_from_logits_cuda", [&] {
-          SamplingFromLogitsKernel<scalar_t>
-              <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
-                  logits.data_ptr<scalar_t>(), uniform_samples.data_ptr<float>(),
-                  out.data_ptr<int32_t>(), rows, V, temperature);
-          TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          const auto* lp = logits.data_ptr<scalar_t>();
+          const auto* up = uniform_samples.data_ptr<float>();
+          auto* op = out.data_ptr<int32_t>();
+          if (V >= kSoftmaxSplitMinV && temperature > 0.0) {
+            const int64_t chunk = (rows <= 16) ? kSoftmaxChunkSmall : kSoftmaxChunkLarge;
+            const int64_t chunks = (V + chunk - 1) / chunk;
+            auto partial_max = torch::empty({rows * chunks}, logits.options().dtype(at::kFloat));
+            auto partial_sum = torch::empty({rows * chunks}, logits.options().dtype(at::kFloat));
+            const unsigned int blocks = static_cast<unsigned int>(rows * chunks);
+            const float inv_t = static_cast<float>(1.0 / temperature);
+            if (chunk == kSoftmaxChunkSmall) {
+              SamplingLogitsPartialKernel<scalar_t, kSoftmaxChunkSmall / kRowThreads>
+                  <<<blocks, kRowThreads, 0, stream>>>(lp, partial_max.data_ptr<float>(),
+                                                       partial_sum.data_ptr<float>(), rows, V,
+                                                       chunks, chunk, inv_t);
+            } else {
+              SamplingLogitsPartialKernel<scalar_t, kSoftmaxChunkLarge / kRowThreads>
+                  <<<blocks, kRowThreads, 0, stream>>>(lp, partial_max.data_ptr<float>(),
+                                                       partial_sum.data_ptr<float>(), rows, V,
+                                                       chunks, chunk, inv_t);
+            }
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+            SamplingLogitsFinalizeKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+                    lp, up, partial_max.data_ptr<float>(), partial_sum.data_ptr<float>(), op,
+                    rows, V, chunks, chunk, temperature);
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          } else {
+            SamplingFromLogitsKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(lp, up, op, rows,
+                                                                            V, temperature);
+            TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+          }
         });
   }
   return out;
