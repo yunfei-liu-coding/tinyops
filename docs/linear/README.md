@@ -21,13 +21,14 @@
 
 - **校验**：`x.dim() >= 1`、`weight.dim() == 2`、`weight.size(1) == x.size(-1)`、dtype ∈ {f32, f16, bf16} 且 `x / weight / bias` 一致、同设备、全部 contiguous；`bias` 若给出须为 `(N,)`；`M == 0` 或 `N == 0` 直接返回空张量；`K == 0` 输出为零（+ bias 广播）。
 - **CUDA 分派**（按 `M` 与 dtype 选择路径；`bias` 一律在 fp32 下相加、仅一次输出舍入）：
-  1. **Tiny-M GEMV kernel**（`float16/bfloat16: M <= 4`，`float32: M <= 8`，要求 `K % kVec == 0` 且 `x / weight` 16 字节对齐）：每个 warp 负责一个输出特征行 `n`，用 128-bit 向量加载流式读取 weight 行（只读一次），`x` 行直接从 global/L1 读取（数据量小、跨 warp 复用命中缓存），无共享内存与 barrier；warp 内归约后在 fp32 加 bias 并写出。
-  2. **小 M split-K CUTLASS**（`float16/bfloat16: 5 <= M <= 64`，`float32: 9 <= M <= 128`）：`cutlass::gemm::device::GemmSplitKParallel`，沿 K 维切分以提升 block 数量与占用率（每个 block 只读自己那段 K 切片，weight 总量仍只读一次），GEMM kernel 将 fp32 部分和写入 workspace，再由 reduction kernel 汇总并在 fp32 下加 bias（`beta = 1`，输出预先填充 bias 广播值）后一次舍入写出。`split_k` 按目标 block 数（约 256）计算并限制在 `[1, 8]` 且不超过 K 方向的迭代数；`split_k == 1` 时退回普通 `device::Gemm`。
-  3. **中/大 M Tensor Core**（`float16/bfloat16: M > 64`）：`OpClassTensorOp` + `Sm80`，`MmaShape 16x8x16`，fp32 累加，`LinearCombination<Element, 8, float, float>`；`65 <= M <= 128` 用 `32x128x32`（warp `32x64x32`）tile 保证 block 数；`M > 128` 默认用 `128x128x32`（warp `64x64x32`）tile（3 stages），若 128×128 tile 的 CTA 数不足（`large_blocks * 2 < sm_count`，如 patch_embed `M=256, N=1152` 仅 18 CTA）则回退到 `32x128x32` 以暴露更多并行度（SM 数首次调用时缓存）。要求 `K % 8 == 0`、`N % 8 == 0` 且 `x / weight / y` 16 字节对齐。
-  4. **fp32 中大 M**（`M > 128`）：`OpClassSimt` + `Sm80`，`128x128x8`（warp `32x64x8`，2 stages，标量访问），CTA 数不足（`large_blocks * 2 < sm_count`）时回退到 `64x64x8`；`M <= 128` 的奇数/非对齐回退用 `64x64x8`（warp `32x32x8`）。
-  5. **回退**：奇数/非对齐 shape（16-bit 不满足对齐或 `K % 8 != 0`）、`K == 0` 或缺少 CUTLASS 时使用 fp32 累加的 naive CUDA kernel（bias 直接参与 fp32 累加）。
-- **bias 精度**：CUTLASS 路径先以向量化 kernel 将输出预填充为 bias 广播值，GEMM/reduction 以 `beta = 1` 在 fp32 下完成 `accum + bias` 后一次舍入，避免低精度二次舍入。
-- 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步；split-K 的 workspace 通过 PyTorch CUDA caching allocator 申请，兼容 CUDA Graph。
+  1. **Tiny-M GEMV kernel**（`float32: M <= 4`，`float16/bfloat16: M <= 2`，要求 `K % kVec == 0` 且 `x / weight` 16 字节对齐）：每个 warp 负责一个输出特征行 `n`，用 128-bit 向量加载流式读取 weight 行（只读一次），`x` 行直接从 global/L1 读取（数据量小、跨 warp 复用命中缓存），无共享内存与 barrier；warp 内归约后在 fp32 加 bias 并写出。
+  2. **小 M fp32 SIMT tile kernel**（`5 <= M <= 128`，要求 `K % 4 == 0` 且 `x / weight` 16 字节对齐）：手写 `LinearSmallMF32Kernel<BM, BN>`（`M <= 16` 用 `16x32`、`M <= 32` 用 `32x64`、`M > 32` 用 `64x64` 且 `grid.y = ceil(M/64)`，均 128 线程）。`BK = 32`，4 级 `cp.async` 环形流水线（3 个 K tile 在途，谓词为假时零填充，不占用寄存器预取空间）；共享内存按行步长 36 float（16B 对齐且 `float4` 读无 bank conflict）填充，`M <= 16` 用 `BN = 32` 使 block 数翻倍以调用全部 SM 流式读 weight；线程寄存器分块为 `2x2 / 4x4 / 4x8`（`BM = 64` 的 4x8 分块把共享内存读/FMA 比降到 1.5B/FMA）。bias 直接在 epilogue 以 fp32 相加、单次写出。
+  3. **小 M f16/bf16 Tensor Core tile kernel**（`3 <= M <= 64`，要求 `K % 8 == 0`、`N % 2 == 0` 且 16 字节对齐）：手写 `LinearSmallMTCKernel<T, BM, BN>`（`M <= 16` 用 `16x32`/128 线程、`M <= 32` 用 `32x64`/128 线程、`M > 32` 用 `64x64`/256 线程）。`BK = 64`（4 个 k16 step），4 级 `cp.async` 环形流水线 + 行步长 36 字的 padded smem，`ldmatrix.x4/x2` + `mma.sync.m16n8k16`（fp32 累加），每个 warp 负责 16 行与若干 8 列 fragment；epilogue 向量化 `StoreOut2` 一次舍入输出，bias 在 fp32 加入。
+  4. **中/大 M Tensor Core**（`float16/bfloat16: M > 64`）：`OpClassTensorOp` + `Sm80`，`MmaShape 16x8x16`，fp32 累加，`LinearCombination<Element, 8, float, float>`；`M <= 128` 用 `32x128x32`（warp `32x64x32`）tile 保证 block 数；`M > 128` 默认用 `128x128x32`（warp `64x64x32`）tile（3 stages），若 128×128 tile 的 CTA 数不足（`large_blocks * 2 < sm_count`，如 patch_embed `M=256, N=1152` 仅 18 CTA）则回退到 `32x128x32` 以暴露更多并行度（SM 数首次调用时缓存）。要求 `K % 8 == 0`、`N % 8 == 0` 且 `x / weight / y` 16 字节对齐。
+  5. **fp32 中大 M**（`M > 128`）：`OpClassSimt` + `Sm80`，`128x128x8`（warp `32x64x8`，2 stages，标量访问），CTA 数不足（`large_blocks * 2 < sm_count`）时回退到 `64x64x8`；`M <= 128` 但被 SIMT tile 拒绝（`K % 4 != 0` 或非对齐）时回退到 split-K `64x64x8`（`split_k` 按目标约 256 个 block 取 `<= 8`，reduction 以 `beta = 1` 合并并在 fp32 下加 bias 后一次舍入）。
+  6. **回退**：奇数/非对齐 shape（16-bit 不满足对齐或 `K % 8 != 0`）、`K == 0` 或缺少 CUTLASS 时使用 fp32 累加的 naive CUDA kernel（bias 直接参与 fp32 累加）。
+- **bias 精度**：新 kernel 在 epilogue 中以 fp32 直接加 bias 并单次舍入（无需预填充输出）；CUTLASS 路径仍先以向量化 kernel 将输出预填充为 bias 广播值，GEMM/reduction 以 `beta = 1` 在 fp32 下完成 `accum + bias` 后一次舍入，避免低精度二次舍入。
+- 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步；`> 48 KiB` 的共享内存 kernel 通过 `cudaFuncSetAttribute` 提升动态 smem 上限；split-K 的 workspace 通过 PyTorch CUDA caching allocator 申请，兼容 CUDA Graph。
 - **CPU 路径**：三重循环 fp32 累加（含 bias），最后一次舍入。
 
 ## 测试
@@ -60,9 +61,9 @@ prefill 与 decode 分别由独立脚本测量：
 
 | dtype | M=128 | M=512 | M=2048 | M=4096 |
 |---|---:|---:|---:|---:|
-| float32 | 11.83 TFLOPS (34.1% roof, 0.76x) | 18.39 (53.0%, 0.90x) | 20.62 (59.4%, 0.99x) | 21.15 (60.9%, 1.10x) |
-| float16 | 47.34 (68.2%, 1.19x) | 59.88 (86.2%, 0.97x) | 70.01 (100.8%, 0.98x) | 71.64 (103.2%, 1.00x) |
-| bfloat16 | 50.41 (72.6%, 0.88x) | 59.83 (86.2%, 0.97x) | 70.05 (100.9%, 0.93x) | 71.95 (103.6%, 1.03x) |
+| float32 | 12.32 TFLOPS (35.5% roof, 0.80x) | 18.40 (53.0%, 0.90x) | 20.95 (60.3%, 1.01x) | 22.05 (63.5%, 1.09x) |
+| float16 | 47.99 (69.1%, 1.21x) | 60.00 (86.4%, 0.96x) | 70.27 (101.2%, 0.99x) | 70.55 (101.6%, 0.98x) |
+| bfloat16 | 50.05 (72.1%, 0.88x) | 60.05 (86.5%, 0.97x) | 70.29 (101.2%, 0.95x) | 70.90 (102.1%, 1.02x) |
 
 ### Decode（`M ∈ {1, 4, 8, 16, 32, 64}`）
 
@@ -72,14 +73,14 @@ prefill 与 decode 分别由独立脚本测量：
 
 | dtype | M=1 | M=4 | M=8 | M=16 | M=32 | M=64 |
 |---|---:|---:|---:|---:|---:|---:|
-| float32 | 0.083 ms (1.03x) | 0.086 (1.33x) | 0.103 (1.05x) | 0.246 (0.44x) | 0.187 (0.59x) | 0.301 (0.46x) |
-| float16 | 0.046 (1.04x) | 0.058 (0.88x) | 0.061 (0.83x) | 0.061 (0.83x) | 0.063 (0.81x) | 0.065 (0.78x) |
-| bfloat16 | 0.043 (1.08x) | 0.057 (0.88x) | 0.059 (0.85x) | 0.060 (0.84x) | 0.062 (0.82x) | 0.065 (0.79x) |
+| float32 | 0.083 ms (1.02x) | 0.086 (1.33x) | 0.099 (1.09x) | 0.101 (1.10x) | 0.114 (0.95x) | 0.176 (0.76x) |
+| float16 | 0.046 (1.03x) | 0.046 (1.08x) | 0.046 (1.08x) | 0.047 (1.06x) | 0.050 (1.02x) | 0.059 (0.87x) |
+| bfloat16 | 0.044 (1.07x) | 0.046 (1.07x) | 0.046 (1.08x) | 0.047 (1.07x) | 0.050 (1.02x) | 0.059 (0.87x) |
 
 结论：
 
-- prefill 大 M 下 f16/bf16 达 70–72 TFLOPS，相当于名义 Tensor Core 屋顶（69.42 TFLOPS）的 ~100%（实际 boost 时钟更高，略超 100%），与 cuBLAS 基本持平（0.93–1.03x）；fp32 大 M 达 20.6–21.2 TFLOPS（FP32 屋顶的 59–61%，0.99–1.10x）；`M = 128` 的 f16 快于 cuBLAS（1.19x），bf16 0.88x，fp32 0.76x。
-- decode 为权重流式读取的带宽受限场景（M=1 有效带宽 732–810 GB/s，约 80–89% HBM 屋顶，但算力仅 0.40–0.77 TFLOPS = 1.1–1.2% 屋顶）；随 M 增大算力升至 M=64 的 7.1–33.1 TFLOPS（21–48% 屋顶）。f16/bf16 的 M=1 略快于 cuBLAS（1.04–1.08x），M=4..64 为 0.78–0.88x（有效带宽 ~530–590 GB/s，cuBLAS ~660 GB/s）；fp32 的 M=1..8 为 1.03–1.33x，但 M=16..64 仅 0.44–0.59x（CUTLASS SIMT 为标量访存，cuBLAS 使用向量化 split-K）。后续可优化方向：fp32 中 M decode 的向量化 split-K / 自研 SIMT tile，以及把 bias 融合进 GEMM epilogue 省去预填充。
+- prefill 大 M 下 f16/bf16 达 70–71 TFLOPS，相当于名义 Tensor Core 屋顶（69.42 TFLOPS）的 ~102%（实际 boost 时钟更高，略超 100%），与 cuBLAS 基本持平（0.95–1.02x）；fp32 大 M 达 21.0–22.1 TFLOPS（FP32 屋顶的 60–64%，1.01–1.09x）；`M = 128` 走新的 fp32 SIMT tile（12.32 TFLOPS，0.80x，原 split-K 0.76x），f16 快于 cuBLAS（1.21x），bf16 0.88x。
+- decode 为权重流式读取的带宽受限场景（M=1 有效带宽 738–807 GB/s，约 81–88% HBM 屋顶，算力仅 0.40–0.77 TFLOPS = 1.1% 屋顶）；随 M 增大算力升至 M=64 的 12.2–36.5 TFLOPS（35–53% 屋顶）。新的 `cp.async` 4 级流水 tile kernel 让 f16/bf16 的 M=4..32 达到 688–733 GB/s（1.02–1.08x cuBLAS），fp32 的 M=8..16 达 1.09–1.10x；剩余差距在 fp32 M=32/64（0.95x / 0.76x，受 SIMT 共享内存带宽限制，4x8 分块已到 1.5B/FMA）与 f16/bf16 M=64（0.87x，56% TC 屋顶 + 64 个 CTA 仅覆盖 64/80 SM）。后续可优化方向：fp32 M=64 的宽松 split-K（如 5 路均分 320 CTA）/ 8x8 分块，以及 f16/bf16 M=64 的 BN=128 tile 或 2 blocks/SM 配置。
 
 ### 复现
 

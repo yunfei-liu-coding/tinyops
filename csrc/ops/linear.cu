@@ -21,6 +21,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <cuda_runtime.h>
 
+#include "tinyops/awq.h"
 #include "tinyops/common.h"
 #include "tinyops/ops.h"
 #include "tinyops/row_norm.h"
@@ -310,6 +311,379 @@ bool TryLaunchTinyM(const scalar_t* x, const scalar_t* w, const scalar_t* bias, 
 }
 
 // ---------------------------------------------------------------------------
+// cp.async helpers (sm_80+): 16-byte global -> shared copies with a predicate
+// that zero-fills the destination instead of reading memory.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void CpAsync16(void* smem, const void* gmem, bool pred) {
+  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  const int src_size = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr), "l"(gmem),
+               "r"(src_size));
+}
+
+__device__ __forceinline__ void CpAsyncCommit() {
+  asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void CpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+// ---------------------------------------------------------------------------
+// Small-M fp32 SIMT tile kernel (decode / small prefill)
+//
+// A block computes a BM x BN output tile from padded shared memory (row stride
+// 36 floats keeps the float4 bank groups conflict free) with per-thread
+// register tiling (kTM rows x kTN cols: 2x2 / 4x4 / 4x8 for BM = 16 / 32 / 64).
+// K tiles stream through a 4-stage cp.async ring (3 tiles in flight per block)
+// so global loads never block on registers and one barrier per K tile is
+// enough. Bias is added in fp32 in the epilogue (single rounding).
+// Requires: K % 4 == 0 and 16-byte aligned x / weight pointers.
+// ---------------------------------------------------------------------------
+template <int BM, int BN>
+__global__ void LinearSmallMF32Kernel(const float* __restrict__ x,
+                                      const float* __restrict__ w,
+                                      const float* __restrict__ bias, float* __restrict__ y,
+                                      int64_t M, int64_t N, int64_t K) {
+  constexpr int kBN = BN;
+  constexpr int kBK = 32;
+  constexpr int kThreads = 128;
+  constexpr int kStages = 4;
+  constexpr int kStride = kBK + 4;  // 36 floats per row (16B aligned)
+  constexpr int kTM = (BM == 16) ? 2 : 4;
+  constexpr int kMG = BM / kTM;         // 8 / 8 / 16 row groups
+  constexpr int kNG = kThreads / kMG;   // 16 / 16 / 8 column groups
+  constexpr int kTN = kBN / kNG;        // 2 / 4 / 8 columns per thread
+  constexpr int kAChunks = BM * (kBK / 4);
+  constexpr int kBChunks = kBN * (kBK / 4);
+  constexpr int kAIters = kAChunks / kThreads;
+  constexpr int kBIters = kBChunks / kThreads;
+
+  // Dynamic shared memory: kStages * (BM + BN) * kStride floats.
+  extern __shared__ __align__(16) uint32_t smem_raw[];
+  float* smem = reinterpret_cast<float*>(smem_raw);
+  float* sA = smem;                           // [kStages][BM][kStride]
+  float* sB = smem + kStages * BM * kStride;  // [kStages][kBN][kStride]
+
+  const int tid = threadIdx.x;
+  const int m_g = tid / kNG;
+  const int n_g = tid % kNG;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * BM;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kBN;
+
+  float acc[kTM][kTN];
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) {
+      acc[i][j] = 0.0f;
+    }
+  }
+
+  auto issue_tile = [&](int64_t k0, int stage) {
+    float* sa = &sA[stage * BM * kStride];
+    float* sb = &sB[stage * kBN * kStride];
+#pragma unroll
+    for (int it = 0; it < kAIters; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 3;
+      const int c4 = idx & 7;
+      const int64_t gm = m0 + r;
+      const int64_t gk = k0 + c4 * 4;
+      CpAsync16(&sa[r * kStride + c4 * 4], x + gm * K + gk, gm < M && gk < K);
+    }
+#pragma unroll
+    for (int it = 0; it < kBIters; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 3;
+      const int c4 = idx & 7;
+      const int64_t gn = n0 + r;
+      const int64_t gk = k0 + c4 * 4;
+      CpAsync16(&sb[r * kStride + c4 * 4], w + gn * K + gk, gn < N && gk < K);
+    }
+  };
+
+  auto compute_tile = [&](int stage) {
+    const float* sa = &sA[stage * BM * kStride];
+    const float* sb = &sB[stage * kBN * kStride];
+#pragma unroll
+    for (int ks = 0; ks < kBK; ks += 4) {
+      float4 av[kTM];
+#pragma unroll
+      for (int i = 0; i < kTM; ++i) {
+        av[i] = *reinterpret_cast<const float4*>(&sa[(m_g + i * kMG) * kStride + ks]);
+      }
+      float4 bv[kTN];
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        bv[j] = *reinterpret_cast<const float4*>(&sb[(n_g + j * kNG) * kStride + ks]);
+      }
+#pragma unroll
+      for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+        for (int j = 0; j < kTN; ++j) {
+          acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
+          acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
+          acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
+          acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+        }
+      }
+    }
+  };
+
+  const int64_t k_tiles = (K + kBK - 1) / kBK;
+  for (int s = 0; s < kStages - 1 && s < k_tiles; ++s) {
+    issue_tile(static_cast<int64_t>(s) * kBK, s);
+    CpAsyncCommit();
+  }
+  for (int64_t t = 0; t < k_tiles; ++t) {
+    const int stage = static_cast<int>(t % kStages);
+    const int64_t remaining = k_tiles - 1 - t;
+    if (remaining >= 2) {
+      CpAsyncWait<2>();
+    } else if (remaining == 1) {
+      CpAsyncWait<1>();
+    } else {
+      CpAsyncWait<0>();
+    }
+    __syncthreads();
+    compute_tile(stage);
+    if (t + kStages - 1 < k_tiles) {
+      issue_tile((t + kStages - 1) * kBK, static_cast<int>((t + kStages - 1) % kStages));
+      CpAsyncCommit();
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {
+    const int64_t r = m0 + m_g + i * kMG;
+    if (r >= M) {
+      continue;
+    }
+    float* yrow = y + r * N;
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) {
+      const int64_t c = n0 + n_g + j * kNG;
+      if (c < N) {
+        float v = acc[i][j];
+        if (bias != nullptr) {
+          v += bias[c];
+        }
+        yrow[c] = v;
+      }
+    }
+  }
+}
+
+template <int BM, int BN>
+void LaunchSmallMF32(const float* x, const float* w, const float* bias, float* y, int64_t M,
+                     int64_t N, int64_t K, cudaStream_t stream) {
+  constexpr int kSmemBytes = 4 * (BM + BN) * 36 * 4;
+  if constexpr (kSmemBytes > 48 * 1024) {
+    cudaFuncSetAttribute(LinearSmallMF32Kernel<BM, BN>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+  }
+  const dim3 grid(static_cast<unsigned int>(CeilDiv(N, BN)),
+                  static_cast<unsigned int>(CeilDiv(M, BM)));
+  LinearSmallMF32Kernel<BM, BN><<<grid, 128, kSmemBytes, stream>>>(x, w, bias, y, M, N, K);
+}
+
+bool TryLaunchSmallMF32(const float* x, const float* w, const float* bias, float* y, int64_t M,
+                        int64_t N, int64_t K, cudaStream_t stream) {
+  if (K <= 0 || K % 4 != 0 || !IsAligned16(x) || !IsAligned16(w)) {
+    return false;
+  }
+  if (M <= 16) {
+    // BN = 32 doubles the block count so every SM streams weights from HBM.
+    LaunchSmallMF32<16, 32>(x, w, bias, y, M, N, K, stream);
+  } else if (M <= 32) {
+    LaunchSmallMF32<32, 64>(x, w, bias, y, M, N, K, stream);
+  } else {
+    LaunchSmallMF32<64, 64>(x, w, bias, y, M, N, K, stream);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Small-M float16 / bfloat16 Tensor Core tile kernel (decode / small prefill)
+//
+// A block computes a BM x BN output tile (BM = 16/32/64, BN = 32 / 64 / 64)
+// with 4 warps (BM = 64: 8 warps); every warp owns 16 rows and kNTiles
+// 8-column fragments, running mma.sync.m16n8k16 (fp32 accumulate) fed by
+// ldmatrix from padded shared memory (row stride 36 words). K tiles stream
+// through a 4-stage cp.async ring (3 K tiles in flight per block). Bias is
+// added in fp32 in the epilogue (single rounding).
+// Requires: K % 8 == 0, N % 2 == 0 and 16-byte aligned x / weight / y pointers.
+// ---------------------------------------------------------------------------
+template <typename T, int BM, int BN>
+__global__ void LinearSmallMTCKernel(const T* __restrict__ x, const T* __restrict__ w,
+                                     const T* __restrict__ bias, int bias_code,
+                                     T* __restrict__ y, int64_t M, int64_t N, int64_t K) {
+  constexpr int kBN = BN;
+  constexpr int kBK = 64;  // 32 words = 4 k16 MMA steps
+  constexpr int kThreads = (BM == 64) ? 256 : 128;
+  constexpr int kWarps = kThreads / 32;
+  constexpr int kWarpsM = BM / 16;            // 1 / 2 / 4
+  constexpr int kWarpsN = kWarps / kWarpsM;   // 4 / 2 / 2
+  constexpr int kNTiles = kBN / kWarpsN / 8;  // BN=32: 1 / 2 / 2; BN=64: 2 / 4 / 4
+  constexpr int kStride = kBK / 2 + 4;        // 36 four-byte words per row
+  constexpr int kKSteps = kBK / 16;           // 4
+  constexpr int kChunks = kBK / 8;            // 8 uint4 chunks per row
+  constexpr int kStages = 4;
+  constexpr int kAChunks = BM * kChunks;
+  constexpr int kBChunks = kBN * kChunks;
+  constexpr int kAIters = kAChunks / kThreads;
+  constexpr int kBIters = kBChunks / kThreads;
+
+  // Dynamic shared memory: kStages * (BM + BN) * kStride words.
+  extern __shared__ __align__(16) uint32_t smem_raw[];
+  uint32_t* sA = smem_raw;                          // [kStages][BM][kStride]
+  uint32_t* sB = smem_raw + kStages * BM * kStride; // [kStages][kBN][kStride]
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tid_in_group = lane & 3;
+  const int warp_m = warp / kWarpsN;
+  const int warp_n = warp % kWarpsN;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * BM;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kBN;
+
+  float acc[kNTiles][4];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc[nt][i] = 0.0f;
+    }
+  }
+
+  const int row_a = warp_m * 16 + (lane & 15);
+  const int col_a = (lane >> 4) * 4;
+  const int row_b = warp_n * kNTiles * 8 + (lane & 7);
+  const int col_b = (lane & 8) ? 4 : 0;
+
+  auto issue_tile = [&](int64_t k0, int stage) {
+    uint32_t* sa = &sA[stage * BM * kStride];
+    uint32_t* sb = &sB[stage * kBN * kStride];
+#pragma unroll
+    for (int it = 0; it < kAIters; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 3;
+      const int c8 = idx & 7;
+      const int64_t gm = m0 + r;
+      const int64_t gk = k0 + c8 * 8;
+      CpAsync16(&sa[r * kStride + c8 * 4], x + gm * K + gk, gm < M && gk < K);
+    }
+#pragma unroll
+    for (int it = 0; it < kBIters; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 3;
+      const int c8 = idx & 7;
+      const int64_t gn = n0 + r;
+      const int64_t gk = k0 + c8 * 8;
+      CpAsync16(&sb[r * kStride + c8 * 4], w + gn * K + gk, gn < N && gk < K);
+    }
+  };
+  auto mma_tile = [&](int stage) {
+    uint32_t* sa = &sA[stage * BM * kStride];
+    uint32_t* sb = &sB[stage * kBN * kStride];
+#pragma unroll
+    for (int ks = 0; ks < kKSteps; ++ks) {
+      uint32_t a[4];
+      LdMatrixX4(a, &sa[row_a * kStride + ks * 8 + col_a]);
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        uint32_t b[2];
+        LdMatrixX2(b, &sb[(row_b + nt * 8) * kStride + ks * 8 + col_b]);
+        MmaF16<T>::Run(acc[nt], a, b);
+      }
+    }
+  };
+
+  const int64_t k_tiles = (K + kBK - 1) / kBK;
+  for (int s = 0; s < kStages - 1 && s < k_tiles; ++s) {
+    issue_tile(static_cast<int64_t>(s) * kBK, s);
+    CpAsyncCommit();
+  }
+  for (int64_t t = 0; t < k_tiles; ++t) {
+    const int stage = static_cast<int>(t % kStages);
+    const int64_t remaining = k_tiles - 1 - t;
+    if (remaining >= 2) {
+      CpAsyncWait<2>();
+    } else if (remaining == 1) {
+      CpAsyncWait<1>();
+    } else {
+      CpAsyncWait<0>();
+    }
+    __syncthreads();
+    mma_tile(stage);
+    if (t + kStages - 1 < k_tiles) {
+      issue_tile((t + kStages - 1) * kBK, static_cast<int>((t + kStages - 1) % kStages));
+      CpAsyncCommit();
+    }
+  }
+
+  const int64_t row_base = m0 + warp_m * 16;
+  const int64_t col_base = n0 + warp_n * kNTiles * 8;
+  const int64_t r0 = row_base + group_id;
+  const int64_t r1 = r0 + 8;
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+    if (col >= N) {
+      continue;
+    }
+    float b0 = 0.0f;
+    float b1 = 0.0f;
+    if (bias != nullptr) {
+      LoadBias2(bias, col, bias_code, &b0, &b1);
+    }
+    if (r0 < M) {
+      StoreOut2<T>(y + r0 * N + col, acc[nt][0] + b0, acc[nt][1] + b1);
+    }
+    if (r1 < M) {
+      StoreOut2<T>(y + r1 * N + col, acc[nt][2] + b0, acc[nt][3] + b1);
+    }
+  }
+}
+
+template <typename T, int BM, int BN>
+void LaunchSmallMTC(const T* x, const T* w, const T* bias, T* y, int64_t M, int64_t N,
+                    int64_t K, cudaStream_t stream) {
+  constexpr int kSmemBytes = 4 * (BM + BN) * 36 * 4;
+  constexpr int kThreads = (BM == 64) ? 256 : 128;
+  if constexpr (kSmemBytes > 48 * 1024) {
+    cudaFuncSetAttribute(LinearSmallMTCKernel<T, BM, BN>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+  }
+  const int bias_code = (bias == nullptr) ? 0 : (std::is_same_v<T, at::Half> ? 1 : 2);
+  const dim3 grid(static_cast<unsigned int>(CeilDiv(N, BN)),
+                  static_cast<unsigned int>(CeilDiv(M, BM)));
+  LinearSmallMTCKernel<T, BM, BN><<<grid, kThreads, kSmemBytes, stream>>>(x, w, bias, bias_code,
+                                                                          y, M, N, K);
+}
+
+template <typename T>
+bool TryLaunchSmallMTC(const T* x, const T* w, const T* bias, T* y, int64_t M, int64_t N,
+                       int64_t K, cudaStream_t stream) {
+  if (K <= 0 || K % 8 != 0 || (N & 1) != 0 || !IsAligned16(x) || !IsAligned16(w) ||
+      !IsAligned16(y)) {
+    return false;
+  }
+  if (M <= 16) {
+    // BN = 32 keeps 128 blocks in flight to use every SM for HBM streaming.
+    LaunchSmallMTC<T, 16, 32>(x, w, bias, y, M, N, K, stream);
+  } else if (M <= 32) {
+    LaunchSmallMTC<T, 32, 64>(x, w, bias, y, M, N, K, stream);
+  } else {
+    LaunchSmallMTC<T, 64, 64>(x, w, bias, y, M, N, K, stream);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // CUTLASS 2.x device::Gemm path
 // ---------------------------------------------------------------------------
 #if TINYOPS_HAS_CUTLASS
@@ -326,11 +700,6 @@ struct TensorOpGemm {
   using Epilogue = cutlass::epilogue::thread::LinearCombination<Element, 8, float, float>;
   using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
 
-  using Small = cutlass::gemm::device::Gemm<
-      Element, LayoutA, Element, LayoutB, Element, LayoutC, float,
-      cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-      cutlass::gemm::GemmShape<64, 64, 32>, cutlass::gemm::GemmShape<32, 64, 32>,
-      cutlass::gemm::GemmShape<16, 8, 16>, Epilogue, Swizzle, 3>;
   using Mid = cutlass::gemm::device::Gemm<
       Element, LayoutA, Element, LayoutB, Element, LayoutC, float,
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
@@ -360,18 +729,10 @@ using GemmF32Small = cutlass::gemm::device::Gemm<
     cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2>;
 
-// Split-K configs used for small M: the K dimension is partitioned across
-// threadblocks to raise occupancy while still reading the weight matrix once.
-template <typename Element>
-using SplitKSmall = cutlass::gemm::device::GemmSplitKParallel<
-    Element, cutlass::layout::RowMajor, Element, cutlass::layout::ColumnMajor, Element,
-    cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-    cutlass::gemm::GemmShape<64, 64, 32>, cutlass::gemm::GemmShape<32, 32, 32>,
-    cutlass::gemm::GemmShape<16, 8, 16>,
-    cutlass::epilogue::thread::LinearCombination<Element, 8, float, float>,
-    cutlass::epilogue::thread::Convert<float, 8, float, cutlass::FloatRoundStyle::round_to_nearest>,
-    cutlass::reduction::thread::ReduceAdd<float, float, 8>,
-    cutlass::gemm::threadblock::GemmSplitKHorizontalThreadblockSwizzle, 3>;
+// Split-K config for fp32 small M (only reached for shapes the vectorized
+// SIMT tile cannot take, e.g. K % 4 != 0 or misaligned pointers): the K
+// dimension is partitioned across threadblocks to raise occupancy while still
+// reading the weight matrix once.
 using SplitKF32Small = cutlass::gemm::device::GemmSplitKParallel<
     float, cutlass::layout::RowMajor, float, cutlass::layout::ColumnMajor, float,
     cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
@@ -454,11 +815,25 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
         sm_count = 1;
       }
     }
-    // Tiny-M decode path: dedicated vectorized GEMV-style kernel.
-    constexpr int kTinyM = std::is_same_v<scalar_t, float> ? 8 : 4;
+    // Tiny-M decode path: dedicated vectorized GEMV-style kernel. float uses it
+    // for M <= 4 (M = 5..8 is faster on the fp32 SIMT tile); float16 / bfloat16
+    // use it only for M <= 2 (the TC tile wins from M = 3 upwards).
+    constexpr int kTinyM = std::is_same_v<scalar_t, float> ? 4 : 2;
     bool done = false;
     if (K > 0 && M <= kTinyM) {
       done = TryLaunchTinyM<scalar_t>(x, w, bias, y, M, N, K, stream);
+    }
+    // Small-M tiled kernels (cp.async shared-memory pipeline + fused bias).
+    if (!done && K > 0) {
+      if constexpr (std::is_same_v<scalar_t, float>) {
+        if (M <= 128) {
+          done = TryLaunchSmallMF32(x, w, bias, y, M, N, K, stream);
+        }
+      } else {
+        if (M <= 64) {
+          done = TryLaunchSmallMTC<scalar_t>(x, w, bias, y, M, N, K, stream);
+        }
+      }
     }
 
     bool used_cutlass = false;
@@ -509,20 +884,9 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
           if (bias != nullptr) {
             LaunchFillBiasCuda<scalar_t>(y, bias, M * N, N, stream);
           }
-          if (M <= 64) {
-            const int64_t base_blocks = (N + 63) / 64;
-            int split_k = static_cast<int>((256 + base_blocks - 1) / base_blocks);
-            split_k = std::min(split_k, 8);
-            split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, K / 32));
-            if (split_k >= 2) {
-              used_cutlass = cutlass_impl::RunSplitKGemm<cutlass_impl::SplitKSmall<Element>>(
-                  a, b, d, M, N, K, beta, split_k, stream);
-            } else {
-              used_cutlass = cutlass_impl::RunGemm<
-                  typename cutlass_impl::TensorOpGemm<Element>::Small>(a, b, d, M, N, K, beta,
-                                                                     stream);
-            }
-          } else if (M <= 128) {
+          if (M <= 128) {
+            // M <= 64 is handled by the small-M TC tile above; only shapes it
+            // rejects (misaligned pointers / odd N) can land here.
             used_cutlass = cutlass_impl::RunGemm<
                 typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, d, M, N, K, beta,
                                                                   stream);
