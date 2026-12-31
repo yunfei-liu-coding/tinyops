@@ -50,7 +50,27 @@
 namespace tinyops {
 namespace {
 
-constexpr int kGemvMaxM = 4;
+constexpr int kGemvMaxM = 1;
+
+// ---------------------------------------------------------------------------
+// cp.async helpers (sm_80+): 16-byte global -> shared copies with a predicate
+// that zero-fills the destination instead of reading memory.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void CpAsync16(void* smem, const void* gmem, bool pred) {
+  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  const int src_size = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr), "l"(gmem),
+               "r"(src_size));
+}
+
+__device__ __forceinline__ void CpAsyncCommit() {
+  asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void CpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
 
 // ---------------------------------------------------------------------------
 // Output vector helper (4 contiguous elements)
@@ -181,6 +201,171 @@ __global__ void LinearW8A8GemvKernel(const int8_t* __restrict__ xq,
           }
           y[static_cast<int64_t>(m) * N + n1] = static_cast<out_t>(v1);
         }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CUDA: small-M int8 Tensor Core kernel (M <= 128, BM x 32 tile, 4 warps,
+// BK = 64 bytes, cp.async 16B ring of kStages stages, mma.m16n8k32 s32).
+// Requires K % 16 == 0, N even and 16B aligned x_q / w_q.
+// ---------------------------------------------------------------------------
+template <typename out_t, int BM, int BN>
+__global__ void LinearW8A8SmallMTCKernel(const int8_t* __restrict__ xq,
+                                         const float* __restrict__ xs,
+                                         const int8_t* __restrict__ wq,
+                                         const float* __restrict__ ws,
+                                         const void* __restrict__ bias, int bias_code,
+                                         out_t* __restrict__ y, int64_t M, int64_t N, int64_t K) {
+  constexpr int kBN = BN;
+  constexpr int kBK = (BM <= 32) ? 128 : 64;  // bytes per k-tile
+  constexpr int kThreads = 128;
+  constexpr int kWarps = 4;
+  constexpr int kWarpsM = (BM == 16) ? 1 : (BM == 32 ? 2 : 4);
+  constexpr int kWarpsN = kWarps / kWarpsM;
+  constexpr int kMTiles = (BM == 128) ? 2 : 1;
+  constexpr int kNTiles = kBN / kWarpsN / 8;
+  constexpr int kStride = kBK / 4 + 4;        // 16B-padded, bank-conflict-free
+  constexpr int kKSteps = kBK / 32;           // mma k-steps (32 int8 each)
+  constexpr int kChunks = kBK / 16;           // uint4 chunks per row
+  constexpr int kStages = (BM == 128) ? 3 : (BM == 32 ? 3 : 4);
+  constexpr int kAChunks = BM * kChunks;
+  constexpr int kBChunks = kBN * kChunks;
+  constexpr int kAllChunks = kAChunks + kBChunks;
+  constexpr int kChunkIters = (kAllChunks + kThreads - 1) / kThreads;
+  __shared__ __align__(16) uint32_t sA[kStages][BM * kStride];
+  __shared__ __align__(16) uint32_t sB[kStages][kBN * kStride];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tid_in_group = lane & 3;
+  const int warp_m = warp / kWarpsN;
+  const int warp_n = warp % kWarpsN;
+
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kBN;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * BM;
+
+  int32_t acc[kMTiles][kNTiles][4];
+#pragma unroll
+  for (int mt = 0; mt < kMTiles; ++mt) {
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        acc[mt][nt][i] = 0;
+      }
+    }
+  }
+
+  const int row_a = warp_m * kMTiles * 16 + (lane & 15);
+  const int col_a = (lane >> 4) * 4;
+  const int row_b = warp_n * kNTiles * 8 + (lane & 7);
+  const int col_b = (lane & 8) ? 4 : 0;
+
+  auto issue_tile = [&](int64_t k0, int stage) {
+    uint32_t* sa = &sA[stage][0];
+    uint32_t* sb = &sB[stage][0];
+#pragma unroll
+    for (int it = 0; it < kChunkIters; ++it) {
+      const int idx = tid + it * kThreads;
+      if (idx < kAllChunks) {
+        if (idx < kAChunks) {
+          const int r = idx / kChunks;
+          const int c = idx % kChunks;
+          const int64_t gm = m0 + r;
+          const int64_t gk = k0 + c * 16;
+          CpAsync16(&sa[r * kStride + c * 4], xq + gm * K + gk, gm < M && gk < K);
+        } else {
+          const int bi = idx - kAChunks;
+          const int r = bi / kChunks;
+          const int c = bi % kChunks;
+          const int64_t gn = n0 + r;
+          const int64_t gk = k0 + c * 16;
+          CpAsync16(&sb[r * kStride + c * 4], wq + gn * K + gk, gn < N && gk < K);
+        }
+      }
+    }
+  };
+  auto mma_tile = [&](int stage) {
+    const uint32_t* sa = &sA[stage][0];
+    const uint32_t* sb = &sB[stage][0];
+#pragma unroll
+    for (int ks = 0; ks < kKSteps; ++ks) {
+      uint32_t a[kMTiles][4];
+#pragma unroll
+      for (int mt = 0; mt < kMTiles; ++mt) {
+        LdMatrixX4(a[mt], &sa[(row_a + mt * 16) * kStride + ks * 8 + col_a]);
+      }
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        uint32_t b[2];
+        LdMatrixX2(b, &sb[(row_b + nt * 8) * kStride + ks * 8 + col_b]);
+#pragma unroll
+        for (int mt = 0; mt < kMTiles; ++mt) {
+          MmaInt8::Run(acc[mt][nt], a[mt], b);
+        }
+      }
+    }
+  };
+
+  const int64_t k_tiles = (K + kBK - 1) / kBK;
+  for (int s = 0; s < kStages - 1 && s < k_tiles; ++s) {
+    issue_tile(static_cast<int64_t>(s) * kBK, s);
+    CpAsyncCommit();
+  }
+  for (int64_t t = 0; t < k_tiles; ++t) {
+    const int stage = static_cast<int>(t % kStages);
+    const int64_t remaining = k_tiles - 1 - t;
+    if (remaining >= kStages - 2) {
+      CpAsyncWait<kStages - 2>();
+    } else if (remaining == 1) {
+      CpAsyncWait<1>();
+    } else {
+      CpAsyncWait<0>();
+    }
+    __syncthreads();
+    mma_tile(stage);
+    if (t + kStages - 1 < k_tiles) {
+      issue_tile((t + kStages - 1) * kBK, static_cast<int>((t + kStages - 1) % kStages));
+      CpAsyncCommit();
+    }
+  }
+
+  // ---- Epilogue: dequantize with per-token x_scale and per-channel w_scale,
+  // add bias in fp32, round once to out_t ----
+  const int64_t row_base = m0 + warp_m * kMTiles * 16;
+  const int64_t col_base = n0 + warp_n * kNTiles * 8;
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+    if (col >= N) {
+      continue;
+    }
+    float b0 = 0.0f;
+    float b1 = 0.0f;
+    if (bias != nullptr) {
+      LoadBias2(bias, col, bias_code, &b0, &b1);
+    }
+    const float ws0 = ws[col];
+    const float ws1 = ws[col + 1];
+#pragma unroll
+    for (int mt = 0; mt < kMTiles; ++mt) {
+      const int64_t r0 = row_base + mt * 16 + group_id;
+      const int64_t r1 = r0 + 8;
+      if (r0 < M) {
+        const float xscale = xs[r0];
+        StoreOut2<out_t>(y + r0 * N + col,
+                         static_cast<float>(acc[mt][nt][0]) * (xscale * ws0) + b0,
+                         static_cast<float>(acc[mt][nt][1]) * (xscale * ws1) + b1);
+      }
+      if (r1 < M) {
+        const float xscale = xs[r1];
+        StoreOut2<out_t>(y + r1 * N + col,
+                         static_cast<float>(acc[mt][nt][2]) * (xscale * ws0) + b0,
+                         static_cast<float>(acc[mt][nt][3]) * (xscale * ws1) + b1);
       }
     }
   }
@@ -555,17 +740,24 @@ bool TryLaunchGemvCuda(const int8_t* xq, const float* xs, const int8_t* wq, cons
     return false;
   }
   const unsigned int blocks = static_cast<unsigned int>(CeilDiv(N, 16));
-  if (M == 1) {
-    LinearW8A8GemvKernel<out_t, 1><<<blocks, kThreadsPerBlock, 0, stream>>>(
-        xq, xs, wq, ws, bias, bias_code, y, M, N, K);
-  } else if (M <= 2) {
-    LinearW8A8GemvKernel<out_t, 2><<<blocks, kThreadsPerBlock, 0, stream>>>(
-        xq, xs, wq, ws, bias, bias_code, y, M, N, K);
-  } else if (M <= 4) {
-    LinearW8A8GemvKernel<out_t, 4><<<blocks, kThreadsPerBlock, 0, stream>>>(
+  LinearW8A8GemvKernel<out_t, 1><<<blocks, kThreadsPerBlock, 0, stream>>>(
+      xq, xs, wq, ws, bias, bias_code, y, M, N, K);
+  return true;
+}
+
+template <typename out_t>
+bool TryLaunchSmallMTCuda(const int8_t* xq, const float* xs, const int8_t* wq, const float* ws,
+                          const void* bias, int bias_code, out_t* y, int64_t M, int64_t N,
+                          int64_t K, cudaStream_t stream) {
+  if (M <= 1 || M > 32 || K % 16 != 0 || (N & 1) != 0 || !IsAligned16(xq) || !IsAligned16(wq)) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>(CeilDiv(N, 64)), 1u);
+  if (M <= 16) {
+    LinearW8A8SmallMTCKernel<out_t, 16, 64><<<grid, 128, 0, stream>>>(
         xq, xs, wq, ws, bias, bias_code, y, M, N, K);
   } else {
-    LinearW8A8GemvKernel<out_t, 8><<<blocks, kThreadsPerBlock, 0, stream>>>(
+    LinearW8A8SmallMTCKernel<out_t, 32, 64><<<grid, 128, 0, stream>>>(
         xq, xs, wq, ws, bias, bias_code, y, M, N, K);
   }
   return true;
@@ -626,6 +818,9 @@ void LaunchLinearW8A8Cuda(const int8_t* xq, const float* xs, const int8_t* wq, c
     return;
   }
   if (TryLaunchGemvCuda<out_t>(xq, xs, wq, ws, bias, bias_code, y, M, N, K, stream)) {
+    return;
+  }
+  if (TryLaunchSmallMTCuda<out_t>(xq, xs, wq, ws, bias, bias_code, y, M, N, K, stream)) {
     return;
   }
 #if TINYOPS_HAS_CUTLASS

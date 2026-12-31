@@ -26,14 +26,15 @@ y[m, n]   = fp32(acc[m, n]) * (x_scale[m] * w_scale[n]) + bias[n]
 
 ## 设计思路
 
-### CUDA：三条路径（decode GEMV / CUTLASS 融合 epilogue / 朴素回退）
+### CUDA：四条路径（decode GEMV / 小 M int8 Tensor Core / CUTLASS 融合 epilogue / 朴素回退）
 
-- **小 M（decode，`M <= 4`）dp4a GEMV kernel**：每 warp 负责 2 个输出通道，lane 以 16B 向量读 `w_q` 与 `x_q`，`__dp4a` 做 int32 精确累加，warp 内 `__shfl_down_sync` 归约后由 lane 0 乘 `x_scale[m] * w_scale[n]`、加 bias 并写回。无共享内存、无 workspace、单 kernel；要求 `K % 16 == 0` 且 `x_q / w_q` 16B 对齐。`M = 1` 时权重 16.8 MB 只读一次，实测 ~0.025 ms（~680 GB/s，HBM 屋顶 ~75%）。
-- **中大 M：CUTLASS int8 Tensor Core + 自定义 epilogue visitor**：`cutlass::gemm::kernel::DefaultGemm<int8_t, RowMajor, 16, int8_t, ColumnMajor, 16, float, RowMajor, int32_t, OpClassTensorOp, Sm80, ...>`（`mma.sync.m16n8k32.s8`，`OpMultiplyAddSaturate`，int32 精确累加），epilogue 用 `EpilogueWithVisitorFromExistingEpilogue` 接入自定义 `W8A8EpilogueVisitor`：
+- **`M == 1` dp4a GEMV kernel**：每 warp 负责 2 个输出通道，lane 以 16B 向量读 `w_q` 与 `x_q`，`__dp4a` 做 int32 精确累加，warp 内 `__shfl_down_sync` 归约后由 lane 0 乘 `x_scale[m] * w_scale[n]`、加 bias 并写回。无共享内存、无 workspace、单 kernel；要求 `K % 16 == 0` 且 `x_q / w_q` 16B 对齐。`M = 1` 时权重 16.8 MB 只读一次，实测 ~0.025–0.027 ms（~625–680 GB/s，HBM 屋顶 ~70–75%）。
+- **小 M（`2 <= M <= 32`）手写 int8 Tensor Core kernel**（`LinearW8A8SmallMTCKernel<out_t, BM, BN>`）：`BM ∈ {16, 32}`、`BN = 64`、`BK = 128` int8 字节（smem 行 stride `kStride = 36` 字 = 144B，16B 对齐且 `ldmatrix` 8 行访问无 bank conflict），4 warps（`BM = 16` 时 4 warps 各负责 16 列，`BM = 32` 时 2×2 warp 网格），`cp.async` 16B 流水（`BM = 16` 4 级、`BM = 32` 3 级）喂 `ldmatrix.x4 / x2` + `mma.sync.m16n8k32.s8`（s32 精确累加）；epilogue 在寄存器里直接按 `x_scale[row] * w_scale[col] + bias[col]` 反量化并单次舍入写出。无 workspace、单 kernel；要求 `K % 16 == 0`、`N` 为偶数且 `x_q / w_q` 16B 对齐。相比 `M = 2..4` 走 dp4a GEMV、`M = 8..32` 走 CUTLASS Small，`M = 2..16` 降到 ~0.026 ms（~640–660 GB/s，占 HBM 屋顶 ~70%），`M = 32` 降到 ~0.030 ms（~580 GB/s，约 1.1x 提升）；`M = 1` 仍由 GEMV 负责（略快于 Tensor Core 路径）。
+- **中大 M（`M > 32`）：CUTLASS int8 Tensor Core + 自定义 epilogue visitor**：`cutlass::gemm::kernel::DefaultGemm<int8_t, RowMajor, 16, int8_t, ColumnMajor, 16, float, RowMajor, int32_t, OpClassTensorOp, Sm80, ...>`（`mma.sync.m16n8k32.s8`，`OpMultiplyAddSaturate`，int32 精确累加），epilogue 用 `EpilogueWithVisitorFromExistingEpilogue` 接入自定义 `W8A8EpilogueVisitor`：
   - visitor 按 `OutputTileIterator::thread_start() + ThreadMap::iteration_offset(frag_idx)` 得到每个 4 元素访问的 `(row, col)`，直接从 int32 累加器算出 `fp32(acc) * (x_scale[row] * w_scale[col]) + bias[col]`，单次舍入后用 `float4`（fp32）/ `uint2`（fp16/bf16，4 元素 8B）直接写回输出张量；
   - 不再分配 int32 中间张量，也不再启动独立的 `DequantBiasKernel`：每层 GEMM 从 2 kernel + 2 分配降为 1 kernel + 1 分配，且省去 `M×N×4` 字节的 int32 写回与重读。
 - **tile 选择**：默认 `Large = 128x128x64`（warp `64x64x64`，3 stages）；`M <= 128` 或 128×128 网格 CTA 数不足（`large_blocks * 2 < sm_count`）时用 `Small = 64x128x64`（warp `32x64x64`）提升并行度。
-- **对齐要求**：GEMV 要求 `K % 16 == 0`；CUTLASS 路径要求 `K % 16 == 0`、`N % 16 == 0` 且 `x_q / w_q` 16B 对齐（int8 的 128-bit 向量化对齐为 16 元素，epilogue 4 元素访问在 N 对齐下不越界）；否则回退到朴素 int32 累加 kernel（单 kernel 内融合累加 + 反量化 + bias）。
+- **对齐要求**：GEMV 要求 `K % 16 == 0`；SmallMC 要求 `K % 16 == 0`、`N` 为偶数且 `x_q / w_q` 16B 对齐；CUTLASS 路径要求 `K % 16 == 0`、`N % 16 == 0` 且 `x_q / w_q` 16B 对齐（int8 的 128-bit 向量化对齐为 16 元素，epilogue 4 元素访问在 N 对齐下不越界）；否则回退到朴素 int32 累加 kernel（单 kernel 内融合累加 + 反量化 + bias）。
 - `K == 0` 时直接输出 bias（无 bias 则全 0），不再对可能未初始化的 scale 做 `0 * NaN` 乘法。
 
 ### CPU 实现
@@ -44,7 +45,7 @@ y[m, n]   = fp32(acc[m, n]) * (x_scale[m] * w_scale[n]) + bias[n]
 
 [tests/test_linear_w8a8.py](../../tests/test_linear_w8a8.py) 覆盖（共 82 个用例）：
 
-- 11 种 `(M, N, K)` 形状（含 `M=1..4` GEMV 路径、CUTLASS 融合 epilogue 路径、奇数/非 16 对齐回退路径、`M=17` 等）× CPU / CUDA
+- 11 种 `(M, N, K)` 形状（含 `M=1` GEMV 路径、`M=2..32` 手写 int8 Tensor Core 路径、CUTLASS 融合 epilogue 路径、奇数/非 16 对齐回退路径、`M=17` 等）× CPU / CUDA
 - 输出 dtype（f32/f16/bf16）× bias（None / f32 / f16 / bf16）组合
 - 3-D `(B, S, K)` 输入与 1-D `(K,)` + 0-d scale 输入；`K=0` / `M=0` / `N=0`
 - 输入校验（dtype、维度、K 不匹配、scale/bias 形状与 dtype、out_dtype、contiguous、设备）
@@ -60,12 +61,12 @@ Benchmark 按 prefill / decode 拆分为两个脚本（与 `linear` 一致），
 
 | M | out=f32 ours / torch | out=f16 ours / torch | out=bf16 ours / torch |
 |---:|---|---|---|
-| 128 | 0.0389 ms (110.4 TOPS, 39.7% roof, 1.62x) / 0.0631 ms | 0.0365 ms (117.8 TOPS, 42.4%, 2.19x) / 0.0799 ms | 0.0371 ms (115.9 TOPS, 41.7%, 1.87x) / 0.0694 ms |
-| 512 | 0.0967 ms (177.7 TOPS, 64.0%, 2.26x) / 0.2185 ms | 0.0877 ms (196.0 TOPS, 70.6%, 2.61x) / 0.2286 ms | 0.0891 ms (192.8 TOPS, 69.4%, 2.58x) / 0.2300 ms |
-| 2048 | 0.3058 ms (224.7 TOPS, 80.9%, 2.33x) / 0.7133 ms | 0.2757 ms (249.3 TOPS, 89.8%, 2.73x) / 0.7533 ms | 0.2793 ms (246.0 TOPS, 88.6%, 2.68x) / 0.7485 ms |
-| 4096 | 0.5652 ms (243.1 TOPS, 87.6%, 2.28x) / 1.2882 ms | 0.5296 ms (259.5 TOPS, 93.4%, 2.62x) / 1.3883 ms | 0.5292 ms (259.7 TOPS, 93.5%, 2.77x) / 1.4668 ms |
+| 128 | 0.0389 ms (110.4 TOPS, 39.7% roof, 1.62x) / 0.0631 ms | 0.0377 ms (114.0 TOPS, 41.0%, 1.87x) / 0.0705 ms | 0.0379 ms (113.4 TOPS, 40.8%, 1.87x) / 0.0709 ms |
+| 512 | 0.0963 ms (178.5 TOPS, 64.3%, 2.27x) / 0.2183 ms | 0.0952 ms (180.4 TOPS, 65.0%, 2.50x) / 0.2380 ms | 0.0948 ms (181.2 TOPS, 65.2%, 2.51x) / 0.2378 ms |
+| 2048 | 0.3060 ms (224.6 TOPS, 80.9%, 2.33x) / 0.7139 ms | 0.3027 ms (227.0 TOPS, 81.7%, 2.58x) / 0.7807 ms | 0.3027 ms (227.0 TOPS, 81.7%, 2.58x) / 0.7813 ms |
+| 4096 | 0.5775 ms (238.0 TOPS, 85.7%, 2.31x) / 1.3318 ms | 0.5564 ms (247.0 TOPS, 88.9%, 2.60x) / 1.4457 ms | 0.5349 ms (256.9 TOPS, 92.5%, 2.71x) / 1.4486 ms |
 
-- 融合 epilogue 后大 M 下 f16/bf16 输出达到 246–260 TOPS（int8 屋顶的 ~89–94%，已超过单独 `torch._int_mm` 的 ~0.64 ms / 214 TOPS），比 `torch._int_mm` + 分离 dequant/bias 快 2.3–2.8x；`M = 128` 受网格并行度限制为 40–42% 屋顶。
+- 融合 epilogue 后大 M 下输出达到 238–257 TOPS（int8 屋顶的 ~86–93%），比 `torch._int_mm` + 分离 dequant/bias 快 2.3–2.7x；`M = 128` 走 CUTLASS `Small = 64x128x64`，受网格并行度限制为 40–41% 屋顶。benchmark 存在 ±5–10% 噪声。
 
 ### Decode（`M ∈ {1, 4, 8, 16, 32, 64}`）
 
@@ -73,12 +74,12 @@ Benchmark 按 prefill / decode 拆分为两个脚本（与 `linear` 一致），
 
 | M | out=f32 ours / torch | out=f16 ours / torch | out=bf16 ours / torch |
 |---:|---|---|---|
-| 1 | 0.0250 ms (673 GB/s, 1.3 TOPS, 9.16x) / 0.2290 ms | 0.0246 ms (683 GB/s, 9.02x) / 0.2224 ms | 0.0247 ms (682 GB/s, 9.08x) / 0.2240 ms |
-| 4 | 0.0346 ms (489 GB/s, 3.9 TOPS, 6.75x) / 0.2334 ms | 0.0332 ms (507 GB/s, 6.84x) / 0.2272 ms | 0.0334 ms (505 GB/s, 6.84x) / 0.2282 ms |
-| 8 | 0.0334 ms (508 GB/s, 8.0 TOPS, 7.76x) / 0.2594 ms | 0.0306 ms (552 GB/s, 8.06x) / 0.2466 ms | 0.0307 ms (550 GB/s, 8.09x) / 0.2486 ms |
-| 16 | 0.0345 ms (497 GB/s, 15.6 TOPS, 7.23x) / 0.2492 ms | 0.0312 ms (545 GB/s, 7.96x) / 0.2486 ms | 0.0313 ms (544 GB/s, 7.94x) / 0.2483 ms |
-| 32 | 0.0339 ms (515 GB/s, 31.6 TOPS, 1.56x) / 0.0529 ms | 0.0334 ms (515 GB/s, 2.64x) / 0.0881 ms | 0.0334 ms (515 GB/s, 1.72x) / 0.0575 ms |
-| 64 | 0.0356 ms (509 GB/s, 60.3 TOPS, 1.56x) / 0.0553 ms | 0.0345 ms (511 GB/s, 1.75x) / 0.0602 ms | 0.0346 ms (509 GB/s, 1.76x) / 0.0608 ms |
+| 1 | 0.0269 ms (625.5 GB/s, 8.52x) / 0.2291 ms | 0.0270 ms (623.6 GB/s, 8.61x) / 0.2323 ms | 0.0262 ms (642.9 GB/s, 8.52x) / 0.2230 ms |
+| 4 | 0.0261 ms (646.9 GB/s, 8.94x) / 0.2334 ms | 0.0261 ms (646.9 GB/s, 9.08x) / 0.2366 ms | 0.0256 ms (658.6 GB/s, 8.88x) / 0.2272 ms |
+| 8 | 0.0265 ms (641.2 GB/s, 9.79x) / 0.2591 ms | 0.0263 ms (642.5 GB/s, 9.46x) / 0.2490 ms | 0.0258 ms (656.5 GB/s, 9.61x) / 0.2474 ms |
+| 16 | 0.0270 ms (635.1 GB/s, 9.69x) / 0.2614 ms | 0.0262 ms (650.0 GB/s, 9.58x) / 0.2507 ms | 0.0261 ms (651.3 GB/s, 9.52x) / 0.2486 ms |
+| 32 | 0.0309 ms (564.8 GB/s, 1.85x) / 0.0571 ms | 0.0295 ms (582.3 GB/s, 3.01x) / 0.0889 ms | 0.0293 ms (587.4 GB/s, 1.93x) / 0.0566 ms |
+| 64 | 0.0376 ms (482.2 GB/s, 1.59x) / 0.0596 ms | 0.0347 ms (507.7 GB/s, 1.76x) / 0.0610 ms | 0.0345 ms (509.9 GB/s, 2.59x) / 0.0894 ms |
 
-- `M = 1` 走 dp4a GEMV：0.0247 ms、有效带宽 682 GB/s（HBM 屋顶 912 GB/s 的 ~75%），比 torch 基线快 9.1x；`M = 4..64` 走 CUTLASS 融合 epilogue 路径，0.031–0.035 ms（~490–550 GB/s），比 torch 快 1.6–8.1x。
-- 权重 16.8 MB / 912 GB/s ≈ 18 µs 为 `M = 1` 理论下限；`M = 8..64` 仍受 `Small = 64x128x64` tile 的 CTA 数与 K 方向串行限制，后续可用 split-K 逼近屋顶。
+- `M = 1` 走 dp4a GEMV，`M = 2..32` 走手写 int8 Tensor Core kernel（`BM=16/32, BN=64, BK=128`）：`M = 2..16` 均约 0.026 ms（~640–660 GB/s），`M = 32` 约 0.030 ms（~580 GB/s，A 矩阵重复读使总流量增至 ~24.8 MB）；`M = 64` 走 CUTLASS `Small = 64x128x64`，约 0.035 ms（~510 GB/s）。
+- 相比旧实现（`M = 4` GEMV 0.033–0.035 ms、`M = 8/16` CUTLASS Small 0.031–0.035 ms、`M = 32` 0.033 ms），`M = 4..32` 提速 10–30%；`M = 1` 与 `M = 64` 基本持平。权重 16.8 MB / 912 GB/s ≈ 18 µs 为 `M <= 16` 的理论下限。
