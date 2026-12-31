@@ -43,11 +43,11 @@ grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m
 
 ### CUDA：手写 int8 Tensor Core kernel（`mma.sync.m16n8k32`）+ 融合 AWQ 解包与分组反量化
 
-- **tile**：`BN = 64`、`BK = 32`、4 warps（128 线程）；`BM = block_m ∈ {16, 32, 64}`，`grid = (ceil(N / 64), num_blocks)`，每个 CUDA block 对应一个 `block_m × 64` 输出 tile 与 `expert_ids[blockIdx.y]` 指定的 expert（结构沿用 `linear_w4a8` 的 kernel 模板，权重/scale/零点按 expert 基址偏移）。
+- **tile**：`BK = 32`。`block_m == 64` 且 `K > 0 && K % 32 == 0` 走宽 tile kernel `GroupedGemmW4A8WideKernel<out_t, BN, Threads>`：`BN = 128`（8 warp/256 线程）或 `BN = 256`（16 warp/512 线程，当 `num_blocks * ceil(N/256) >= 64` 时），4 个 warp 沿 M 各负责 16 行、其余沿 N 切分，每 warp 8 个 `16x8` 累加块；每线程仍负责 1 个输出通道 × 16 行 k-half，sRaw 宽度按 `BN / 8` 扩展（每线程仍 2 个原始词预取）。`block_m ∈ {16, 32}` 或 K 非 32 倍数走 4-warp `BN=64` kernel；`grid = (ceil(N / BN), num_blocks)`，每个 CUDA block 对应一个 `block_m × BN` 输出 tile 与 `expert_ids[blockIdx.y]` 指定的 expert。
 - **decode GEMV（`block_m == 1`）**：当 `K % 16 == 0`、`K <= 48 KiB` 且 16B 对齐时，`LaunchGroupedGemmW4A8Cuda` 改走 `GroupedGemmW4A8GemvKernel`：`grid = (ceil(N / 64), M)`，每 block 处理一个 assignment 行 × 64 通道 tile（8 warps/256 线程）；warp 内 32 lane 映射为 4 个连续 k 行 × 8 个 AWQ word（每 8 lane 读 32B 连续字，4 个满载 32B sector），每 lane 维护其 AWQ word 内 8 个通道的 int32 累加器，内层按 4×16B 预取展开；每个量化组结束后在 4 个 k 行 lane 间 shuffle 归约并按 `w_scales[g,n] * x_scale` 累加到 fp32，块末经 shared memory 归约 8 个 warp 后加 bias 写回；无效 expert / `r >= num_rows` 直接写 0。
 - **无效 block 快速返回**：`e < 0 || e >= E || m0 >= num_rows` 时直接写 0（不加 bias）并返回；有效 block 中 `r >= num_rows` 的行在 epilogue 也写 0。`num_rows` 在 kernel 内读设备端标量，无 host 同步、兼容 CUDA Graph。
-- **int4 → int8 解包直写 shared memory**：每个 k-tile 128 线程把当前 expert 的 `64 × 32` AWQ int4 权重解包为 int8 `q - zp` 写入 smem（行步长 12 个 4 字节字 = 48 字节，16 字节对齐且 `ldmatrix` 无 bank conflict）。线程映射：`r = tid & 63` 固定输出通道 `n = n0 + r`，`kh = tid >> 6` 负责 16 字节半行；每线程批量加载 16 个 `qweight` 字，提取 nibble 减 `zp` 后按 4 个 int8 打包成一个 uint32 写出；`n >= N` 的通道写 0。
-- **A tile 加载**：`x_q` 每行 32 字节 = 8 个 uint32 字，按 4 字节对齐批量加载（`BM=64` 每线程 4 字、`BM=32` 2 字、`BM=16` 1 字），`gm >= M` 的行置 0。
+- **int4 → int8 解包直写 shared memory**：每个 k-tile 先把当前 expert 的 `32 × (BN/8)` AWQ int4 原始词协作加载到 `sRaw`（宽 tile 路径每线程预取下一 tile 的 2 个词到寄存器与解包/mma 重叠），再解包为 int8 `q - zp` 写入 smem（`sB` 行步长 12 个 4 字节字 = 48 字节，`ldmatrix` 无 bank conflict）。线程映射：`r = tid & (BN - 1)` 固定输出通道 `n = n0 + r`，`kh = tid / BN` 负责 16 字节半行；每线程提取 16 个 nibble 减 `zp` 后按 4 个 int8 打包成一个 uint32 写出；`n >= N` 的通道写 0。
+- **A tile 加载**：`x_q` 每行 32 字节 = 8 个 uint32 字，按 4 字节对齐批量加载（宽 tile 路径 `BN=128` 每线程 2 字、`BN=256` 每线程 1 字；`BN=64` 路径 `BM=64/32/16` 每线程 4/2/1 字），`gm >= limit` 的行置 0。
 - **`ldmatrix` + `mma`**：复用 `awq.h` 中的 `LdMatrixX4` / `LdMatrixX2` / `MmaInt8::Run`，累加到 `int32 iacc[kNTiles][4]`。
 - **每组 flush**：外层循环按组遍历（`g = 0..groups-1`），每组内 k-tile 累加 int32；组结束时对每个累加元素执行 `facc += float(iacc) * (w_scales[e, g, n] * x_scale[r or (r, g)])` 并清零 `iacc`。`x_scale` 为 per-token 时 `xs = x_scale[r]`，per-group 时 `xs = x_scale[r * groups + g]`；超 `num_rows` 的行取 0。
 - **Tensor Core 路径条件**：`block_m ∈ {16, 32, 64}`、`group_size % 32 == 0`（每个 k-tile 落在单个组内，且 `K = G * groups` 自动满足 32 字节对齐）且 `num_blocks <= 65535`；否则走 naive 回退。
@@ -80,15 +80,15 @@ grouped_gemm_w4a8(x_q, x_scale, qweight, w_scales, w_qzeros, expert_ids, block_m
 
 | tokens | active_rows | tinyops (ms) | tinyops TOPS | torch (ms) | torch TOPS | speedup |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 512 | 0.2140 | 12.54 | 0.9118 | 2.94 | 4.26x |
-| 32 | 3,968 | 0.7923 | 26.26 | 3.5557 | 5.85 | 4.49x |
-| 128 | 4,096 | 0.7983 | 26.90 | 3.6862 | 5.83 | 4.62x |
-| 512 | 6,080 | 1.0031 | 31.78 | 5.4810 | 5.82 | 5.46x |
+| 1 | 512 | 0.1553 | 17.28 | 0.8894 | 3.02 | 5.73x |
+| 32 | 3,968 | 0.5940 | 35.02 | 3.5118 | 5.92 | 5.91x |
+| 128 | 4,096 | 0.5970 | 35.97 | 3.6003 | 5.96 | 6.03x |
+| 512 | 6,080 | 0.7457 | 42.75 | 5.3753 | 5.93 | 7.21x |
 
 - 完整结果：[benchmark_results.md](../../benchmark/grouped_gemm_w4a8/benchmark_results.md)；曲线：[benchmark.png](../../benchmark/grouped_gemm_w4a8/benchmark.png)
-- W4A8 每 k-tile 需在线解包 AWQ int4 nibble 并减零点，且每 128 个 k 结束要把 int32 累加器 flush 到 fp32（每组 `facc += fp32(iacc) * (ws * xs)`），因此同形状下吞吐约为 W8A8 的 60–75%：tokens=512 时 31.8 TOPS（INT8 峰值 11.4%），tokens=1 时 0.21 ms / 12.5 TOPS；权重读取量减半（int4 + 分组 scale/zero），tokens=1 时字节数 13.6 MB（W8A8 为 23.4 MB）。
-- torch 基线（逐 expert fp32 matmul，权重已预反量化）约 5.8 TFLOPS，tinyops 端到端加速 4.3–5.5x。
-- 后续优化方向：decode 的 split-K、nibble 解包与 `mma` 流水化（双缓冲）、更少的分组 flush 开销与 persistent kernel。
+- 宽 tile（`BN=128/256`）+ raw int4 寄存器预取使各形状相对原 `BN=64` 路径提升约 1.33–1.38x：tokens=512 从 1.003 降到 0.746 ms（31.8 → 42.8 TOPS，INT8 峰值 15.4%），tokens=32/128 约 0.594–0.597 ms（35–36 TOPS），tokens=1 0.155 ms / 17.3 TOPS；同形状下 tokens=512 吞吐已接近 W8A8（43 TOPS），权重读取量仍减半（tokens=1 的 13.6 MB vs W8A8 23.4 MB）。
+- torch 基线（逐 expert fp32 matmul，权重已预反量化）约 5.9 TFLOPS，tinyops 端到端加速 5.7–7.2x。
+- 后续优化方向：decode 的 split-K、nibble 解包与 `mma` 流水化（减少每 k-tile 3 次同步）、persistent kernel。
 
 ### 复现
 
