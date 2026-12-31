@@ -85,21 +85,51 @@ __host__ __device__ __forceinline__ void QuantGroupFp8(const T* src, c10::Float8
   *scale_out = scale;
 }
 
+constexpr int kQuantThreads = 256;
+constexpr int kQuantWarps = kQuantThreads / 32;
+
+// One warp per (row, group); lanes stride over the group and reduce amax with
+// warp shuffles. Coalesced across lanes for both the source loads and the fp8
+// stores, and handles any group_size.
 template <typename T>
 __global__ void PerTokenGroupQuantFp8Kernel(const T* __restrict__ x,
                                             c10::Float8_e4m3fn* __restrict__ q,
                                             float* __restrict__ scale, int64_t total_groups,
                                             int64_t dim, int64_t group_size, float eps,
                                             bool scale_ue8m0) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * kQuantWarps + warp;
   if (idx >= total_groups) {
     return;
   }
   const int64_t ng = dim / group_size;
   const int64_t row = idx / ng;
-  const int64_t g = idx % ng;
+  const int64_t g = idx - row * ng;
   const int64_t base = row * dim + g * group_size;
-  QuantGroupFp8(x + base, q + base, scale + idx, group_size, eps, scale_ue8m0);
+  const T* src = x + base;
+  c10::Float8_e4m3fn* dst = q + base;
+  float amax = 0.0f;
+  for (int64_t d = lane; d < group_size; d += 32) {
+    const float a = fabsf(LoadT(src, d));
+    amax = a > amax ? a : amax;
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffu, amax, offset);
+    amax = other > amax ? other : amax;
+  }
+  float sc = (amax > eps ? amax : eps) / kFp8Max;
+  if (scale_ue8m0) {
+    sc = CeilPow2(sc);
+  }
+  const float inv = 1.0f / sc;
+  for (int64_t d = lane; d < group_size; d += 32) {
+    dst[d] = FloatToFp8(ClampF(LoadT(src, d) * inv, -kFp8Max, kFp8Max));
+  }
+  if (lane == 0) {
+    scale[idx] = sc;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -128,20 +158,41 @@ __host__ __device__ __forceinline__ void QuantMxfp8Block(const T* src, c10::Floa
   *scale_out = static_cast<uint8_t>(biased);
 }
 
+// One warp per 32-element MXFP8 block (one element per lane).
 template <typename T>
 __global__ void Mxfp8GroupQuantKernel(const T* __restrict__ x,
                                       c10::Float8_e4m3fn* __restrict__ q,
                                       uint8_t* __restrict__ scale, int64_t total_blocks,
                                       int64_t dim) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * kQuantWarps + warp;
   if (idx >= total_blocks) {
     return;
   }
   const int64_t nb = dim / 32;
   const int64_t row = idx / nb;
-  const int64_t blk = idx % nb;
+  const int64_t blk = idx - row * nb;
   const int64_t base = row * dim + blk * 32;
-  QuantMxfp8Block(x + base, q + base, scale + idx);
+  const float v = LoadT(x, base + lane);
+  float amax = fabsf(v);
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffu, amax, offset);
+    amax = other > amax ? other : amax;
+  }
+  const float floor_amax = 1.17549435e-38f;  // 2^-126
+  amax = amax > floor_amax ? amax : floor_amax;
+  const int e = CeilLog2(amax / kFp8Max);
+  int biased = e + 127;
+  if (biased < 0) biased = 0;
+  if (biased > 254) biased = 254;
+  const float sc = ldexpf(1.0f, biased - 127);
+  const float inv = 1.0f / sc;
+  q[base + lane] = FloatToFp8(ClampF(v * inv, -kFp8Max, kFp8Max));
+  if (lane == 0) {
+    scale[idx] = static_cast<uint8_t>(biased);
+  }
 }
 
 template <typename TOut>
@@ -160,17 +211,22 @@ template <typename TOut>
 __global__ void Mxfp8DequantizeKernel(const c10::Float8_e4m3fn* __restrict__ q,
                                       const uint8_t* __restrict__ scale,
                                       TOut* __restrict__ out, int64_t total_blocks, int64_t dim) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * kQuantWarps + warp;
   if (idx >= total_blocks) {
     return;
   }
   const int64_t nb = dim / 32;
   const int64_t row = idx / nb;
-  const int64_t blk = idx % nb;
+  const int64_t blk = idx - row * nb;
   const int64_t base = row * dim + blk * 32;
   const uint8_t sb = scale[idx];
-  for (int i = 0; i < 32; ++i) {
-    DequantMxfp8Element(q + row * dim, sb, out + row * dim, base - row * dim + i);
+  const int64_t elem = base + lane;
+  if (sb == 255) {
+    StoreT(out, elem, std::numeric_limits<float>::quiet_NaN());
+  } else {
+    StoreT(out, elem, Fp8ToFloat(q[elem]) * ldexpf(1.0f, static_cast<int>(sb) - 127));
   }
 }
 
@@ -316,10 +372,9 @@ std::tuple<torch::Tensor, torch::Tensor> PerTokenGroupQuantFp8(const torch::Tens
   if (x.is_cuda()) {
     const c10::cuda::CUDAGuard guard(x.device());
     const int64_t total = rows * (dim / group_size);
-    const int threads = 128;
-    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    const int blocks = static_cast<int>((total + kQuantWarps - 1) / kQuantWarps);
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "per_token_group_quant_fp8", [&] {
-      PerTokenGroupQuantFp8Kernel<scalar_t><<<blocks, threads, 0,
+      PerTokenGroupQuantFp8Kernel<scalar_t><<<blocks, kQuantThreads, 0,
                                               at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const scalar_t*>(x.data_ptr()),
           reinterpret_cast<c10::Float8_e4m3fn*>(q.data_ptr()), scale.data_ptr<float>(), total,
@@ -356,10 +411,9 @@ std::tuple<torch::Tensor, torch::Tensor> Mxfp8GroupQuant(const torch::Tensor& x)
   if (x.is_cuda()) {
     const c10::cuda::CUDAGuard guard(x.device());
     const int64_t total = rows * (dim / 32);
-    const int threads = 128;
-    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    const int blocks = static_cast<int>((total + kQuantWarps - 1) / kQuantWarps);
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "mxfp8_group_quant", [&] {
-      Mxfp8GroupQuantKernel<scalar_t><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      Mxfp8GroupQuantKernel<scalar_t><<<blocks, kQuantThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const scalar_t*>(x.data_ptr()),
           reinterpret_cast<c10::Float8_e4m3fn*>(q.data_ptr()), scale.data_ptr<uint8_t>(), total,
           dim);
@@ -405,10 +459,9 @@ torch::Tensor Mxfp8Dequantize(const torch::Tensor& q, const torch::Tensor& scale
   if (q.is_cuda()) {
     const c10::cuda::CUDAGuard guard(device);
     const int64_t total = rows * (dim / 32);
-    const int threads = 128;
-    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    const int blocks = static_cast<int>((total + kQuantWarps - 1) / kQuantWarps);
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, out_dtype, "mxfp8_dequantize", [&] {
-      Mxfp8DequantizeKernel<scalar_t><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      Mxfp8DequantizeKernel<scalar_t><<<blocks, kQuantThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const c10::Float8_e4m3fn*>(q.data_ptr()), scale.data_ptr<uint8_t>(),
           reinterpret_cast<scalar_t*>(out.data_ptr()), total, dim);
     });

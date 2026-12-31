@@ -50,8 +50,8 @@ y = tinyops.mxfp8_dequantize(q, scale, out_dtype=None, *, stream=None)
 
 ## 设计思路
 
-- **`per_token_group_quant_fp8`**：CUDA 每线程处理一个 group（grid-stride），顺序求 amax，按精确 fp32 除法计算 scale（`scale_ue8m0` 时用 `frexpf` 判 2 的幂向上取整），再逐元素 `x * (1/scale)`、clamp 到 ±448 并通过 `c10::Float8_e4m3fn` 转换为 fp8。CPU 路径使用相同公式与舍入。
-- **`mxfp8_group_quant` / `mxfp8_dequantize`**：CUDA 每线程处理一个 32 元素 block（或反量化 block），`CeilLog2` 用 `frexpf` 实现，scale 偏置指数 clamp 到 `[0, 254]`；反量化对 `scale == 255` 写 NaN；支持 f32/f16/bf16 输出。
+- **`per_token_group_quant_fp8`**：CUDA 每个 warp 处理一个 `(row, group)`，lane 以 stride-32 合并读取元素并求 amax，用 `__shfl_xor_sync` warp 归约后按精确 fp32 除法计算 scale（`scale_ue8m0` 时用 `frexpf` 判 2 的幂向上取整），再逐 lane 合并写出 `x * (1/scale)`、clamp 到 ±448 的 fp8（lane 0 写 scale）；支持任意 `group_size`，每 block 8 个 warp。CPU 路径使用相同公式与舍入。
+- **`mxfp8_group_quant` / `mxfp8_dequantize`**：CUDA 每个 warp 处理一个 32 元素 block（每 lane 1 个元素）：warp shuffle 求 amax，`CeilLog2` 用 `frexpf` 实现，scale 偏置指数 clamp 到 `[0, 254]`，lane 0 写 scale；反量化对 `scale == 255` 写 NaN，支持 f32/f16/bf16 输出；每 block 8 个 warp。
 - **`fp8_scaled_mm`**：当前为软件反量化回退路径（每线程计算一个输出元素，逐元素将 fp8 转为 fp32 做点积，再乘 `x_scale * w_scale + bias` 并写出），因此可在任意 CUDA 架构（含 sm_86）运行；原生 FP8 Tensor Core 需要 SM90+（Hopper）或 Blackwell，留作后续硬件路径优化。CPU 路径逐元素相同语义。
 - 所有算子无 host 同步，兼容 CUDA Graph 与非默认 `stream=`。
 
@@ -71,11 +71,11 @@ y = tinyops.mxfp8_dequantize(q, scale, out_dtype=None, *, stream=None)
 
 | dtype | rows=64 | rows=256 | rows=1024 |
 |---|---:|---:|---:|
-| float32 | 1.50x | 2.40x | 1.73x |
-| float16 | 3.48x | 1.51x | 2.05x |
-| bfloat16 | 1.95x | 2.07x | 2.36x |
+| float32 | 13.23x | 12.43x | 6.51x |
+| float16 | 12.40x | 8.79x | 8.44x |
+| bfloat16 | 14.45x | 8.80x | 8.07x |
 
-rows=1024 时 tinyops 0.092–0.111 ms（59–95 GB/s）；rows=64 时约 0.050 ms（小尺寸下 kernel 启动开销占主导）。
+rows=1024 时 tinyops 0.0186–0.0198 ms（338–533 GB/s，从 warp 串行版约 0.11 ms 提升约 5.6x）；rows=256 约 0.0086–0.0088 ms；rows=64 约 0.0062–0.0063 ms（以 kernel 启动开销为主）。
 
 复现：
 
