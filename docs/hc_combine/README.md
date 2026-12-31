@@ -47,10 +47,13 @@ normalized = grouped_gemma_rmsnorm(combined, norm_weight, group_size=hs, eps=eps
 
 - **校验**：四个张量均为 CPU/CUDA、dtype f32/f16/bf16、contiguous、同设备同 dtype；`hc >= 1`；`block_output.dim() >= 1` 且与 `residual` 维数、前导维一致；`residual.size(-1)` 为正且被 `hc` 整除；`block_output.size(-1) == hs`；`normed_residual` 与 `residual` 同 shape；`inject_weight` 为 `(hc, hc * hs)`；`hc_combine_norm` 额外校验 `norm_weight` 为 1-D `(hc * hs,)` 同 dtype / device / contiguous 且 `eps >= 0`；`rows == 0` 返回空张量。
 - **数值实现**：门控点积与写回都在 `float32` 下计算，`combined` 单次舍入到输入 dtype；`hc_combine_norm` 的 RMSNorm 对舍入后的 `combined` 求平方和（fp32 归约）再乘 `inv_rms * (1 + weight)` 并舍入。CPU 端点积与平方和用 `double` 累加。
-- **CUDA Kernel**：一个 block 处理一行（`grid.x` 封顶 65535 并 grid-stride 遍历行），block 大小按 `K = hc * hs` 在 `{32, 64, 128, 256}` 中自适应：
-  - Phase 1：对每个流 `c` 计算 `dot(normed, inject[c])`（`BlockReduceSum`），`2 * sigmoid(total / hc)` 存入 shared memory；
-  - Phase 2：写回 `residual + gate * block_output`（`hc_combine_norm` 同时累加舍入后值的每流平方和并求 `inv_rms`，并把舍入后的行缓存到动态 shared memory）；
-  - Phase 3（仅 `hc_combine_norm`）：按流做 Gemma RMSNorm 写 `normalized`，优先从 shared memory 缓存读取，缓存超出 44 KiB（如超长 `K`）时回退重读 global。
+- **CUDA Kernel**：两条路径，block 大小按 `K = hc * hs` 在 `{32, 64, 128, 256}` 中自适应：
+  - **大 batch（`rows * hs * sizeof(T) >= 640 KiB` 且 `hc <= 8`）每行一个 block**（`HcCombineRowKernel<scalar_t, kThreads, kFusedNorm, kMaxHc>`，`kMaxHc = 4 / 8`）：
+    - Phase 1：单次读 `normed_residual` 行，同时与各流 `inject[c]`（命中 L2）做 `hc` 路点积，warp shuffle + shared 归约后得到全部 `gate[c] = 2 * sigmoid(total / hc)`；
+    - Phase 2：`block_output` 行只读一次，按流展开写回 `residual + gate[c] * block_output`（`hc_combine_norm` 同时按流顺序累加舍入后值的平方和求 `inv_rms`，并把 `block_output` 行与当前流舍入后的 combined 行缓存到动态 shared memory，`2 * hs * sizeof(T) <= 44 KiB` 时启用，否则重读 global）；
+    - Phase 3（仅 `hc_combine_norm`）：从 shared memory 缓存（或 global）读当前流 combined，乘 `inv_rms * (1 + weight)` 写 `normalized`。
+    - 相比旧版每 `(row, branch)` 一个 block，`normed_residual` / `block_output` / `inject_weight` 的重复读写从 `hc` 倍降到 1 倍，HBM 流量等于名义字节数；`rows = 4096` 时 fp32 / fp16 / bf16 均达 ~780–810 GB/s（旧版 fp32 仅 409 GB/s）。
+  - **小 batch（`rows * hs * sizeof(T) < 640 KiB` 或 `hc > 8`）每 `(row, branch)` 一个 block**（`grid(rows, hc)`）：保证小 batch 下仍有 `rows * hc` 个 block 铺满 SM；每 block 用 `BlockReduceSum` 算本流门控点积，写回本流残差（`hc_combine_norm` 同步累加平方和、缓存本流 combined，再做 GemmaRMSNorm）。
   - `hs % vec_width == 0` 且所有指针 16B 对齐时走 128-bit 向量化路径（`RowVecTraits`，fp32 4 元素 / fp16、bf16 8 元素），否则走标量路径。使用 `CUDAGuard` + 当前 stream，无 host 同步，兼容 CUDA Graph。
 
 ## 测试
@@ -78,18 +81,18 @@ normalized = grouped_gemma_rmsnorm(combined, norm_weight, group_size=hs, eps=eps
 
 | dtype | rows | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| float32 | 1 | 0.0145 | 20.4 | 0.0611 | 4.9 | 4.21x |
-| float32 | 64 | 0.0236 | 367.7 | 0.0596 | 145.6 | 2.53x |
-| float32 | 1,024 | 0.3384 | 403.3 | 0.3228 | 422.8 | 0.95x |
-| float32 | 4,096 | 1.3336 | 409.0 | 1.1633 | 468.9 | 0.87x |
-| float16 | 1 | 0.0103 | 14.5 | 0.0647 | 2.3 | 6.30x |
-| float16 | 64 | 0.0120 | 360.6 | 0.0613 | 70.9 | 5.09x |
-| float16 | 1,024 | 0.1147 | 595.0 | 0.1849 | 369.1 | 1.61x |
-| float16 | 4,096 | 0.4946 | 551.4 | 0.6243 | 436.8 | 1.26x |
-| bfloat16 | 1 | 0.0109 | 13.6 | 0.0692 | 2.1 | 6.35x |
-| bfloat16 | 64 | 0.0125 | 348.4 | 0.0606 | 71.7 | 4.86x |
-| bfloat16 | 1,024 | 0.1146 | 595.6 | 0.1865 | 365.9 | 1.63x |
-| bfloat16 | 4,096 | 0.5021 | 543.1 | 0.6260 | 435.6 | 1.25x |
+| float32 | 1 | 0.0075 | 39.8 | 0.0658 | 4.5 | 8.82x |
+| float32 | 64 | 0.0185 | 468.9 | 0.1049 | 82.8 | 5.66x |
+| float32 | 1,024 | 0.1759 | 775.9 | 0.3230 | 422.5 | 1.84x |
+| float32 | 4,096 | 0.6735 | 809.9 | 1.1616 | 469.6 | 1.72x |
+| float16 | 1 | 0.0069 | 21.5 | 0.0612 | 2.4 | 8.88x |
+| float16 | 64 | 0.0095 | 459.4 | 0.0826 | 52.6 | 8.73x |
+| float16 | 1,024 | 0.0928 | 735.0 | 0.1843 | 370.2 | 1.99x |
+| float16 | 4,096 | 0.3393 | 803.8 | 0.6240 | 437.1 | 1.84x |
+| bfloat16 | 1 | 0.0071 | 20.9 | 0.0681 | 2.2 | 9.57x |
+| bfloat16 | 64 | 0.0095 | 456.8 | 0.0556 | 78.1 | 5.85x |
+| bfloat16 | 1,024 | 0.0928 | 735.0 | 0.1848 | 369.3 | 1.99x |
+| bfloat16 | 4,096 | 0.3396 | 803.0 | 0.6246 | 436.6 | 1.84x |
 
 ### hc_combine_norm
 
@@ -99,18 +102,18 @@ normalized = grouped_gemma_rmsnorm(combined, norm_weight, group_size=hs, eps=eps
 
 | dtype | rows | tinyops (ms) | tinyops GB/s | torch (ms) | torch GB/s | speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| float32 | 1 | 0.0169 | 22.4 | 0.1566 | 2.4 | 9.24x |
-| float32 | 64 | 0.0281 | 403.4 | 0.1538 | 73.8 | 5.47x |
-| float32 | 4,096 | 1.3367 | 533.6 | 2.6044 | 273.9 | 1.95x |
-| float16 | 1 | 0.0139 | 13.7 | 0.1664 | 1.1 | 12.01x |
-| float16 | 64 | 0.0161 | 352.6 | 0.1995 | 28.4 | 12.40x |
-| float16 | 4,096 | 0.7100 | 502.3 | 2.6863 | 132.8 | 3.78x |
-| bfloat16 | 1 | 0.0140 | 13.6 | 0.1689 | 1.1 | 12.11x |
-| bfloat16 | 64 | 0.0160 | 354.0 | 0.1885 | 30.1 | 11.76x |
-| bfloat16 | 4,096 | 0.7093 | 502.8 | 2.6863 | 132.8 | 3.79x |
+| float32 | 1 | 0.0086 | 44.0 | 0.1198 | 3.2 | 13.91x |
+| float32 | 64 | 0.0288 | 394.6 | 0.1112 | 102.0 | 3.87x |
+| float32 | 4,096 | 0.8895 | 801.8 | 2.6054 | 273.8 | 2.93x |
+| float16 | 1 | 0.0094 | 20.1 | 0.1532 | 1.2 | 16.22x |
+| float16 | 64 | 0.0104 | 547.2 | 0.1419 | 40.0 | 13.69x |
+| float16 | 4,096 | 0.4410 | 808.7 | 2.6863 | 132.8 | 6.09x |
+| bfloat16 | 1 | 0.0086 | 21.9 | 0.1699 | 1.1 | 19.64x |
+| bfloat16 | 64 | 0.0182 | 311.5 | 0.1386 | 40.9 | 7.61x |
+| bfloat16 | 4,096 | 0.4584 | 777.9 | 2.6836 | 132.9 | 5.85x |
 
-- `hc_combine`：fp16 / bf16 大尺寸达到 ~550–595 GB/s（约 60–65% 峰值带宽），比 PyTorch eager 快 1.25–1.63x，decode 小 batch 快 5–8.6x；fp32 大尺寸 ~409 GB/s（0.87–0.95x，与 torch 的带宽受限路径接近），小 batch 快 2.5–5.7x。
-- `hc_combine_norm`：单 kernel 融合 combine + 分组 GemmaRMSNorm，fp16 / bf16 ~500–526 GB/s、fp32 ~534 GB/s，比 eager 组合实现快 3.8–12.8x；`rows = 1–64` 由 launch 开销主导，加速 5.5–12.8x。
+- `hc_combine`：大 batch 行融合后 fp32 / fp16 / bf16 均达 ~735–810 GB/s（约 80–89% 峰值带宽），`rows = 4096` 相对旧实现 fp32 1.98x、fp16/bf16 1.45–1.48x，比 PyTorch eager 快 1.72–1.84x（fp32 由 0.87x 提升到 1.72x）；小 batch 快 5.7–9.6x。
+- `hc_combine_norm`：单 kernel 融合 combine + 分组 GemmaRMSNorm，大 batch 达 ~778–809 GB/s，`rows = 4096` 相对旧实现 fp32 1.50x、fp16/bf16 1.55–1.61x，比 eager 组合实现快 2.9–6.1x；`rows = 1–64` 由 launch 开销主导，加速 3.9–19.6x。
 
 ### 复现
 
