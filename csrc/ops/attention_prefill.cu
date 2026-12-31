@@ -443,14 +443,20 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
       float qv[kRowsPerWarp];
       float kv[kKeysPerLane];
       if constexpr (kIsFloat) {
+        if constexpr (kRowsPerWarp == 2) {
+          const float2 t = *reinterpret_cast<const float2*>(&sQ[d * kQPad + row_base_warp]);
+          qv[0] = t.x;
+          qv[1] = t.y;
+        } else {
 #pragma unroll
-        for (int r4 = 0; r4 < kRowsPerWarp / 4; ++r4) {
-          const float4 t =
-              *reinterpret_cast<const float4*>(&sQ[d * kQPad + row_base_warp + r4 * 4]);
-          qv[r4 * 4 + 0] = t.x;
-          qv[r4 * 4 + 1] = t.y;
-          qv[r4 * 4 + 2] = t.z;
-          qv[r4 * 4 + 3] = t.w;
+          for (int r4 = 0; r4 < kRowsPerWarp / 4; ++r4) {
+            const float4 t =
+                *reinterpret_cast<const float4*>(&sQ[d * kQPad + row_base_warp + r4 * 4]);
+            qv[r4 * 4 + 0] = t.x;
+            qv[r4 * 4 + 1] = t.y;
+            qv[r4 * 4 + 2] = t.z;
+            qv[r4 * 4 + 3] = t.w;
+          }
         }
         if constexpr (kKeysPerLane == 2) {
           const float2 t = *reinterpret_cast<const float2*>(&sK[d * kKPad + lane * 2]);
@@ -468,7 +474,7 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
           for (int r = 0; r < kRowsPerWarp; ++r) {
             qv[r] = qf[r];
           }
-        } else {
+        } else if constexpr (kRowsPerWarp == 4) {
           const uint2 qraw = *reinterpret_cast<const uint2*>(&sQ[d * kQPad + row_base_warp]);
           float qf[4];
           Conv<T>::Unpack4(qraw, qf);
@@ -476,6 +482,9 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
           for (int r = 0; r < kRowsPerWarp; ++r) {
             qv[r] = qf[r];
           }
+        } else {
+          const uint32_t qraw = *reinterpret_cast<const uint32_t*>(&sQ[d * kQPad + row_base_warp]);
+          Conv<T>::Unpack2(qraw, qv[0], qv[1]);
         }
         if constexpr (kKeysPerLane == 2) {
           const uint32_t kraw = *reinterpret_cast<const uint32_t*>(&sK[d * kKPad + lane * 2]);
@@ -552,14 +561,20 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
       float pv[kRowsPerWarp];
       float vv[kDPerLane];
       if constexpr (kIsFloat) {
+        if constexpr (kRowsPerWarp == 2) {
+          const float2 t = *reinterpret_cast<const float2*>(&sP[kk * kPPad + row_base_warp]);
+          pv[0] = t.x;
+          pv[1] = t.y;
+        } else {
 #pragma unroll
-        for (int r4 = 0; r4 < kRowsPerWarp / 4; ++r4) {
-          const float4 t =
-              *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + r4 * 4]);
-          pv[r4 * 4 + 0] = t.x;
-          pv[r4 * 4 + 1] = t.y;
-          pv[r4 * 4 + 2] = t.z;
-          pv[r4 * 4 + 3] = t.w;
+          for (int r4 = 0; r4 < kRowsPerWarp / 4; ++r4) {
+            const float4 t =
+                *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + r4 * 4]);
+            pv[r4 * 4 + 0] = t.x;
+            pv[r4 * 4 + 1] = t.y;
+            pv[r4 * 4 + 2] = t.z;
+            pv[r4 * 4 + 3] = t.w;
+          }
         }
         if constexpr (kDPerLane == 1) {
           vv[0] = sV[kk * kD + lane];
@@ -585,18 +600,24 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
           }
         }
       } else {
-        const float4 p0 = *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp]);
-        pv[0] = p0.x;
-        pv[1] = p0.y;
-        pv[2] = p0.z;
-        pv[3] = p0.w;
-        if constexpr (kRowsPerWarp == 8) {
-          const float4 p1 =
-              *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + 4]);
-          pv[4] = p1.x;
-          pv[5] = p1.y;
-          pv[6] = p1.z;
-          pv[7] = p1.w;
+        if constexpr (kRowsPerWarp == 2) {
+          const float2 p0 = *reinterpret_cast<const float2*>(&sP[kk * kPPad + row_base_warp]);
+          pv[0] = p0.x;
+          pv[1] = p0.y;
+        } else {
+          const float4 p0 = *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp]);
+          pv[0] = p0.x;
+          pv[1] = p0.y;
+          pv[2] = p0.z;
+          pv[3] = p0.w;
+          if constexpr (kRowsPerWarp == 8) {
+            const float4 p1 =
+                *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + 4]);
+            pv[4] = p1.x;
+            pv[5] = p1.y;
+            pv[6] = p1.z;
+            pv[7] = p1.w;
+          }
         }
         if constexpr (kDPerLane == 1) {
           vv[0] = Conv<T>::ToFloat(sV[kk * kD + lane]);
@@ -1303,16 +1324,32 @@ void LaunchForD(const T* q, const T* k, const T* v, T* out, const AttentionPrefi
       kBK * kPPad * static_cast<int>(sizeof(float));
   if constexpr (kD != 72) {
     if (p.split_k) {
-      // Split-K over KV tiles for short suffix queries over long paged prefixes:
-      // the generic kernel keeps the CTA count proportional to the prefix length.
-      auto kernel = AttentionPrefillKernel<T, kD, kBQ, kBK>;
-      TINYOPS_CHECK_CUDA_ERROR(
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-      const int64_t grid_x = CeilDiv(q_tokens, kBQ) + p.num_batches;
-      dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(p.Hq),
-                static_cast<unsigned int>(p.num_kv_splits));
-      kernel<<<grid, 128, kSmem, stream>>>(q, k, v, out, p, cu_q, cu_k);
-      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      // Split-K over KV tiles for short suffix queries over long paged prefixes.
+      // Tiles are 32 keys; query tile rows shrink to 8 when the whole ragged
+      // suffix fits in 8 rows so padding rows do not dominate the SIMT math.
+      auto launch_split = [&](auto kbq_tag) {
+        constexpr int kBQS = decltype(kbq_tag)::value;
+        constexpr int kBKS = 32;
+        constexpr int kQPadS = kBQS + (std::is_same_v<T, float> ? 4 : 8);
+        constexpr int kKPadS = kBKS + 2;
+        constexpr int kPPadS = kBQS + 4;
+        constexpr int kSmemS =
+            (kD * kQPadS + kD * kKPadS + kBKS * kD) * static_cast<int>(sizeof(T)) +
+            kBKS * kPPadS * static_cast<int>(sizeof(float));
+        auto kernel = AttentionPrefillKernel<T, kD, kBQS, kBKS>;
+        TINYOPS_CHECK_CUDA_ERROR(
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemS));
+        const int64_t grid_x = CeilDiv(q_tokens, kBQS) + p.num_batches;
+        dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(p.Hq),
+                  static_cast<unsigned int>(p.num_kv_splits));
+        kernel<<<grid, 128, kSmemS, stream>>>(q, k, v, out, p, cu_q, cu_k);
+        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      };
+      if (q_tokens <= 8) {
+        launch_split(std::integral_constant<int, 8>{});
+      } else {
+        launch_split(std::integral_constant<int, 16>{});
+      }
       dim3 rgrid(static_cast<unsigned int>(p.total_q), static_cast<unsigned int>(p.Hq));
       AttentionPrefillSplitKReduce<T, kD><<<rgrid, 128, 0, stream>>>(
           p.partial_out, p.partial_m, p.partial_l, p.sink, out, p.total_q, p.Hq,
@@ -1757,20 +1794,19 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
   // Split-K workspace (only for paged ragged inputs with kv_splits > 1 and a
   // supported head_dim; D=72 keeps the regular path).
   const bool split_k = kv_splits > 1 && has_paged && is_ragged && head_dim != 72;
-  torch::Tensor partial_out;
-  torch::Tensor partial_m;
-  torch::Tensor partial_l;
+  torch::Tensor split_workspace;
   if (split_k) {
     const auto f32 = q.options().dtype(at::kFloat);
-    partial_out = torch::empty({kv_splits, q_tokens, Hq, head_dim}, f32);
-    partial_m = torch::empty({kv_splits, q_tokens, Hq}, f32);
-    partial_l = torch::empty({kv_splits, q_tokens, Hq}, f32);
+    const int64_t mh = kv_splits * q_tokens * Hq;
+    const int64_t out_elems = mh * head_dim;
+    split_workspace = torch::empty({out_elems + 2 * mh}, f32);
+    float* base = split_workspace.data_ptr<float>();
     params.split_k = true;
     params.num_kv_splits = static_cast<int>(kv_splits);
     params.total_q = q_tokens;
-    params.partial_out = partial_out.data_ptr<float>();
-    params.partial_m = partial_m.data_ptr<float>();
-    params.partial_l = partial_l.data_ptr<float>();
+    params.partial_out = base;
+    params.partial_m = base + out_elems;
+    params.partial_l = base + out_elems + mh;
   } else {
     params.split_k = false;
     params.num_kv_splits = 1;

@@ -23,7 +23,7 @@ out = tinyops.attention_prefill(
 - **padded**：`q (B, Hq, Sq, D)`，`k/v (B, Hk, Sk, D)`，输出同 `q`。
 - **ragged**：`q (Tq, Hq, D)`，`k/v (Tk, Hk, D)`，配 `cu_seqlens_q`（及可选 `cu_seqlens_k`）。
 - **paged 前缀 KV**（ragged 专用，`cu_seqlens_k` 必须为 `None`）：`k/v` 只放本次新增的 suffix 行，且与 query 行一一对齐（`Tq` 行）；序列 `b` 的 key `j < prefix_lens[b]` 直接从 `k_cache/v_cache` 按 `block_tables[b, j // block_size]` + 偏移 `j % block_size` 读取（kernel 内零拷贝），`j >= prefix_lens[b]` 读取 suffix 行 `j - prefix_lens[b]`；causal 掩码仍按右下角对齐（前缀全可见）。
-- **split-K**（`kv_splits > 1`，仅 paged ragged 且 `D != 72`）：KV tiles 均匀切分到 `gridDim.z` 个 CTA（通用 SIMT kernel，支持三 dtype），各自写出未归一化的 online-softmax 部分结果 `(m, l, o)`（fp32 workspace），再由 `AttentionPrefillSplitKReduce` 合并并应用 `sink`；用于短 suffix 查询 + 长缓存前缀时把 CTA 数从 suffix tile 数提升到 `kv_splits × suffix tile 数`，空 split 输出中性部分结果。
+- **split-K**（`kv_splits > 1`，仅 paged ragged 且 `D != 72`）：KV tiles 均匀切分到 `gridDim.z` 个 CTA（通用 SIMT kernel，支持三 dtype），各自写出未归一化的 online-softmax 部分结果 `(m, l, o)`（单块 fp32 workspace），再由 `AttentionPrefillSplitKReduce` 合并并应用 `sink`；用于短 suffix 查询 + 长缓存前缀时把 CTA 数从 suffix tile 数提升到 `kv_splits × suffix tile 数`，空 split 输出中性部分结果。split 路径固定 32-key tile，query tile 在总 suffix 行数 ≤ 8 时取 8 行（否则 16 行）以减少 padding 行的 SIMT 计算量。
 - **GQA**：`Hq % Hk == 0`，`kv_head = q_head // (Hq // Hk)`。
 - **dtype / 设备**：float32 / float16 / bfloat16，CPU / CUDA，需 contiguous。
 - **head_dim**：32 / 64 / 72 / 128 / 256（`D = 72` 对应 Qwen3-VL 视觉塔 `hidden 1152 / 16 heads`；Tensor Core 路径将 `D` 零填充到 `kDPad = ceil(D/16)*16 = 80`，fp32 SIMT 路径按 `kDPerLane = ceil(D/32) = 3` 做边界保护）。
@@ -59,10 +59,10 @@ CPU 路径为逐 query 的 fp32 参考实现（padded / ragged 均支持）。
 ## 测试
 
 ```bash
-python -m pytest tests/test_attention_prefill.py -q   # 621 passed
+python -m pytest tests/test_attention_prefill.py -q   # 669 passed
 ```
 
-覆盖：padded / ragged × f32/f16/bf16 × `D ∈ {32,64,72,128,256}` × causal/non-causal、GQA、非对齐长度（1/17/33/96）、`cu_seqlens` int32/int64、q/k 长度不等（右下角 causal）、零长度序列、`sm_scale` 覆盖、Qwen3-VL 视觉塔 `D=72` 每帧 block-diagonal non-causal attention（16 heads、多帧 `cu_seqlens`）、`torch.ops.tinyops.attention_prefill`、输入校验、CUDA Graph、非默认 stream；attention sink：padded（`D ∈ {64,128}` × causal/non-causal）与 ragged（含零长度序列）参考对比、`-inf` sink 等价无 sink / 超大正 sink 输出趋零且无 NaN / 逐 head 混合值、`sink` 形状/dtype/contiguous/设备校验、`sink` CUDA Graph capture/replay、`tests/test_stream_arg.py` 新增 `attention_prefill_sink` 显式 `stream=` 用例；paged 前缀 KV：零前缀/整块/非整块前缀混合、`D ∈ {32,64,128,256}` × 三 dtype × `block_tables/prefix_lens` int32/int64，与 gather+cat 参考实现对比及参数校验；split-K：`kv_splits ∈ {2,4,8}` × `D ∈ {32,64,128,256}` × 三 dtype × 设备，与 gather 参考实现对比（含 sink、零前缀与空 split）及 `kv_splits` 参数校验。
+覆盖：padded / ragged × f32/f16/bf16 × `D ∈ {32,64,72,128,256}` × causal/non-causal、GQA、非对齐长度（1/17/33/96）、`cu_seqlens` int32/int64、q/k 长度不等（右下角 causal）、零长度序列、`sm_scale` 覆盖、Qwen3-VL 视觉塔 `D=72` 每帧 block-diagonal non-causal attention（16 heads、多帧 `cu_seqlens`）、`torch.ops.tinyops.attention_prefill`、输入校验、CUDA Graph、非默认 stream；attention sink：padded（`D ∈ {64,128}` × causal/non-causal）与 ragged（含零长度序列）参考对比、`-inf` sink 等价无 sink / 超大正 sink 输出趋零且无 NaN / 逐 head 混合值、`sink` 形状/dtype/contiguous/设备校验、`sink` CUDA Graph capture/replay、`tests/test_stream_arg.py` 新增 `attention_prefill_sink` 显式 `stream=` 用例；paged 前缀 KV：零前缀/整块/非整块前缀混合、`D ∈ {32,64,128,256}` × 三 dtype × `block_tables/prefix_lens` int32/int64，与 gather+cat 参考实现对比及参数校验；split-K：`kv_splits ∈ {2,4,8}` × `D ∈ {32,64,128,256}` × 三 dtype × 设备，与 gather 参考实现对比（含 sink、零前缀与空 split；多 query tile 及总行数 ≤ 8 的小 suffix 路径）及 `kv_splits` 参数校验。
 
 ## 性能
 

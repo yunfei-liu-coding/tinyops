@@ -424,14 +424,9 @@ def test_paged_prefix_matches_gathered_reference(device, dtype, head_dim, idx_dt
     torch.testing.assert_close(out.cpu(), ref.cpu(), **TOL[dtype])
 
 
-@pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
-@pytest.mark.parametrize("kv_splits", [2, 4, 8])
-def test_paged_prefix_split_k(device, dtype, head_dim, kv_splits):
+def _check_paged_prefix_split(device, dtype, head_dim, kv_splits, specs):
     torch.manual_seed(11)
     block_size = 4
-    specs = [(160, 5), (0, 3), (72, 4), (256, 2)]
     B = len(specs)
     Hq, Hk = 4, 2
     max_blocks = 70
@@ -492,7 +487,26 @@ def test_paged_prefix_split_k(device, dtype, head_dim, kv_splits):
         cu_seqlens_k=torch.tensor(cu_k, dtype=torch.int32, device=device),
         sink=sink,
     )
+    assert out.shape == q.shape and out.dtype == dtype
     torch.testing.assert_close(out.cpu(), ref.cpu(), **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("kv_splits", [2, 4, 8])
+def test_paged_prefix_split_k(device, dtype, head_dim, kv_splits):
+    specs = [(160, 5), (0, 3), (72, 4), (256, 2), (40, 20)]
+    _check_paged_prefix_split(device, dtype, head_dim, kv_splits, specs)
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("kv_splits", [2, 8])
+def test_paged_prefix_split_k_small_suffix(device, dtype, head_dim, kv_splits):
+    specs = [(160, 3), (0, 2), (72, 2)]
+    _check_paged_prefix_split(device, dtype, head_dim, kv_splits, specs)
 
 
 def test_paged_validation():
