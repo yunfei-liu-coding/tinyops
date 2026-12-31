@@ -101,9 +101,11 @@ TORCH_LIBRARY(tinyops, m) {
   m.def("apply_rope(Tensor q, Tensor k, Tensor cos, Tensor sin) -> (Tensor, Tensor)");
   // Linear layer: y = x @ weight^T + bias
   m.def("linear(Tensor x, Tensor weight, Tensor? bias) -> Tensor");
-  // GQA attention prefill (padded & ragged)
+  // GQA attention prefill (padded & ragged, optional paged-KV prefix / split-K)
   m.def("attention_prefill(Tensor q, Tensor k, Tensor v, bool is_causal, float sm_scale, "
-        "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? sink=None) -> Tensor");
+        "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? sink=None, "
+        "Tensor? k_cache=None, Tensor? v_cache=None, Tensor? block_tables=None, "
+        "Tensor? prefix_lens=None, int kv_splits=0) -> Tensor");
   // Gated DeltaNet core: returns [out] or [out, final_state]
   m.def("attention_gdn(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b, Tensor a_log, "
         "Tensor dt_bias, float scale, bool use_qk_l2norm, float l2norm_eps, "

@@ -103,9 +103,45 @@ struct AttentionPrefillParams {
   bool is_ragged;
   bool is_causal;
   bool idx_is64;
+  bool is_paged;
+  bool bt_is64;
+  bool pl_is64;
+  int64_t block_size;
+  int64_t max_blocks;
+  bool split_k;
+  int num_kv_splits;
+  int64_t total_q;
   float sm_scale;
   const float* sink;
+  const void* k_cache;
+  const void* v_cache;
+  const void* block_tables;
+  const void* prefix_lens;
+  float* partial_out;
+  float* partial_m;
+  float* partial_l;
 };
+
+// Per-sequence key/value row pointers: prefix keys come straight from the paged
+// KV cache (no host gather), suffix keys from the contiguous ragged suffix rows.
+template <typename T>
+__device__ __forceinline__ void KvRowPtrs(const AttentionPrefillParams& p, int64_t b, int hkv,
+                                          int64_t prefix_len, int64_t k_row, const T* k_base,
+                                          const T* v_base, int64_t kv_row_stride, int64_t D,
+                                          const T*& k_ptr, const T*& v_ptr) {
+  if (p.is_paged && k_row < prefix_len) {
+    const int64_t blk =
+        LoadIndex(p.block_tables, p.bt_is64, b * p.max_blocks + k_row / p.block_size);
+    const int64_t off = k_row % p.block_size;
+    const int64_t base = ((blk * p.Hk + hkv) * p.block_size + off) * D;
+    k_ptr = reinterpret_cast<const T*>(p.k_cache) + base;
+    v_ptr = reinterpret_cast<const T*>(p.v_cache) + base;
+  } else {
+    const int64_t row = k_row - prefix_len;
+    k_ptr = k_base + row * kv_row_stride;
+    v_ptr = v_base + row * kv_row_stride;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // CUDA kernel
@@ -132,6 +168,7 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
   int64_t q_len = 0;
   int64_t k_seq_start = 0;
   int64_t k_len = 0;
+  int64_t prefix_len = 0;
   if (p.is_ragged) {
     int64_t tile = blockIdx.x;
     int found = -1;
@@ -153,11 +190,17 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
       return;
     }
     b = found;
-    const void* cu_k_use = (cu_k != nullptr) ? cu_k : cu_q;
-    const int64_t ks = LoadIndex(cu_k_use, p.idx_is64, b);
-    const int64_t ke = LoadIndex(cu_k_use, p.idx_is64, b + 1);
-    k_seq_start = ks;
-    k_len = ke - ks;
+    if (p.is_paged) {
+      prefix_len = LoadIndex(p.prefix_lens, p.pl_is64, b);
+      k_seq_start = q_seq_start;  // suffix KV rows align with the query rows
+      k_len = prefix_len + q_len;
+    } else {
+      const void* cu_k_use = (cu_k != nullptr) ? cu_k : cu_q;
+      const int64_t ks = LoadIndex(cu_k_use, p.idx_is64, b);
+      const int64_t ke = LoadIndex(cu_k_use, p.idx_is64, b + 1);
+      k_seq_start = ks;
+      k_len = ke - ks;
+    }
   } else {
     b = blockIdx.z;
     // Heaviest (largest q_local_start) tiles first to reduce causal tail latency.
@@ -211,6 +254,14 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
     k_limit = k_len;
   }
   const int num_kv_tiles = static_cast<int>((k_limit + kBK - 1) / kBK);
+  int tile_begin = 0;
+  int tile_end = num_kv_tiles;
+  const int split = p.split_k ? static_cast<int>(blockIdx.z) : 0;
+  if (p.split_k) {
+    const int tiles_per_split = (num_kv_tiles + p.num_kv_splits - 1) / p.num_kv_splits;
+    tile_begin = split * tiles_per_split;
+    tile_end = min(num_kv_tiles, tile_begin + tiles_per_split);
+  }
 
   // ---- shared memory ----
   extern __shared__ char smem_raw[];
@@ -223,6 +274,22 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int row_base_warp = warp * kRowsPerWarp;
+
+  if (p.split_k && tile_begin >= tile_end) {
+    // Empty split (fewer KV tiles than splits): publish neutral partials.
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int row = row_base_warp + r;
+      if (q_local_start + row >= q_len) {
+        continue;
+      }
+      const int64_t row_global = q_seq_start + q_local_start + row;
+      const int64_t idx =
+          (static_cast<int64_t>(split) * p.total_q + row_global) * p.Hq + hq;
+      p.partial_m[idx] = -INFINITY;
+      p.partial_l[idx] = 0.f;
+    }
+    return;
+  }
 
   // ---- load Q tile (transposed: sQ[d][row]) ----
   if constexpr (kIsFloat) {
@@ -282,7 +349,7 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
     }
   }
 
-  for (int tile = 0; tile < num_kv_tiles; ++tile) {
+  for (int tile = tile_begin; tile < tile_end; ++tile) {
     const int64_t k_tile_start = static_cast<int64_t>(tile) * kBK;
     __syncthreads();
 
@@ -296,7 +363,11 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         const int64_t k_row = k_tile_start + kk;
         float4 val = make_float4(0.f, 0.f, 0.f, 0.f);
         if (k_row < k_limit) {
-          val = *reinterpret_cast<const float4*>(k_base + k_row * kv_row_stride + d0);
+          const T* k_ptr;
+          const T* v_ptr;
+          KvRowPtrs<T>(p, b, hkv, prefix_len, k_row, k_base, v_base, kv_row_stride, kD, k_ptr,
+                       v_ptr);
+          val = *reinterpret_cast<const float4*>(k_ptr + d0);
         }
         sK[(d0 + 0) * kKPad + kk] = val.x;
         sK[(d0 + 1) * kKPad + kk] = val.y;
@@ -315,10 +386,18 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         uint4 ra = make_uint4(0u, 0u, 0u, 0u);
         uint4 rb = make_uint4(0u, 0u, 0u, 0u);
         if (k_row0 < k_limit) {
-          ra = *reinterpret_cast<const uint4*>(k_base + k_row0 * kv_row_stride + d0);
+          const T* k_ptr;
+          const T* v_ptr;
+          KvRowPtrs<T>(p, b, hkv, prefix_len, k_row0, k_base, v_base, kv_row_stride, kD, k_ptr,
+                       v_ptr);
+          ra = *reinterpret_cast<const uint4*>(k_ptr + d0);
         }
         if (k_row1 < k_limit) {
-          rb = *reinterpret_cast<const uint4*>(k_base + k_row1 * kv_row_stride + d0);
+          const T* k_ptr;
+          const T* v_ptr;
+          KvRowPtrs<T>(p, b, hkv, prefix_len, k_row1, k_base, v_base, kv_row_stride, kD, k_ptr,
+                       v_ptr);
+          rb = *reinterpret_cast<const uint4*>(k_ptr + d0);
         }
         float fa[8];
         float fb[8];
@@ -340,7 +419,11 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         const int64_t k_row = k_tile_start + kk;
         uint4 raw = make_uint4(0u, 0u, 0u, 0u);
         if (k_row < k_limit) {
-          raw = *reinterpret_cast<const uint4*>(v_base + k_row * kv_row_stride + d0);
+          const T* k_ptr;
+          const T* v_ptr;
+          KvRowPtrs<T>(p, b, hkv, prefix_len, k_row, k_base, v_base, kv_row_stride, kD, k_ptr,
+                       v_ptr);
+          raw = *reinterpret_cast<const uint4*>(v_ptr + d0);
         }
         *reinterpret_cast<uint4*>(&sV[kk * kD + d0]) = raw;
       }
@@ -377,12 +460,22 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
           kv[0] = sK[d * kKPad + lane];
         }
       } else {
-        const uint4 qraw = *reinterpret_cast<const uint4*>(&sQ[d * kQPad + row_base_warp]);
-        float qf[8];
-        Conv<T>::Unpack8(qraw, qf);
+        if constexpr (kRowsPerWarp == 8) {
+          const uint4 qraw = *reinterpret_cast<const uint4*>(&sQ[d * kQPad + row_base_warp]);
+          float qf[8];
+          Conv<T>::Unpack8(qraw, qf);
 #pragma unroll
-        for (int r = 0; r < kRowsPerWarp; ++r) {
-          qv[r] = qf[r];
+          for (int r = 0; r < kRowsPerWarp; ++r) {
+            qv[r] = qf[r];
+          }
+        } else {
+          const uint2 qraw = *reinterpret_cast<const uint2*>(&sQ[d * kQPad + row_base_warp]);
+          float qf[4];
+          Conv<T>::Unpack4(qraw, qf);
+#pragma unroll
+          for (int r = 0; r < kRowsPerWarp; ++r) {
+            qv[r] = qf[r];
+          }
         }
         if constexpr (kKeysPerLane == 2) {
           const uint32_t kraw = *reinterpret_cast<const uint32_t*>(&sK[d * kKPad + lane * 2]);
@@ -493,15 +586,18 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         }
       } else {
         const float4 p0 = *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp]);
-        const float4 p1 = *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + 4]);
         pv[0] = p0.x;
         pv[1] = p0.y;
         pv[2] = p0.z;
         pv[3] = p0.w;
-        pv[4] = p1.x;
-        pv[5] = p1.y;
-        pv[6] = p1.z;
-        pv[7] = p1.w;
+        if constexpr (kRowsPerWarp == 8) {
+          const float4 p1 =
+              *reinterpret_cast<const float4*>(&sP[kk * kPPad + row_base_warp + 4]);
+          pv[4] = p1.x;
+          pv[5] = p1.y;
+          pv[6] = p1.z;
+          pv[7] = p1.w;
+        }
         if constexpr (kDPerLane == 1) {
           vv[0] = Conv<T>::ToFloat(sV[kk * kD + lane]);
         } else if constexpr (kDPerLane == 2) {
@@ -529,6 +625,30 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         }
       }
     }
+  }
+
+  if (p.split_k) {
+    // ---- publish unnormalized partials for the split-K reduction ----
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int row = row_base_warp + r;
+      if (q_local_start + row >= q_len) {
+        continue;
+      }
+      const int64_t row_global = q_seq_start + q_local_start + row;
+      const int64_t mh = (static_cast<int64_t>(split) * p.total_q + row_global) * p.Hq + hq;
+      p.partial_m[mh] = m[r];
+      p.partial_l[mh] = l[r];
+      float* dst = p.partial_out + mh * kD + lane * kDPerLane;
+#pragma unroll
+      for (int dd = 0; dd < kDPerLane; ++dd) {
+        const int d = lane * kDPerLane + dd;
+        if (d < kD) {
+          dst[dd] = o[r][dd];
+        }
+      }
+    }
+    return;
   }
 
   // ---- final normalization & write-out ----
@@ -595,6 +715,59 @@ __global__ void __launch_bounds__(128) AttentionPrefillKernel(
         }
       }
     }
+  }
+}
+
+// Combine split-K partials (each holds unnormalized ``o`` plus online-softmax
+// ``m`` / ``l``) and optionally apply the attention sink before writing ``out``.
+template <typename T, int kD>
+__global__ void __launch_bounds__(128) AttentionPrefillSplitKReduce(
+    const float* __restrict__ partial_out, const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l, const float* __restrict__ sink,
+    T* __restrict__ out, int64_t total_q, int Hq, int num_splits) {
+  const int64_t row = blockIdx.x;
+  const int hq = blockIdx.y;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nthreads = static_cast<int>(blockDim.x);
+  const int64_t base = row * Hq + hq;
+
+  float m_max = -INFINITY;
+  for (int s = 0; s < num_splits; ++s) {
+    const int64_t idx = (static_cast<int64_t>(s) * total_q) * Hq + base;
+    if (partial_l[idx] > 0.f) {
+      m_max = fmaxf(m_max, partial_m[idx]);
+    }
+  }
+  float m_final = m_max;
+  float denom = 0.f;
+  if (sink != nullptr) {
+    const float sv = sink[hq];
+    m_final = fmaxf(m_final, sv);
+    if (sv > -INFINITY && m_final > -INFINITY) {
+      denom = __expf(sv - m_final);
+    }
+  }
+  for (int s = 0; s < num_splits; ++s) {
+    const int64_t idx = (static_cast<int64_t>(s) * total_q) * Hq + base;
+    if (partial_l[idx] > 0.f && m_final > -INFINITY) {
+      denom += __expf(partial_m[idx] - m_final) * partial_l[idx];
+    }
+  }
+  const float inv = (denom > 0.f && m_final > -INFINITY) ? (1.f / denom) : 0.f;
+  T* orow = out + base * kD;
+  for (int d = tid; d < kD; d += nthreads) {
+    float acc = 0.f;
+    if (inv > 0.f) {
+      for (int s = 0; s < num_splits; ++s) {
+        const int64_t idx = (static_cast<int64_t>(s) * total_q) * Hq + base;
+        if (partial_l[idx] > 0.f) {
+          const float w = __expf(partial_m[idx] - m_final);
+          acc += w * partial_out[idx * kD + d];
+        }
+      }
+      acc *= inv;
+    }
+    orow[d] = Conv<T>::FromFloat(acc);
   }
 }
 
@@ -701,6 +874,7 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
   int64_t q_len = 0;
   int64_t k_seq_start = 0;
   int64_t k_len = 0;
+  int64_t prefix_len = 0;
   if (p.is_ragged) {
     int64_t tile = blockIdx.x;
     int found = -1;
@@ -722,11 +896,17 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
       return;
     }
     b = found;
-    const void* cu_k_use = (cu_k != nullptr) ? cu_k : cu_q;
-    const int64_t ks = LoadIndex(cu_k_use, p.idx_is64, b);
-    const int64_t ke = LoadIndex(cu_k_use, p.idx_is64, b + 1);
-    k_seq_start = ks;
-    k_len = ke - ks;
+    if (p.is_paged) {
+      prefix_len = LoadIndex(p.prefix_lens, p.pl_is64, b);
+      k_seq_start = q_seq_start;  // suffix KV rows align with the query rows
+      k_len = prefix_len + q_len;
+    } else {
+      const void* cu_k_use = (cu_k != nullptr) ? cu_k : cu_q;
+      const int64_t ks = LoadIndex(cu_k_use, p.idx_is64, b);
+      const int64_t ke = LoadIndex(cu_k_use, p.idx_is64, b + 1);
+      k_seq_start = ks;
+      k_len = ke - ks;
+    }
   } else {
     b = blockIdx.z;
     // Heaviest (largest q_local_start) tiles first: with causal masking they
@@ -886,8 +1066,12 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
         uint4 raw_k = make_uint4(0u, 0u, 0u, 0u);
         uint4 raw_v = make_uint4(0u, 0u, 0u, 0u);
         if (d0 < kD && k_row < k_limit) {
-          raw_k = *reinterpret_cast<const uint4*>(k_base + k_row * kv_row_stride + d0);
-          raw_v = *reinterpret_cast<const uint4*>(v_base + k_row * kv_row_stride + d0);
+          const T* k_ptr;
+          const T* v_ptr;
+          KvRowPtrs<T>(p, b, hkv, prefix_len, k_row, k_base, v_base, kv_row_stride, kD, k_ptr,
+                       v_ptr);
+          raw_k = *reinterpret_cast<const uint4*>(k_ptr + d0);
+          raw_v = *reinterpret_cast<const uint4*>(v_ptr + d0);
         }
         *reinterpret_cast<uint4*>(&sK[kk * kPad + d0]) = raw_k;
         *reinterpret_cast<uint4*>(&sV[kk * kPad + d0]) = raw_v;
@@ -1109,24 +1293,42 @@ void LaunchTcKernel(const T* q, const T* k, const T* v, T* out, AttentionPrefill
 template <typename T, int kD>
 void LaunchForD(const T* q, const T* k, const T* v, T* out, const AttentionPrefillParams& p,
                 const void* cu_q, const void* cu_k, int64_t q_tokens, cudaStream_t stream) {
-  if constexpr (!std::is_same_v<T, float>) {
-    // 4-warp CTAs (64 query rows) with Q in registers and K/V in row-major
-    // shared memory: for D <= 128 the shared footprint is 2 * kBK * kPad
-    // halves (34 KB at D=128, kBK=64), allowing 2 CTAs per SM for latency
-    // hiding across softmax / mma phases.
-    constexpr int kBK = (kD == 256) ? 32 : 64;
-    LaunchTcKernel<T, kD, kBK, 4>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
-    return;
-  }
-
   constexpr int kBQ = (kD == 256) ? 16 : 32;
   constexpr int kBK = (kD == 256) ? 32 : 64;
-  constexpr int kQPad = kBQ + 4;
+  constexpr int kQPad = kBQ + (std::is_same_v<T, float> ? 4 : 8);
   constexpr int kKPad = kBK + 2;
   constexpr int kPPad = kBQ + 4;
   constexpr int kSmem =
       (kD * kQPad + kD * kKPad + kBK * kD) * static_cast<int>(sizeof(T)) +
       kBK * kPPad * static_cast<int>(sizeof(float));
+  if constexpr (kD != 72) {
+    if (p.split_k) {
+      // Split-K over KV tiles for short suffix queries over long paged prefixes:
+      // the generic kernel keeps the CTA count proportional to the prefix length.
+      auto kernel = AttentionPrefillKernel<T, kD, kBQ, kBK>;
+      TINYOPS_CHECK_CUDA_ERROR(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+      const int64_t grid_x = CeilDiv(q_tokens, kBQ) + p.num_batches;
+      dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(p.Hq),
+                static_cast<unsigned int>(p.num_kv_splits));
+      kernel<<<grid, 128, kSmem, stream>>>(q, k, v, out, p, cu_q, cu_k);
+      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      dim3 rgrid(static_cast<unsigned int>(p.total_q), static_cast<unsigned int>(p.Hq));
+      AttentionPrefillSplitKReduce<T, kD><<<rgrid, 128, 0, stream>>>(
+          p.partial_out, p.partial_m, p.partial_l, p.sink, out, p.total_q, p.Hq,
+          p.num_kv_splits);
+      TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      return;
+    }
+  }
+  if constexpr (!std::is_same_v<T, float>) {
+    // 4-warp CTAs (64 query rows) with Q in registers and K/V in row-major
+    // shared memory: for D <= 128 the shared footprint is 2 * kBK * kPad
+    // halves (34 KB at D=128, kBK=64), allowing 2 CTAs per SM for latency
+    // hiding across softmax / mma phases.
+    LaunchTcKernel<T, kD, kBK, 4>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+    return;
+  }
 
   auto kernel = AttentionPrefillKernel<T, kD, kBQ, kBK>;
   TINYOPS_CHECK_CUDA_ERROR(
@@ -1191,7 +1393,10 @@ template <typename scalar_t>
 void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                          torch::Tensor& out, bool is_causal, float sm_scale,
                          const std::optional<torch::Tensor>& cu_q,
-                         const std::optional<torch::Tensor>& cu_k, const float* sink) {
+                         const std::optional<torch::Tensor>& cu_k, const float* sink,
+                         const torch::Tensor* k_cache, const torch::Tensor* v_cache,
+                         const std::optional<torch::Tensor>& block_tables,
+                         const std::optional<torch::Tensor>& prefix_lens) {
   const scalar_t* qp = q.data_ptr<scalar_t>();
   const scalar_t* kp = k.data_ptr<scalar_t>();
   const scalar_t* vp = v.data_ptr<scalar_t>();
@@ -1201,18 +1406,38 @@ void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const t
   const int64_t Hq = q.size(1);
   const int64_t Hk = k.size(1);
   const int64_t group = Hq / Hk;
+  const bool is_paged = k_cache != nullptr;
+  const scalar_t* kcache_ptr =
+      is_paged ? k_cache->data_ptr<scalar_t>() : nullptr;
+  const scalar_t* vcache_ptr =
+      is_paged ? v_cache->data_ptr<scalar_t>() : nullptr;
+  const int64_t block_size = is_paged ? k_cache->size(2) : 0;
   std::vector<float> acc(static_cast<size_t>(D));
   std::vector<float> scores;
 
   auto process = [&](const scalar_t* qb, const scalar_t* kb, const scalar_t* vb, scalar_t* ob,
                      int64_t q_len, int64_t k_len, int64_t q_head_stride, int64_t q_row_stride,
-                     int64_t kv_head_stride, int64_t kv_row_stride) {
+                     int64_t kv_head_stride, int64_t kv_row_stride, int64_t prefix_len,
+                     const int64_t* bt_row) {
     for (int64_t hq = 0; hq < Hq; ++hq) {
       const int64_t hkv = hq / group;
+      const scalar_t* kbase = kb + hkv * kv_head_stride;
+      const scalar_t* vbase = vb + hkv * kv_head_stride;
+      auto kv_row = [&](int64_t j, const scalar_t*& krow, const scalar_t*& vrow) {
+        if (bt_row != nullptr && j < prefix_len) {
+          const int64_t blk = bt_row[j / block_size];
+          const int64_t off = j % block_size;
+          const int64_t idx = ((blk * Hk + hkv) * block_size + off) * D;
+          krow = kcache_ptr + idx;
+          vrow = vcache_ptr + idx;
+        } else {
+          const int64_t r = j - prefix_len;
+          krow = kbase + r * kv_row_stride;
+          vrow = vbase + r * kv_row_stride;
+        }
+      };
       for (int64_t i = 0; i < q_len; ++i) {
         const scalar_t* qrow = qb + hq * q_head_stride + i * q_row_stride;
-        const scalar_t* kbase = kb + hkv * kv_head_stride;
-        const scalar_t* vbase = vb + hkv * kv_head_stride;
         int64_t k_max = k_len;
         if (is_causal) {
           const int64_t lim = i + (k_len - q_len) + 1;
@@ -1221,7 +1446,9 @@ void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const t
         scores.assign(static_cast<size_t>(k_max), 0.f);
         float mx = -INFINITY;
         for (int64_t j = 0; j < k_max; ++j) {
-          const scalar_t* krow = kbase + j * kv_row_stride;
+          const scalar_t* krow;
+          const scalar_t* vrow;
+          kv_row(j, krow, vrow);
           float dot = 0.f;
           for (int64_t d = 0; d < D; ++d) {
             dot += static_cast<float>(qrow[d]) * static_cast<float>(krow[d]);
@@ -1250,7 +1477,9 @@ void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const t
         if (total > 0.f) {
           for (int64_t j = 0; j < k_max; ++j) {
             const float w = scores[static_cast<size_t>(j)] * key_scale / total;
-            const scalar_t* vrow = vbase + j * kv_row_stride;
+            const scalar_t* krow;
+            const scalar_t* vrow;
+            kv_row(j, krow, vrow);
             for (int64_t d = 0; d < D; ++d) {
               acc[static_cast<size_t>(d)] += w * static_cast<float>(vrow[d]);
             }
@@ -1272,7 +1501,24 @@ void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const t
     const int64_t kv_batch = Hk * Sk * D;
     for (int64_t b = 0; b < B; ++b) {
       process(qp + b * q_batch, kp + b * kv_batch, vp + b * kv_batch, op + b * q_batch, Sq, Sk,
-              Sq * D, D, Sk * D, D);
+              Sq * D, D, Sk * D, D, 0, nullptr);
+    }
+  } else if (is_paged) {
+    const auto offs_q = ReadOffsetsCpu(*cu_q);
+    const auto offs_pl = ReadOffsetsCpu(*prefix_lens);
+    const auto offs_bt = ReadOffsetsCpu(*block_tables);
+    const int64_t max_blocks = block_tables->size(1);
+    const int64_t B = static_cast<int64_t>(offs_q.size()) - 1;
+    for (int64_t b = 0; b < B; ++b) {
+      const int64_t qs = offs_q[static_cast<size_t>(b)];
+      const int64_t ql = offs_q[static_cast<size_t>(b + 1)] - qs;
+      if (ql <= 0) {
+        continue;
+      }
+      const int64_t prefix_len = offs_pl[static_cast<size_t>(b)];
+      const int64_t* bt_row = offs_bt.data() + b * max_blocks;
+      process(qp + qs * Hq * D, kp + qs * Hk * D, vp + qs * Hk * D, op + qs * Hq * D, ql,
+              prefix_len + ql, D, Hq * D, D, Hk * D, prefix_len, bt_row);
     }
   } else {
     const auto offs_q = ReadOffsetsCpu(*cu_q);
@@ -1285,7 +1531,7 @@ void AttentionPrefillCpu(const torch::Tensor& q, const torch::Tensor& k, const t
       const int64_t kl = offs_k[static_cast<size_t>(b + 1)] - ks;
       if (ql > 0) {
         process(qp + qs * Hq * D, kp + ks * Hk * D, vp + ks * Hk * D, op + qs * Hq * D, ql, kl, D,
-                Hq * D, D, Hk * D);
+                Hq * D, D, Hk * D, 0, nullptr);
       }
     }
   }
@@ -1327,7 +1573,12 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
                                const torch::Tensor& v, bool is_causal, double sm_scale,
                                const std::optional<torch::Tensor>& cu_seqlens_q,
                                const std::optional<torch::Tensor>& cu_seqlens_k,
-                               const std::optional<torch::Tensor>& sink) {
+                               const std::optional<torch::Tensor>& sink,
+                               const std::optional<torch::Tensor>& k_cache,
+                               const std::optional<torch::Tensor>& v_cache,
+                               const std::optional<torch::Tensor>& block_tables,
+                               const std::optional<torch::Tensor>& prefix_lens,
+                               int64_t kv_splits) {
   TORCH_CHECK(q.dim() == 3 || q.dim() == 4,
               "attention_prefill: q must be 4-D (B, Hq, Sq, D) or 3-D (Tq, Hq, D)");
   TORCH_CHECK(k.dim() == q.dim() && v.dim() == q.dim(),
@@ -1375,6 +1626,59 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
     TORCH_CHECK(k.size(2) == v.size(2), "attention_prefill: k and v must have the same seq length");
   }
 
+  const bool has_paged = k_cache.has_value() || v_cache.has_value() ||
+                         block_tables.has_value() || prefix_lens.has_value();
+  const int64_t num_batches = is_ragged ? cu_seqlens_q->numel() - 1 : q.size(0);
+  if (has_paged) {
+    TORCH_CHECK(k_cache.has_value() && v_cache.has_value() && block_tables.has_value() &&
+                    prefix_lens.has_value(),
+                "attention_prefill: paged prefix KV requires k_cache, v_cache, block_tables "
+                "and prefix_lens together");
+    TORCH_CHECK(is_ragged, "attention_prefill: paged prefix KV requires ragged 3-D inputs");
+    TORCH_CHECK(!cu_seqlens_k.has_value(),
+                "attention_prefill: cu_seqlens_k must be None with paged prefix KV");
+    const torch::Tensor& kc = *k_cache;
+    const torch::Tensor& vc = *v_cache;
+    TORCH_CHECK(kc.dim() == 4 && vc.dim() == 4,
+                "attention_prefill: k_cache/v_cache must be 4-D (num_blocks, Hk, block_size, D)");
+    TORCH_CHECK(kc.sizes() == vc.sizes(),
+                "attention_prefill: k_cache and v_cache must have the same shape");
+    TORCH_CHECK(kc.size(1) == Hk && kc.size(3) == head_dim && kc.size(2) > 0,
+                "attention_prefill: k_cache/v_cache must be (num_blocks, ", Hk, ", block_size, ",
+                head_dim, "), got ", kc.sizes());
+    TORCH_CHECK(kc.scalar_type() == dtype && vc.scalar_type() == dtype,
+                "attention_prefill: k_cache/v_cache must have the same dtype as q");
+    TORCH_CHECK(kc.device() == q.device() && vc.device() == q.device(),
+                "attention_prefill: k_cache/v_cache must be on the same device as q");
+    TORCH_CHECK(kc.is_contiguous() && vc.is_contiguous(),
+                "attention_prefill: k_cache/v_cache must be contiguous");
+    const torch::Tensor& bt = *block_tables;
+    const torch::Tensor& pl = *prefix_lens;
+    TORCH_CHECK(bt.dim() == 2 && bt.size(0) == num_batches,
+                "attention_prefill: block_tables must have shape (", num_batches, ", max_blocks), got ",
+                bt.sizes());
+    TORCH_CHECK(bt.scalar_type() == at::kInt || bt.scalar_type() == at::kLong,
+                "attention_prefill: block_tables must be int32 or int64");
+    TORCH_CHECK(bt.is_contiguous() && bt.device() == q.device(),
+                "attention_prefill: block_tables must be contiguous on the same device as q");
+    TORCH_CHECK(pl.dim() == 1 && pl.size(0) == num_batches,
+                "attention_prefill: prefix_lens must have shape (", num_batches, ",), got ",
+                pl.sizes());
+    TORCH_CHECK(pl.scalar_type() == at::kInt || pl.scalar_type() == at::kLong,
+                "attention_prefill: prefix_lens must be int32 or int64");
+    TORCH_CHECK(pl.is_contiguous() && pl.device() == q.device(),
+                "attention_prefill: prefix_lens must be contiguous on the same device as q");
+    TORCH_CHECK(k.size(0) == q.size(0) && v.size(0) == q.size(0),
+                "attention_prefill: suffix k/v must match the query token count with paged KV");
+  }
+
+  TORCH_CHECK(kv_splits >= 0 && kv_splits <= 64,
+              "attention_prefill: kv_splits must be in [0, 64], got ", kv_splits);
+  if (kv_splits > 1) {
+    TORCH_CHECK(has_paged && is_ragged,
+                "attention_prefill: kv_splits > 1 requires paged prefix KV with ragged 3-D inputs");
+  }
+
   const bool has_sink = sink.has_value() && sink->defined();
   if (has_sink) {
     TORCH_CHECK(sink->dim() == 1 && sink->size(0) == Hq,
@@ -1394,21 +1698,26 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
   const int64_t group = Hq / Hk;
   if (q.is_cpu()) {
     const float* sink_ptr = has_sink ? sink->data_ptr<float>() : nullptr;
+    const torch::Tensor* kc_ptr = has_paged ? &(*k_cache) : nullptr;
+    const torch::Tensor* vc_ptr = has_paged ? &(*v_cache) : nullptr;
     if (is_ragged) {
       AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_prefill_cpu",
                                       [&] {
-                                        AttentionPrefillCpu<scalar_t>(q, k, v, out, is_causal,
-                                                                      static_cast<float>(sm_scale),
-                                                                      cu_seqlens_q, cu_seqlens_k,
-                                                                      sink_ptr);
+                                        AttentionPrefillCpu<scalar_t>(
+                                            q, k, v, out, is_causal,
+                                            static_cast<float>(sm_scale), cu_seqlens_q,
+                                            cu_seqlens_k, sink_ptr, kc_ptr, vc_ptr,
+                                            has_paged ? block_tables : std::nullopt,
+                                            has_paged ? prefix_lens : std::nullopt);
                                       });
     } else {
       AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, dtype, "attention_prefill_cpu",
                                       [&] {
-                                        AttentionPrefillCpu<scalar_t>(q, k, v, out, is_causal,
-                                                                      static_cast<float>(sm_scale),
-                                                                      std::nullopt, std::nullopt,
-                                                                      sink_ptr);
+                                        AttentionPrefillCpu<scalar_t>(
+                                            q, k, v, out, is_causal,
+                                            static_cast<float>(sm_scale), std::nullopt,
+                                            std::nullopt, sink_ptr, nullptr, nullptr,
+                                            std::nullopt, std::nullopt);
                                       });
     }
     return out;
@@ -1429,12 +1738,47 @@ torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
   params.is_ragged = is_ragged;
   params.is_causal = is_causal;
   params.idx_is64 = is_ragged && (cu_seqlens_q->scalar_type() == at::kLong);
+  params.is_paged = has_paged;
+  params.bt_is64 = has_paged && block_tables->scalar_type() == at::kLong;
+  params.pl_is64 = has_paged && prefix_lens->scalar_type() == at::kLong;
+  params.block_size = has_paged ? k_cache->size(2) : 0;
+  params.max_blocks = has_paged ? block_tables->size(1) : 0;
   params.sm_scale = static_cast<float>(sm_scale);
   params.sink = has_sink ? sink->data_ptr<float>() : nullptr;
+  params.k_cache = has_paged ? k_cache->data_ptr() : nullptr;
+  params.v_cache = has_paged ? v_cache->data_ptr() : nullptr;
+  params.block_tables = has_paged ? block_tables->data_ptr() : nullptr;
+  params.prefix_lens = has_paged ? prefix_lens->data_ptr() : nullptr;
 
   const void* cu_q_ptr = is_ragged ? cu_seqlens_q->data_ptr() : nullptr;
   const void* cu_k_ptr = (is_ragged && cu_seqlens_k.has_value()) ? cu_seqlens_k->data_ptr() : nullptr;
   const int64_t q_tokens = is_ragged ? q.size(0) : 0;
+
+  // Split-K workspace (only for paged ragged inputs with kv_splits > 1 and a
+  // supported head_dim; D=72 keeps the regular path).
+  const bool split_k = kv_splits > 1 && has_paged && is_ragged && head_dim != 72;
+  torch::Tensor partial_out;
+  torch::Tensor partial_m;
+  torch::Tensor partial_l;
+  if (split_k) {
+    const auto f32 = q.options().dtype(at::kFloat);
+    partial_out = torch::empty({kv_splits, q_tokens, Hq, head_dim}, f32);
+    partial_m = torch::empty({kv_splits, q_tokens, Hq}, f32);
+    partial_l = torch::empty({kv_splits, q_tokens, Hq}, f32);
+    params.split_k = true;
+    params.num_kv_splits = static_cast<int>(kv_splits);
+    params.total_q = q_tokens;
+    params.partial_out = partial_out.data_ptr<float>();
+    params.partial_m = partial_m.data_ptr<float>();
+    params.partial_l = partial_l.data_ptr<float>();
+  } else {
+    params.split_k = false;
+    params.num_kv_splits = 1;
+    params.total_q = q_tokens;
+    params.partial_out = nullptr;
+    params.partial_m = nullptr;
+    params.partial_l = nullptr;
+  }
 
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::kHalf, at::kBFloat16, dtype, "attention_prefill_cuda", [&] {

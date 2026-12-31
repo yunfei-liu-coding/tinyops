@@ -548,13 +548,30 @@ torch::Tensor Linear(const torch::Tensor& x, const torch::Tensor& weight,
  * \param cu_seqlens_k Optional int32/int64 (B + 1,) ragged key/value offsets.
  * \param sink Optional contiguous float32 (Hq,) attention-sink logits: a virtual
  *        key added to the softmax denominator (no value contribution).
+ * \param k_cache,v_cache Optional paged KV cache (num_blocks, Hk, block_size, D)
+ *        holding each sequence's cached prefix tokens.
+ * \param block_tables Optional int32/int64 (B, max_blocks) physical block ids per
+ *        sequence (row b maps to sequence b of the ragged query batch).
+ * \param prefix_lens Optional int32/int64 (B,) cached prefix token count per
+ *        sequence; with paged KV the suffix ``k`` / ``v`` rows align 1:1 with the
+ *        query rows (``cu_seqlens_q``), so key ``j`` comes from the paged cache
+ *        for ``j < prefix_len`` and from the suffix rows afterwards.
+ * \param kv_splits Optional number of KV-tile splits (>1 enables the split-K
+ *        path, paged ragged inputs only): KV tiles are partitioned across CTAs
+ *        and combined by a reduction kernel, for short suffix queries over long
+ *        cached prefixes.
  * \return A newly allocated tensor with q's shape, dtype and device.
  */
 torch::Tensor AttentionPrefill(const torch::Tensor& q, const torch::Tensor& k,
                                const torch::Tensor& v, bool is_causal, double sm_scale,
                                const std::optional<torch::Tensor>& cu_seqlens_q,
                                const std::optional<torch::Tensor>& cu_seqlens_k,
-                               const std::optional<torch::Tensor>& sink);
+                               const std::optional<torch::Tensor>& sink,
+                               const std::optional<torch::Tensor>& k_cache,
+                               const std::optional<torch::Tensor>& v_cache,
+                               const std::optional<torch::Tensor>& block_tables,
+                               const std::optional<torch::Tensor>& prefix_lens,
+                               int64_t kv_splits);
 
 /*!
  * \brief Vision patch embedding with non-overlapping kernels (kernel == stride).

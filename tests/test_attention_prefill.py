@@ -352,3 +352,195 @@ def test_sink_cuda_graph(dtype):
     torch.cuda.synchronize()
     ref2 = tinyops.attention_prefill(q, k, v, is_causal=True, sink=sink)
     torch.testing.assert_close(out, ref2, **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+def test_paged_prefix_matches_gathered_reference(device, dtype, head_dim, idx_dtype):
+    torch.manual_seed(4)
+    block_size = 4
+    # (prefix_len, suffix_len) per sequence: zero prefix, block-aligned and partial-block.
+    specs = [(8, 5), (0, 3), (6, 4), (12, 1)]
+    B = len(specs)
+    Hq, Hk = 4, 2
+    max_blocks = 8
+    suffix_lens = torch.tensor([s for _, s in specs])
+    cu_q = torch.tensor([0] + suffix_lens.cumsum(0).tolist(), dtype=torch.int32)
+    Tq = int(cu_q[-1])
+    q = torch.randn(Tq, Hq, head_dim, device=device, dtype=torch.float32).to(dtype)
+    k_suf = torch.randn(Tq, Hk, head_dim, device=device, dtype=torch.float32).to(dtype)
+    v_suf = torch.randn(Tq, Hk, head_dim, device=device, dtype=torch.float32).to(dtype)
+    num_blocks = 16
+    k_cache = torch.randn(
+        num_blocks, Hk, block_size, head_dim, device=device, dtype=torch.float32
+    ).to(dtype)
+    v_cache = torch.randn(
+        num_blocks, Hk, block_size, head_dim, device=device, dtype=torch.float32
+    ).to(dtype)
+    perm = torch.randperm(num_blocks)
+    block_tables = torch.full((B, max_blocks), -1, dtype=torch.int32)
+    prefix_lens = []
+    next_block = 0
+    for b, (plen, _) in enumerate(specs):
+        prefix_lens.append(plen)
+        for bi in range((plen + block_size - 1) // block_size):
+            block_tables[b, bi] = int(perm[next_block])
+            next_block += 1
+    out = tinyops.attention_prefill(
+        q,
+        k_suf,
+        v_suf,
+        is_causal=True,
+        cu_seqlens_q=cu_q.to(device),
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_tables=block_tables.to(device=device, dtype=idx_dtype),
+        prefix_lens=torch.tensor(prefix_lens, dtype=idx_dtype, device=device),
+    )
+    # Reference: gather the cached prefix KV into contiguous ragged tensors.
+    k_parts, v_parts, cu_k = [], [], [0]
+    offq = cu_q.tolist()
+    for b, (plen, _) in enumerate(specs):
+        if plen > 0:
+            positions = torch.arange(plen)
+            block_ids = block_tables[b, positions // block_size].to(torch.int64).to(device)
+            offsets = (positions % block_size).to(device)
+            k_parts.append(k_cache[block_ids, :, offsets, :])
+            v_parts.append(v_cache[block_ids, :, offsets, :])
+        k_parts.append(k_suf[offq[b] : offq[b + 1]])
+        v_parts.append(v_suf[offq[b] : offq[b + 1]])
+        cu_k.append(cu_k[-1] + plen + offq[b + 1] - offq[b])
+    ref = tinyops.attention_prefill(
+        q,
+        torch.cat(k_parts, dim=0),
+        torch.cat(v_parts, dim=0),
+        is_causal=True,
+        cu_seqlens_q=cu_q.to(device),
+        cu_seqlens_k=torch.tensor(cu_k, dtype=torch.int32, device=device),
+    )
+    assert out.shape == q.shape and out.dtype == dtype
+    torch.testing.assert_close(out.cpu(), ref.cpu(), **TOL[dtype])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("head_dim", [32, 64, 128, 256])
+@pytest.mark.parametrize("kv_splits", [2, 4, 8])
+def test_paged_prefix_split_k(device, dtype, head_dim, kv_splits):
+    torch.manual_seed(11)
+    block_size = 4
+    specs = [(160, 5), (0, 3), (72, 4), (256, 2)]
+    B = len(specs)
+    Hq, Hk = 4, 2
+    max_blocks = 70
+    suffix_lens = torch.tensor([s for _, s in specs])
+    cu_q = torch.tensor([0] + suffix_lens.cumsum(0).tolist(), dtype=torch.int32)
+    Tq = int(cu_q[-1])
+    q = torch.randn(Tq, Hq, head_dim, device=device, dtype=torch.float32).to(dtype)
+    k_suf = torch.randn(Tq, Hk, head_dim, device=device, dtype=torch.float32).to(dtype)
+    v_suf = torch.randn(Tq, Hk, head_dim, device=device, dtype=torch.float32).to(dtype)
+    num_blocks = 160
+    k_cache = torch.randn(
+        num_blocks, Hk, block_size, head_dim, device=device, dtype=torch.float32
+    ).to(dtype)
+    v_cache = torch.randn(
+        num_blocks, Hk, block_size, head_dim, device=device, dtype=torch.float32
+    ).to(dtype)
+    sink = torch.randn(Hq, device=device, dtype=torch.float32)
+    perm = torch.randperm(num_blocks)
+    block_tables = torch.full((B, max_blocks), -1, dtype=torch.int32)
+    prefix_lens = []
+    next_block = 0
+    for b, (plen, _) in enumerate(specs):
+        prefix_lens.append(plen)
+        for bi in range((plen + block_size - 1) // block_size):
+            block_tables[b, bi] = int(perm[next_block])
+            next_block += 1
+    out = tinyops.attention_prefill(
+        q,
+        k_suf,
+        v_suf,
+        is_causal=True,
+        cu_seqlens_q=cu_q.to(device),
+        sink=sink,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        block_tables=block_tables.to(device=device, dtype=torch.int32),
+        prefix_lens=torch.tensor(prefix_lens, dtype=torch.int32, device=device),
+        kv_splits=kv_splits,
+    )
+    k_parts, v_parts, cu_k = [], [], [0]
+    offq = cu_q.tolist()
+    for b, (plen, _) in enumerate(specs):
+        if plen > 0:
+            positions = torch.arange(plen)
+            block_ids = block_tables[b, positions // block_size].to(torch.int64).to(device)
+            offsets = (positions % block_size).to(device)
+            k_parts.append(k_cache[block_ids, :, offsets, :])
+            v_parts.append(v_cache[block_ids, :, offsets, :])
+        k_parts.append(k_suf[offq[b] : offq[b + 1]])
+        v_parts.append(v_suf[offq[b] : offq[b + 1]])
+        cu_k.append(cu_k[-1] + plen + offq[b + 1] - offq[b])
+    ref = tinyops.attention_prefill(
+        q,
+        torch.cat(k_parts, dim=0),
+        torch.cat(v_parts, dim=0),
+        is_causal=True,
+        cu_seqlens_q=cu_q.to(device),
+        cu_seqlens_k=torch.tensor(cu_k, dtype=torch.int32, device=device),
+        sink=sink,
+    )
+    torch.testing.assert_close(out.cpu(), ref.cpu(), **TOL[dtype])
+
+
+def test_paged_validation():
+    q = torch.randn(6, 4, 32)
+    k = torch.randn(6, 2, 32)
+    v = torch.randn(6, 2, 32)
+    cu = torch.tensor([0, 3, 6], dtype=torch.int32)
+    kc = torch.randn(4, 2, 4, 32)
+    vc = torch.randn(4, 2, 4, 32)
+    bt = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    pl = torch.tensor([4, 0], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="requires k_cache, v_cache, block_tables"):
+        tinyops.attention_prefill(q, k, v, cu_seqlens_q=cu, k_cache=kc, v_cache=vc)
+    with pytest.raises(RuntimeError, match="requires ragged 3-D inputs"):
+        tinyops.attention_prefill(
+            torch.randn(2, 4, 3, 32),
+            torch.randn(2, 2, 3, 32),
+            torch.randn(2, 2, 3, 32),
+            k_cache=kc,
+            v_cache=vc,
+            block_tables=bt,
+            prefix_lens=pl,
+        )
+    with pytest.raises(RuntimeError, match="cu_seqlens_k must be None with paged"):
+        tinyops.attention_prefill(
+            q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu, k_cache=kc, v_cache=vc,
+            block_tables=bt, prefix_lens=pl,
+        )
+    with pytest.raises(RuntimeError, match="k_cache and v_cache must have the same shape"):
+        tinyops.attention_prefill(
+            q, k, v, cu_seqlens_q=cu, k_cache=kc.transpose(1, 2), v_cache=vc,
+            block_tables=bt, prefix_lens=pl,
+        )
+    with pytest.raises(RuntimeError, match="k_cache/v_cache must be contiguous"):
+        tinyops.attention_prefill(
+            q, k, v, cu_seqlens_q=cu,
+            k_cache=torch.randn(4, 2, 32, 4).transpose(2, 3), v_cache=vc,
+            block_tables=bt, prefix_lens=pl,
+        )
+    with pytest.raises(RuntimeError, match="block_tables must have shape"):
+        tinyops.attention_prefill(
+            q, k, v, cu_seqlens_q=cu, k_cache=kc, v_cache=vc,
+            block_tables=bt[:1], prefix_lens=pl,
+        )
+    with pytest.raises(RuntimeError, match="kv_splits > 1 requires paged prefix KV"):
+        tinyops.attention_prefill(q, k, v, cu_seqlens_q=cu, kv_splits=4)
+    with pytest.raises(RuntimeError, match="kv_splits must be in"):
+        tinyops.attention_prefill(
+            q, k, v, cu_seqlens_q=cu, k_cache=kc, v_cache=vc,
+            block_tables=bt, prefix_lens=pl, kv_splits=65,
+        )
