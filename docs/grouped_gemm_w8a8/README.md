@@ -41,9 +41,9 @@ grouped_gemm_w8a8(x_q, x_scale, w_q, w_scale, expert_ids, block_m,
 
 ### CUDA：手写 int8 Tensor Core kernel（`mma.sync.m16n8k32`）+ 融合反量化/bias
 
-- **tile**：`BN = 64`、`BK = 32`、4 warps（128 线程）；`BM = block_m ∈ {16, 32, 64}`，`grid = (ceil(N / 64), num_blocks)`，每个 CUDA block 对应一个 `block_m × 64` 输出 tile 和 `expert_ids[blockIdx.y]` 指定的 expert。warp 划分：`kWarpsM = BM / 16`、`kWarpsN = 4 / kWarpsM`、`kNTiles = 64 / kWarpsN / 8`（`BM=16/32/64` 分别每线程 2/4/8 个 `16x8` 累加块）。
+- **tile**：`BK = 32`；`block_m == 64` 走宽 tile kernel `GroupedGemmW8A8WideKernel<out_t, BN, Threads>`：`BN = 128`（8 warps / 256 threads）或 `BN = 256`（16 warps / 512 threads，当 `num_blocks * ceil(N/256) >= 64` 时），4 个 warp 沿 M 各负责 16 行、其余沿 N 切分，每 warp 8 个 `16x8`（`m16n8k32`）累加块，16B `uint4` 预取 K tile 与 MMA 重叠；`block_m ∈ {16, 32}` 保留 4-warp `BN=64` kernel。`grid = (ceil(N / BN), num_blocks)`，每个 CUDA block 对应一个 `block_m × BN` 输出 tile 和 `expert_ids[blockIdx.y]` 指定的 expert。
 - **无效 block 快速返回**：`e < 0 || e >= E || m0 >= num_rows` 时直接按输出坐标写 0（不加 bias）并返回，不做任何权重读取；有效 block 中 `r >= num_rows` 的行在 epilogue 也写 0。`num_rows` 在 kernel 内读设备端标量，无 host 同步、兼容 CUDA Graph。
-- **A / B tile 加载**：A（`BM × 32` int8 字节）每线程按 4 字节字加载（`BM=16/32/64` 每线程 1/2/4 字），`gm >= M` 的行置 0；B（`64 × 32` int8 字节）每线程负责一个输出通道 `n = n0 + (tid & 63)` 与 16 字节半行 `kh = tid >> 6`，用 `uint4` 一次加载 16 字节写入 smem（行步长 12 个 4 字节字 = 48 字节，16 字节对齐且 `ldmatrix` 无 bank conflict），`n >= N` 的通道置 0。
+- **A / B tile 加载**：宽 tile 路径中每行 K tile 为 32 字节 = 2 个 `uint4`；A（64×32 字节，128 个 `uint4`）由前 128 个线程预取，B（`BN×32` 字节，`BN*2` 个 `uint4`）由全部线程预取，`gm >= num_rows` / `gn >= N` 的 chunk 置 0；写入 smem 行步长 12 个 4 字节字（48 字节，`ldmatrix` 无 bank conflict）。`block_m=16/32` 的 4-warp 路径沿用 4 字节字加载 A 与每线程 `uint4` 加载 B。
 - **`ldmatrix` + `mma`**：复用 `awq.h` 中的 `LdMatrixX4`（A）、`LdMatrixX2`（B）与 `MmaInt8::Run`（`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`），int32 累加器 `iacc[kNTiles][4]`。
 - **epilogue**：每个累加元素 `fp32(iacc) * (x_scale[r] * w_scale[e, n]) + bias[e, n]`，fp32 单次舍入写回 `out_dtype`。对任意 `N`（含奇数）安全：`StoreOutPairChecked` / `LoadBiasPairChecked` 在相邻元素越界或地址未对齐时退化为标量读写。
 - **Tensor Core 路径条件**：`block_m ∈ {16, 32, 64}`、`K > 0 && K % 32 == 0`、`x_q` / `w_q` 16 字节对齐且 `num_blocks <= 65535`；否则走 naive 回退。
@@ -75,15 +75,15 @@ grouped_gemm_w8a8(x_q, x_scale, w_q, w_scale, expert_ids, block_m,
 
 | tokens | active_rows | tinyops (ms) | tinyops TOPS | torch (ms) | torch TOPS | speedup |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 512 | 0.1089 | 24.65 | 0.8843 | 3.04 | 8.12x |
-| 32 | 3,968 | 0.7064 | 29.45 | 3.7718 | 5.52 | 5.34x |
-| 128 | 4,096 | 0.7354 | 29.20 | 3.7453 | 5.73 | 5.09x |
-| 512 | 6,080 | 0.7586 | 42.02 | 5.5204 | 5.77 | 7.28x |
+| 1 | 512 | 0.1086 | 24.72 | 0.9019 | 2.98 | 8.30x |
+| 32 | 3,968 | 0.6884 | 30.22 | 3.5993 | 5.78 | 5.23x |
+| 128 | 4,096 | 0.7043 | 30.49 | 3.7010 | 5.80 | 5.26x |
+| 512 | 6,080 | 0.7414 | 43.00 | 5.3501 | 5.96 | 7.22x |
 
 - 完整结果：[benchmark_results.md](../../benchmark/grouped_gemm_w8a8/benchmark_results.md)；曲线：[benchmark.png](../../benchmark/grouped_gemm_w8a8/benchmark.png)
-- decode（tokens=1，8 个 active expert 共 512 行）时受 8×16 = 128 个 block 的并行度与权重读取（约 21 MB）限制，tinyops 约 0.11 ms（~214 GB/s，24.65 TOPS），相对 torch 逐 expert 循环 8.1x；tokens=512 时算术强度提高，达到 42.0 TOPS（INT8 峰值的 15.1%），受单缓冲 smem 加载、每 tile 64 行与未做 split-K 限制。
-- torch 基线（逐 expert fp32 matmul，权重已预反量化）仅约 5.8 TFLOPS，瓶颈是小矩阵 GEMM 的 launch 开销与 cuBLAS 效率；tinyops 端到端加速 5.1–8.2x。
-- 后续优化方向：decode 小 active_rows 的 split-K、cp.async 双缓冲、更大 BN tile 与 persistent kernel。
+- 宽 tile（`BN=256` 对 tokens>=32）+ 寄存器预取使 tokens=32/128/512 相对原 `BN=64` 单缓冲路径提升约 3–4%（tokens=512 0.7586 → 0.7414 ms，43.0 TOPS），tokens=1 维持 `BN=128`（64 blocks / 0.1086 ms，24.7 TOPS，~215 GB/s）。
+- torch 基线（逐 expert fp32 matmul，权重已预反量化）仅约 5.8 TFLOPS，瓶颈是小矩阵 GEMM 的 launch 开销与 cuBLAS 效率；tinyops 端到端加速 5.1–8.3x。
+- 后续优化方向：decode 小 active_rows 的 split-K、cp.async 多级流水与 persistent kernel（当前受单次全局加载延迟与同步开销限制）。
 
 ### 复现
 

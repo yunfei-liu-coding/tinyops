@@ -666,6 +666,10 @@ void GroupedGemmCpu(const scalar_t* x, const scalar_t* w, const scalar_t* bias, 
   }
 }
 
+__device__ __forceinline__ bool IsAligned16Dev(const void* p) {
+  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
 template <typename scalar_t, int BM>
 __global__ void GroupedGemmTiledKernel(const scalar_t* __restrict__ x,
                                        const scalar_t* __restrict__ w,
@@ -786,6 +790,213 @@ __global__ void GroupedGemmTiledKernel(const scalar_t* __restrict__ x,
   }
 }
 
+// Wide fp32 SIMT kernel for block_m == 64: BN = 128 (256 threads) or 256
+// (512 threads), 4 x 8 register tile per thread. Each thread owns columns
+// interleaved by kColGroups (instead of a contiguous strip) so the padded
+// shared-memory reads stay bank-conflict free. K tiles are prefetched into
+// float4 registers and overlapped with the current tile's FMA loop.
+template <int kBNW, int kThreadsW>
+__global__ void GroupedGemmF32WideKernel(const float* __restrict__ x,
+                                         const float* __restrict__ w,
+                                         const float* __restrict__ bias, float* __restrict__ y,
+                                         int64_t M, int64_t N, int64_t K, int64_t E,
+                                         const void* __restrict__ expert_ids, bool ids64,
+                                         const void* __restrict__ num_rows_ptr, bool nr64) {
+  constexpr int kBM = 64;
+  constexpr int kBK = 32;
+  constexpr int kPad = kBK + 1;
+  constexpr int kTM = 4;
+  constexpr int kTN = 8;
+  constexpr int kColGroups = kBNW / kTN;
+  constexpr int kRowGroups = kThreadsW / kColGroups;
+  static_assert(kRowGroups * kTM == kBM, "invalid row tile split");
+  constexpr int kAChunks = kBM * (kBK / 4);
+  constexpr int kBChunks = kBNW * (kBK / 4);
+  constexpr int kAIters = (kAChunks + kThreadsW - 1) / kThreadsW;
+  constexpr int kBIter = (kBChunks + kThreadsW - 1) / kThreadsW;
+  constexpr int kAGeneric = (kBM * kBK + kThreadsW - 1) / kThreadsW;
+  constexpr int kBGeneric = (kBNW * kBK + kThreadsW - 1) / kThreadsW;
+
+  __shared__ float sx[kBM * kPad];
+  __shared__ float sw[kBNW * kPad];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int col_group = tid % kColGroups;
+  const int row_group = tid / kColGroups;
+
+  const int64_t block_id = static_cast<int64_t>(blockIdx.x);
+  const int64_t n0 = static_cast<int64_t>(blockIdx.y) * kBNW;
+  const int64_t m0 = block_id * kBM;
+  const int64_t e = ReadIndex(expert_ids, block_id, ids64);
+  const int64_t nr = num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : M;
+  const int64_t limit = nr < M ? nr : M;
+
+  const int r0 = row_group * kTM;
+  if (e < 0 || e >= E || m0 >= limit) {
+#pragma unroll
+    for (int i = 0; i < kTM; ++i) {
+      const int64_t gr = m0 + r0 + i;
+      if (gr >= M) continue;
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        const int64_t gn = n0 + col_group + j * kColGroups;
+        if (gn < N) {
+          y[gr * N + gn] = 0.0f;
+        }
+      }
+    }
+    return;
+  }
+
+  const float* w_e = w + e * N * K;
+  float acc[kTM][kTN];
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) {
+      acc[i][j] = 0.0f;
+    }
+  }
+
+  auto compute_tile = [&]() {
+#pragma unroll
+    for (int kk = 0; kk < kBK; ++kk) {
+      float xv[kTM];
+      float wv[kTN];
+#pragma unroll
+      for (int i = 0; i < kTM; ++i) {
+        xv[i] = sx[(r0 + i) * kPad + kk];
+      }
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        wv[j] = sw[(col_group + j * kColGroups) * kPad + kk];
+      }
+#pragma unroll
+      for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+        for (int j = 0; j < kTN; ++j) {
+          acc[i][j] += xv[i] * wv[j];
+        }
+      }
+    }
+  };
+
+  const bool fast = K > 0 && (K % kBK) == 0 && IsAligned16Dev(x) && IsAligned16Dev(w);
+  if (fast) {
+    float4 ra[kAIters];
+    float4 rb[kBIter];
+    auto load_tile = [&](int64_t k0) {
+#pragma unroll
+      for (int it = 0; it < kAIters; ++it) {
+        const int idx = tid + it * kThreadsW;
+        if (idx < kAChunks) {
+          const int r = idx >> 3;
+          const int cq = idx & 7;
+          const int64_t gr = m0 + r;
+          ra[it] = gr < limit ? *reinterpret_cast<const float4*>(x + gr * K + k0 + cq * 4)
+                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+      }
+#pragma unroll
+      for (int it = 0; it < kBIter; ++it) {
+        const int idx = tid + it * kThreadsW;
+        if (idx < kBChunks) {
+          const int c = idx >> 3;
+          const int cq = idx & 7;
+          const int64_t gn = n0 + c;
+          rb[it] = gn < N ? *reinterpret_cast<const float4*>(w_e + gn * K + k0 + cq * 4)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+      }
+    };
+    auto store_tile = [&]() {
+#pragma unroll
+      for (int it = 0; it < kAIters; ++it) {
+        const int idx = tid + it * kThreadsW;
+        if (idx < kAChunks) {
+          const int r = idx >> 3;
+          const int cq = idx & 7;
+          float* dst = &sx[r * kPad + cq * 4];
+          dst[0] = ra[it].x;
+          dst[1] = ra[it].y;
+          dst[2] = ra[it].z;
+          dst[3] = ra[it].w;
+        }
+      }
+#pragma unroll
+      for (int it = 0; it < kBIter; ++it) {
+        const int idx = tid + it * kThreadsW;
+        if (idx < kBChunks) {
+          const int c = idx >> 3;
+          const int cq = idx & 7;
+          float* dst = &sw[c * kPad + cq * 4];
+          dst[0] = rb[it].x;
+          dst[1] = rb[it].y;
+          dst[2] = rb[it].z;
+          dst[3] = rb[it].w;
+        }
+      }
+    };
+    load_tile(0);
+    for (int64_t k0 = 0; k0 < K; k0 += kBK) {
+      store_tile();
+      __syncthreads();
+      if (k0 + kBK < K) {
+        load_tile(k0 + kBK);
+      }
+      compute_tile();
+      __syncthreads();
+    }
+  } else {
+    for (int64_t k0 = 0; k0 < K; k0 += kBK) {
+#pragma unroll
+      for (int it = 0; it < kAGeneric; ++it) {
+        const int idx = tid + it * kThreadsW;
+        if (idx < kBM * kBK) {
+          const int r = idx / kBK;
+          const int kk = idx % kBK;
+          const int64_t gr = m0 + r;
+          const int64_t gk = k0 + kk;
+          sx[r * kPad + kk] = (gr < limit && gk < K) ? x[gr * K + gk] : 0.0f;
+        }
+      }
+#pragma unroll
+      for (int it = 0; it < kBGeneric; ++it) {
+        const int idx = tid + it * kThreadsW;
+        if (idx < kBNW * kBK) {
+          const int c = idx / kBK;
+          const int kk = idx % kBK;
+          const int64_t gn = n0 + c;
+          const int64_t gk = k0 + kk;
+          sw[c * kPad + kk] = (gn < N && gk < K) ? w_e[gn * K + gk] : 0.0f;
+        }
+      }
+      __syncthreads();
+      compute_tile();
+      __syncthreads();
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {
+    const int64_t gr = m0 + r0 + i;
+    if (gr >= M) continue;
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) {
+      const int64_t gn = n0 + col_group + j * kColGroups;
+      if (gn >= N) continue;
+      float v = 0.0f;
+      if (gr < limit) {
+        v = acc[i][j];
+        if (bias != nullptr) {
+          v += bias[e * N + gn];
+        }
+      }
+      y[gr * N + gn] = v;
+    }
+  }
+}
+
 template <typename scalar_t>
 __global__ void GroupedGemmRowKernel(const scalar_t* __restrict__ x,
                                      const scalar_t* __restrict__ w,
@@ -816,10 +1027,6 @@ __global__ void GroupedGemmRowKernel(const scalar_t* __restrict__ x,
     acc += static_cast<float>(bias[e * N + n]);
   }
   y[r * N + n] = static_cast<scalar_t>(acc);
-}
-
-__device__ __forceinline__ bool IsAligned16Dev(const void* p) {
-  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
 // Wide Tensor Core path for float16 / bfloat16 with block_m == 64: BN = 128
@@ -1280,6 +1487,16 @@ void LaunchGroupedGemmCuda(const scalar_t* x, const scalar_t* w, const scalar_t*
       GroupedGemmTiledKernel<scalar_t, 32><<<grid, 128, 0, stream>>>(
           x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
     } else {
+      if constexpr (std::is_same_v<scalar_t, float>) {
+        const int64_t tiles128 = CeilDiv(N, 128);
+        if (tiles128 <= 65535) {
+          const dim3 wide_grid(static_cast<unsigned int>(num_blocks),
+                               static_cast<unsigned int>(tiles128));
+          GroupedGemmF32WideKernel<128, 256><<<wide_grid, 256, 0, stream>>>(
+              x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
+          return;
+        }
+      }
       GroupedGemmTiledKernel<scalar_t, 64><<<grid, 256, 0, stream>>>(
           x, w, bias, y, M, N, K, E, expert_ids, ids64, num_rows_ptr, nr64);
     }

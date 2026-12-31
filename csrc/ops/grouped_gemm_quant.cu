@@ -238,6 +238,172 @@ __global__ void GroupedGemmW8A8Kernel(const int8_t* __restrict__ xq,
   }
 }
 
+// Wide W8A8 Tensor Core kernel for block_m == 64: BN = 128 (8 warps) or 256
+// (16 warps), halving / quartering the number of x re-reads across N tiles.
+// Each 32-wide int8 K tile is prefetched into registers via 16-byte loads and
+// overlapped with the current tile's mma.sync.m16n8k32 (exact int32
+// accumulation, fp32 scale/bias epilogue rounded once to out_t).
+template <typename out_t, int kBNW, int kThreadsW>
+__global__ void GroupedGemmW8A8WideKernel(const int8_t* __restrict__ xq,
+                                          const float* __restrict__ x_scale,
+                                          const int8_t* __restrict__ wq,
+                                          const float* __restrict__ w_scale,
+                                          const void* __restrict__ bias, int bias_code,
+                                          const void* __restrict__ expert_ids, bool ids64,
+                                          const void* __restrict__ num_rows_ptr, bool nr64,
+                                          out_t* __restrict__ y, int64_t M, int64_t N, int64_t K,
+                                          int64_t E) {
+  constexpr int kBM = 64;
+  constexpr int kBK = 32;
+  constexpr int kStride = 12;
+  constexpr int kWarps = kThreadsW / 32;
+  constexpr int kWarpsM = kBM / 16;
+  constexpr int kWarpsN = kWarps / kWarpsM;
+  constexpr int kNTiles = kBNW / kWarpsN / 8;
+  static_assert(kNTiles == 8, "wide W8A8 kernel expects a 16x64 per-warp tile");
+  constexpr int kAChunks = kBM * 2;
+  constexpr int kBChunks = kBNW * 2;
+
+  __shared__ __align__(16) uint32_t sA[kBM * kStride];
+  __shared__ __align__(16) uint32_t sB[kBNW * kStride];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group_id = lane >> 2;
+  const int tid_in_group = lane & 3;
+  const int warp_m = warp / kWarpsN;
+  const int warp_n = warp % kWarpsN;
+
+  const int64_t block_id = static_cast<int64_t>(blockIdx.y);
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kBNW;
+  const int64_t m0 = block_id * kBM;
+  const int64_t e = ReadIndex(expert_ids, block_id, ids64);
+  const int64_t nr = num_rows_ptr != nullptr ? ReadIndex(num_rows_ptr, 0, nr64) : M;
+  const int64_t limit = nr < M ? nr : M;
+
+  const int row_a = warp_m * 16 + (lane & 15);
+  const int col_a = (lane >> 4) * 4;
+  const int row_b = warp_n * kNTiles * 8 + (lane & 7);
+  const int col_b = (lane & 8) ? 4 : 0;
+
+  const int64_t row_base = m0 + warp_m * 16;
+  const int64_t col_base = n0 + warp_n * kNTiles * 8;
+  const int64_t r0 = row_base + group_id;
+  const int64_t r1 = r0 + 8;
+
+  if (e < 0 || e >= E || m0 >= limit) {
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+      if (col >= N) continue;
+      if (r0 < M) StoreOutPairChecked<out_t>(y + r0 * N, col, N, 0.0f, 0.0f);
+      if (r1 < M) StoreOutPairChecked<out_t>(y + r1 * N, col, N, 0.0f, 0.0f);
+    }
+    return;
+  }
+
+  const int8_t* w_e = wq + e * N * K;
+  const float* ws_e = w_scale + e * N;
+
+  int32_t iacc[kNTiles][4];
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      iacc[nt][i] = 0;
+    }
+  }
+
+  auto mma_tile = [&]() {
+    uint32_t a[4];
+    LdMatrixX4(a, &sA[row_a * kStride + col_a]);
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      uint32_t b[2];
+      LdMatrixX2(b, &sB[(row_b + nt * 8) * kStride + col_b]);
+      MmaInt8::Run(iacc[nt], a, b);
+    }
+  };
+
+  uint4 ra = make_uint4(0u, 0u, 0u, 0u);
+  uint4 rb = make_uint4(0u, 0u, 0u, 0u);
+  auto load_tile = [&](int64_t k0) {
+    if (tid < kAChunks) {
+      const int r = tid >> 1;
+      const int cq = tid & 1;
+      const int64_t gr = m0 + r;
+      ra = gr < limit ? *reinterpret_cast<const uint4*>(xq + gr * K + k0 + cq * 16)
+                      : make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < kBChunks) {
+      const int c = tid >> 1;
+      const int cq = tid & 1;
+      const int64_t gn = n0 + c;
+      rb = gn < N ? *reinterpret_cast<const uint4*>(w_e + gn * K + k0 + cq * 16)
+                  : make_uint4(0u, 0u, 0u, 0u);
+    }
+  };
+  auto store_tile = [&]() {
+    if (tid < kAChunks) {
+      const int r = tid >> 1;
+      const int cq = tid & 1;
+      uint32_t* dst = &sA[r * kStride + cq * 4];
+      dst[0] = ra.x;
+      dst[1] = ra.y;
+      dst[2] = ra.z;
+      dst[3] = ra.w;
+    }
+    if (tid < kBChunks) {
+      const int c = tid >> 1;
+      const int cq = tid & 1;
+      uint32_t* dst = &sB[c * kStride + cq * 4];
+      dst[0] = rb.x;
+      dst[1] = rb.y;
+      dst[2] = rb.z;
+      dst[3] = rb.w;
+    }
+  };
+
+  load_tile(0);
+  for (int64_t k0 = 0; k0 < K; k0 += kBK) {
+    store_tile();
+    __syncthreads();
+    if (k0 + kBK < K) {
+      load_tile(k0 + kBK);
+    }
+    mma_tile();
+    __syncthreads();
+  }
+
+  const float xs0 = r0 < limit ? x_scale[r0] : 0.0f;
+  const float xs1 = r1 < limit ? x_scale[r1] : 0.0f;
+#pragma unroll
+  for (int nt = 0; nt < kNTiles; ++nt) {
+    const int64_t col = col_base + nt * 8 + tid_in_group * 2;
+    if (col >= N) continue;
+    const float ws0 = ws_e[col];
+    const float ws1 = col + 1 < N ? ws_e[col + 1] : 0.0f;
+    float b0 = 0.0f;
+    float b1 = 0.0f;
+    if (bias != nullptr) {
+      LoadBiasPairChecked(bias, e * N + col, N - col, bias_code, &b0, &b1);
+    }
+    if (r0 < M) {
+      const bool v = r0 < limit;
+      const float v0 = v ? static_cast<float>(iacc[nt][0]) * (xs0 * ws0) + b0 : 0.0f;
+      const float v1 = v ? static_cast<float>(iacc[nt][1]) * (xs0 * ws1) + b1 : 0.0f;
+      StoreOutPairChecked<out_t>(y + r0 * N, col, N, v0, v1);
+    }
+    if (r1 < M) {
+      const bool v = r1 < limit;
+      const float v0 = v ? static_cast<float>(iacc[nt][2]) * (xs1 * ws0) + b0 : 0.0f;
+      const float v1 = v ? static_cast<float>(iacc[nt][3]) * (xs1 * ws1) + b1 : 0.0f;
+      StoreOutPairChecked<out_t>(y + r1 * N, col, N, v0, v1);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // CUDA: W8A8 naive fallback (odd K, unaligned tensors, other block_m)
 // ---------------------------------------------------------------------------
@@ -824,9 +990,20 @@ void LaunchGroupedGemmW8A8Cuda(const int8_t* xq, const float* x_scale, const int
           xq, x_scale, wq, w_scale, bias, bias_code, expert_ids, ids64, num_rows_ptr, nr64, y, M, N,
           K, E);
     } else {
-      GroupedGemmW8A8Kernel<out_t, 64><<<grid, kThreads, 0, stream>>>(
-          xq, x_scale, wq, w_scale, bias, bias_code, expert_ids, ids64, num_rows_ptr, nr64, y, M, N,
-          K, E);
+      const int64_t tiles256 = CeilDiv(N, 256);
+      if (num_blocks * tiles256 >= 64) {
+        const dim3 wide_grid(static_cast<unsigned int>(tiles256),
+                             static_cast<unsigned int>(num_blocks));
+        GroupedGemmW8A8WideKernel<out_t, 256, 512><<<wide_grid, 512, 0, stream>>>(
+            xq, x_scale, wq, w_scale, bias, bias_code, expert_ids, ids64, num_rows_ptr, nr64, y,
+            M, N, K, E);
+      } else {
+        const dim3 wide_grid(static_cast<unsigned int>(CeilDiv(N, 128)),
+                             static_cast<unsigned int>(num_blocks));
+        GroupedGemmW8A8WideKernel<out_t, 128, 256><<<wide_grid, 256, 0, stream>>>(
+            xq, x_scale, wq, w_scale, bias, bias_code, expert_ids, ids64, num_rows_ptr, nr64, y,
+            M, N, K, E);
+      }
     }
     return;
   }
