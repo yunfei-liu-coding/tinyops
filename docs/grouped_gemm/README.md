@@ -34,10 +34,10 @@ grouped_gemm(x, weight, expert_ids, block_m, bias=None, num_rows=None):
 ## 设计思路
 
 - **CUDA Tensor Core kernel（`float16` / `bfloat16` 且 `block_m ∈ {16, 32, 64}`）**：
-  - `GroupedGemmTcKernel<T, BM>`：每个 block 负责 `BM x BN` 输出 tile（`BN = 64, BK = 32`），128 threads，`kWarpsM = BM/16`、`kWarpsN = 4/kWarpsM`、`kNTiles = BN/kWarpsN/8`；
-  - 每个 k-tile 用 `LoadPairU16`（兼容奇数 K）把 `x` 与 `weight[e]` 的 fp16/bf16 打包加载到 shared（16-byte 对齐、行步长 20 words 避免 bank conflict），通过 `ldmatrix.x4/x2` + `mma.sync.m16n8k16` 计算（fp32 累加）；
-  - epilogue 逐元素读 bias（`LoadBias1`，避免奇数 N 时的对齐/越界问题），对 4-byte 对齐地址使用 `StoreOut2` 双元素写回，否则逐元素写；`e < 0 / e >= E` 或 `r_base >= num_rows` 时写 0（不加 bias），`gr >= limit` 的行写 0；
-  - grid 为 `(num_blocks, ceil(N / 64))`，`num_rows` 在 kernel 内读设备端标量，无 host 同步、兼容 CUDA Graph。
+  - `block_m == 64` 走宽 tile kernel `GroupedGemmTcWideKernel<T, BN, Threads>`：`BN = 128`（8 warp，256 threads）或 `BN = 256`（16 warp，512 threads，当 `num_blocks * ceil(N/256) >= 64` 时启用，进一步把 x 重读次数从 8 次降到 4 次）；4 个 warp 沿 M 各负责 16 行，其余 warp 沿 N 切分，每 warp 固定 16×64（`kNTiles = 8`）输出 tile、32 个 fp32 累加器；K tile 先以 `uint4` 预取到寄存器，写 shared 后与 MMA 重叠；`K > 0 && K % 32 == 0` 且 `x` / `weight` 16B 对齐时走 16B 向量化路径（每线程 1 个 A + 2 个 B `uint4`），否则逐 32-bit 字加载回退（`LoadPairU16` 兼容奇数 K、任意 N/尾块）；
+  - `block_m ∈ {16, 32}` 保留 `GroupedGemmTcKernel<T, BM>`：每个 block `BM x 64` tile，128 threads，`kWarpsM = BM/16`、`kWarpsN = 4/kWarpsM`、`kNTiles = 64/kWarpsN/8`；
+  - 两者均使用 `ldmatrix.x4/x2` + `mma.sync.m16n8k16`（fp32 累加）、shared 行步长 20 words 避免 bank conflict；epilogue 逐元素读 bias（`LoadBias1`，避免奇数 N 时的对齐/越界问题），对 4-byte 对齐地址使用 `StoreOut2` 双元素写回，否则逐元素写；`e < 0 / e >= E` 或 `r_base >= num_rows` 时写 0（不加 bias），`gr >= limit` 的行写 0；
+  - grid 为 `(num_blocks, ceil(N / BN))`，`num_rows` 在 kernel 内读设备端标量，无 host 同步、兼容 CUDA Graph。
 - **CUDA tiled SIMT kernel（`float32` 且 `block_m ∈ {8, 16, 32, 64}`，或 `block_m=8` 的 fp16/bf16）**：
   - 每个 block 负责 `BM x BN` 输出 tile（`BN = 64, BK = 32`），4×4 寄存器分块（`TM = TN = 4`），线程数 `block_m * 4`（32/64/128/256），每线程 16 个 fp32 累加器；
   - 每个 k-tile 协作把 `x` 与 `weight[e]` 转 fp32 装入 shared（行步长 `BK + 1` 缓解 bank conflict），内层按 `kk` 顺序复用寄存器 `xv[4] / wv[4]` 做 16 次 FMA；
@@ -65,11 +65,11 @@ grouped_gemm(x, weight, expert_ids, block_m, bias=None, num_rows=None):
 
 | dtype | tokens=1 ours (ms / TFLOPS) | tokens=128 ours (ms / TFLOPS) | tokens=512 ours (ms / TFLOPS) | tokens=512 %roof | speedup 范围 |
 |---|---:|---:|---:|---:|---:|
-| float32 | 0.3788 / 7.09 | 3.8920 / 5.52 | 3.5411 / 9.00 | 25.9% | 1.59–22.24x |
-| float16 | 0.3580 / 7.50 | 1.3024 / 16.49 | 1.7522 / 18.19 | 26.2% | 1.48–2.16x |
-| bfloat16 | 0.3581 / 7.50 | 1.3013 / 16.50 | 1.7516 / 18.20 | 26.2% | 1.48–2.06x |
+| float32 | 0.3787 / 7.09 | 2.4573 / 8.74 | 3.5363 / 9.01 | 26.0% | 1.47–2.00x |
+| float16 | 0.1992 / 13.48 | 0.9762 / 22.00 | 1.0913 / 29.21 | 42.1% | 2.05–3.00x |
+| bfloat16 | 0.1992 / 13.48 | 0.9915 / 21.66 | 1.0583 / 30.12 | 43.4% | 2.74–3.83x |
 
-说明：float32 走 fp32 累加的 4×4 寄存器分块 SIMT 路径，tokens=512 达 9.00 TFLOPS（FP32 FMA 屋顶的 25.9%）；float16 / bfloat16 走 `mma.sync.m16n8k16` Tensor Core 路径（FP32 累加），tokens=512 达 18.2 TFLOPS（Tensor Core 屋顶的 26.2%），相比 SIMT 路径提升约 2x，较 torch 按 expert 循环的 cuBLAS matmul 快 1.48–2.16x（decode 小 M 受益于跳过 padding block 达 22x for fp32 / 1.48x for f16）。完整数据见 [benchmark/grouped_gemm/benchmark_results.md](../../benchmark/grouped_gemm/benchmark_results.md)。
+说明：float32 走 fp32 累加的 4×4 寄存器分块 SIMT 路径，tokens=512 达 9.01 TFLOPS（FP32 FMA 屋顶的 26.0%）；float16 / bfloat16 走 `mma.sync.m16n8k16` Tensor Core 路径（FP32 累加），宽 tile（`BN=128/256`）+ 寄存器预取使 tokens=512 达 29.2–30.1 TFLOPS（Tensor Core 屋顶的 42–43%，较原 `BN=64` 路径提升约 1.6x），较 torch 按 expert 循环的 cuBLAS matmul 快 2.05–3.83x（tokens=1 因 `BN=128` 并有 64 个 block 达 2.21–2.90x）。完整数据见 [benchmark/grouped_gemm/benchmark_results.md](../../benchmark/grouped_gemm/benchmark_results.md)。
 
 ### 复现
 
