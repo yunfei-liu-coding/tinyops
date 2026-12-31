@@ -28,13 +28,17 @@ y[m, n] = sum_k x[m, k] * W[n, k] + bias[n]              # fp16/bf16 Tensor Core
 
 ### CUDA：手写 Tensor Core kernel（`mma.sync.m16n8k16`）
 
-- **tile**：`BN = 64`、`BK = 32`、4 warps（128 线程）；`BM = 16`（decode，`M <= 16`）或 `BM = 64`（prefill）。warp 划分 `kWarpsM = BM/16`、`kWarpsN = 4/kWarpsM`，每 warp `kNTiles = BN/kWarpsN/8` 个 `16x8` 累加块。
-- **AWQ 反量化直写 shared memory**：每个 k-tile 由 128 线程把 64×32 的 int4 权重反量化成 fp16/bf16 写入 padded smem（行步长 20 个 4 字节字 = 80 字节，16 字节对齐且 `ldmatrix` 无 bank conflict）。线程映射：`r = tid & 63` 固定输出通道 `n = n0 + r`，`k2 = (tid >> 6) + 2*it` 负责 8 个 k-pair；nibble 移位、`qzeros` 与 `scale` 在整组内为常量，被提到展开循环外；16 个 `qweight` 加载先批量发到寄存器再统一反量化/打包，隐藏 global 延迟。
-- **激活加载**：`K` 为偶数时按 32-bit 字对齐批量加载（`BM=64` 每线程 4 字、`BM=16` 每线程 1 字），`m >= M` 的行置 0；奇数 `K` 或跨组 tile 走带谓词的对齐安全路径（`LoadPairU16`）。
-- **`ldmatrix` + `mma`**：每 k-tile 2 个 `k=16` step：`ldmatrix.x4` 读 A、`ldmatrix.x2` 读 B，`mma.sync.aligned.m16n8k16.row.col.f32.f16/bf16.f16/bf16.f32` 累加 fp32。
-- **decode 路径（`BM=16`）**：3 缓冲 smem 环 + 2 个 tile 的寄存器预取流水线（迭代 t 发起 tile t+2 的 global 加载，迭代 t+1 才写入 smem），把 global 延迟与 mma 解耦；输出网格较小时（`blocks_m * blocks_n < 256` 且 `K/32 >= 4`）沿 K 切分（split-K，最大 8 路），写 fp32 partial 后由 `LinearW4A16ReduceKernel` 合并 + bias + 单次舍入。`N = 4096, M <= 16` 时 split = 4（256 blocks），decode 延迟 ~0.041–0.048 ms。
-- **prefill 路径（`BM=64`）**：单缓冲 + 批量加载 + 每 tile 1 次 `__syncthreads()`，4 warps 各负责 8 个 `16x8` 块（`kNTiles = 8`），`gridDim.x` 沿 N、`gridDim.y` 沿 M 排布（并发 block 共享同一批激活行）。
-- **group 跟踪**：`G % 32 == 0` 且 `K` 为偶数时走快速路径（每个 k-tile 落在单个组内，用运行计数器 `g_tile / group_end` 推进，避免循环内 int64 除法）；其余情况走通用路径（逐元素 `gk0 / G`，支持任意 `G`、奇数 `K`）。
+- **AWQ 反量化（无需整数转换）**：nibble `q` 直接 OR 进 fp32 魔法数 `2^23` 位型 `0x4B000000` 的低尾数位，浮点读数为 `2^23 + q`；减去 `float(2^23 + z)` 精确得到 `q - z`，乘 fp32 `scale` 后用一条 `cvt.rn.{f16,bf16}x2.f32` 把两个结果打包成一个 32 位字写入 smem。结果与 `static_cast<T>(float(q - z) * float(scale))` 逐位一致，但避开了低吞吐的整数→浮点转换。
+- **shared memory 布局**：A/B tile 行步长 20 个 4 字节字 = 80 字节（`BK = 32` 个 16-bit 元素 = 16 字 + 4 字 padding）：16 字节对齐（`cp.async` / `ldmatrix` 可用）且 `ldmatrix` fragment 读取无 bank conflict。
+- **decode 路径（`M <= 16`，BM=16, BN=64, 4 warps）**：3 缓冲 smem 环 + 2 个 tile 的寄存器预取流水线（迭代 t 发起 tile t+2 的 global 加载，迭代 t+1 才写入 smem）；输出网格较小时（`blocks_n * split < 256` 且 `K/32 >= 4`）沿 K 切分（split-K，最大 8 路），写 fp32 partial 后由 `LinearW4A16ReduceKernel` 合并 + bias + 单次舍入。`N = 4096, M <= 16` 时 split = 4（256 blocks），延迟 ~0.042–0.049 ms。
+- **prefill 路径（`M > 16`，BM=64/BN=64 4 warps 或 BM=128/BN=128 8 warps）**：warp 划分 `kWarpsN = 2`、沿 M 每 warp 负责 2 个 m16 行块（`kMTiles = 2`）、每 warp `kNTiles = BN/2/8` 个 `16x8` 累加块；每 k-tile 2 个 `k = 16` step（`ldmatrix.x4` 读 A、`ldmatrix.x2` 读 B + `mma`）。k-tile 走 2 级 smem 流水：
+  - 迭代开始 `cp.async` 16B 把下一个 A tile 异步搬入另一块 A 缓冲，同时把下一个 B tile 的 `qweight` / `scale` / `qzero` 预取进寄存器（`load_b`）；
+  - 当前 tile 的 mma 执行（覆盖 global 延迟），随后把寄存器里的权重反量化写入另一块 B 缓冲（`store_b`）；
+  - 每个 k-tile 仅 1 次 `__syncthreads()`（双缓冲保证写的缓冲上一轮已被读完）。
+  - 128×128 tile 用 `__launch_bounds__(256, 2)` 把寄存器限制在 128（64 个累加器）以保持 2 blocks/SM；grid `x` 沿 N、`y` 沿 M，并发 block 共享同一批激活行。
+- **tile 选择**：`ceil(M/128) * ceil(N/128) >= 512` 用 128×128（权重反量化与同步开销摊薄 4 倍），否则 64×64（更细的调度粒度，减少尾部 wave）；输出网格 `blocks_m * blocks_n < 256` 时沿 K split-K（≤8 路，`split * 4 <= k_tiles`），fp32 partial + reduce kernel。
+- **epilogue**：bias 在 fp32 相加、单次舍入到 `out_dtype`；prefill 输出用流式存储（`__stcs`，evict-first），避免输出写入挤占 L2 中的 A/B tile。
+- **group 跟踪**：`G % 32 == 0` 且 `x` 16B 对齐时走快速路径（每个 k-tile 落在单个组内，运行计数器 `group_end` 推进，避免循环内 int64 除法，A 用 `cp.async` 16B 搬运）；其余情况走通用路径（逐元素 `gk0 / G`，支持任意 `G`、奇数 `K`、部分 k-tile、非对齐张量）。
 - **float32 激活**：`LinearW4A16F32Kernel` 标量参考实现（反量化权重先 cast 到 fp32 再乘，fp32 累加，bias 后单次舍入）。
 - 无 host 同步，兼容 CUDA Graph（split-K 的 partial 张量通过 PyTorch caching allocator 在流内分配）。
 
@@ -62,13 +66,14 @@ y[m, n] = sum_k x[m, k] * W[n, k] + bias[n]              # fp16/bf16 Tensor Core
 
 | M | out=f32 ours / torch | out=f16 ours / torch | out=bf16 ours / torch |
 |---:|---|---|---|
-| 128 | 0.1505 ms (28.5 TFLOPS, 1.03x) / 0.1548 ms | 0.1305 ms (32.9 TFLOPS, 1.10x) / 0.1434 ms | 0.1305 ms (32.9 TFLOPS, 1.03x) / 0.1337 ms |
-| 512 | 0.4403 ms (39.0 TFLOPS, 0.91x) / 0.4020 ms | 0.3813 ms (45.1 TFLOPS, 0.92x) / 0.3510 ms | 0.3809 ms (45.1 TFLOPS, 0.88x) / 0.3355 ms |
-| 2048 | 1.5688 ms (43.8 TFLOPS, 0.76x) / 1.1921 ms | 1.4418 ms (47.7 TFLOPS, 0.77x) / 1.1127 ms | 1.4131 ms (48.6 TFLOPS, 0.76x) / 1.0727 ms |
-| 4096 | 3.1257 ms (44.0 TFLOPS, 0.70x) / 2.1996 ms | 2.9989 ms (45.8 TFLOPS, 0.72x) / 2.1711 ms | 2.9981 ms (45.8 TFLOPS, 0.70x) / 2.0896 ms |
+| 128 | 0.1276 ms (33.7 TFLOPS, 1.21x) / 0.1546 ms | 0.1085 ms (39.6 TFLOPS, 1.32x) / 0.1430 ms | 0.1100 ms (39.1 TFLOPS, 1.21x) / 0.1335 ms |
+| 512 | 0.3785 ms (45.4 TFLOPS, 1.06x) / 0.4020 ms | 0.3260 ms (52.7 TFLOPS, 1.07x) / 0.3504 ms | 0.3285 ms (52.3 TFLOPS, 1.02x) / 0.3346 ms |
+| 2048 | 1.3699 ms (50.2 TFLOPS, 0.87x) / 1.1958 ms | 1.1975 ms (57.4 TFLOPS, 0.89x) / 1.0617 ms | 1.2104 ms (56.8 TFLOPS, 0.83x) / 0.9994 ms |
+| 4096 | 2.3278 ms (59.0 TFLOPS, 0.94x) / 2.1987 ms | 2.2641 ms (60.7 TFLOPS, 0.94x) / 2.1230 ms | 2.2686 ms (60.6 TFLOPS, 0.90x) / 2.0421 ms |
 
-- 大 M 达到 44–49 TFLOPS（fp16/bf16 Tensor Core 屋顶的 63–70%），但低于 torch 基线（先反量化再跑 CUTLASS bf16 GEMM，~58–66 TFLOPS）：瓶颈是 kernel 内逐 tile 的 AWQ 反量化（每线程 16 个 `qweight` 加载 + 移位/转换/打包 + 写 smem）与 8 线程共享同一 int32 字的 8× 冗余加载。
-- **后续优化方向**：用 warp shuffle 在 8 个共享同一 `j` 的线程间广播 nibble 字（16 次 LDG → 2 次）、`PRMT` 批量解包、B tile 双缓冲与更深流水线、更大 `BN`（128）提高计算访存比。
+- 重写后的 prefill 在 `M = 4096` 达到 59–61 TFLOPS（fp16/bf16 Tensor Core 屋顶的 85–87%，tile 内融合反量化），`M = 128/512` 超过 torch 基线 1.0–1.3x；`M = 2048` 受 512 个 128×128 block 的尾部 wave（80 SM × 2 resident）限制为 ~82–84%。
+- 剩余差距（torch 先 `awq_dequantize` 再跑 cuBLAS bf16 GEMM，~63–68 TFLOPS）：尾部 wave 量化与每 tile 的 `__syncthreads` + 反量化/ldmatrix 指令开销；f32 输出（67 MB vs fp16/bf16 的 34 MB）在 `M = 4096` 还多 ~3–7% 写回开销。
+- **后续优化方向**：对 2048 附近的 M 用 stream-K/持久化调度消除尾部 wave、epilogue 走 shared memory 中转做 16B 向量写回以降低 f32 写回开销。
 
 ### Decode（`M ∈ {1, 4, 8, 16, 32, 64}`）
 
@@ -76,12 +81,12 @@ y[m, n] = sum_k x[m, k] * W[n, k] + bias[n]              # fp16/bf16 Tensor Core
 
 | M | out=f32 ours / torch | out=f16 ours / torch | out=bf16 ours / torch |
 |---:|---|---|---|
-| 1 | 0.0460 ms (190 GB/s, 2.56x) / 0.1176 ms | 0.0458 ms (191 GB/s, 2.59x) / 0.1187 ms | 0.0406 ms (216 GB/s, 2.67x) / 0.1085 ms |
-| 4 | 0.0453 ms (195 GB/s, 2.59x) / 0.1172 ms | 0.0451 ms (195 GB/s, 2.62x) / 0.1180 ms | 0.0408 ms (216 GB/s, 2.67x) / 0.1087 ms |
-| 8 | 0.0466 ms (192 GB/s, 2.54x) / 0.1181 ms | 0.0455 ms (195 GB/s, 2.61x) / 0.1186 ms | 0.0412 ms (215 GB/s, 2.63x) / 0.1085 ms |
-| 16 | 0.0475 ms (192 GB/s, 2.48x) / 0.1180 ms | 0.0476 ms (189 GB/s, 2.44x) / 0.1162 ms | 0.0420 ms (214 GB/s, 2.61x) / 0.1096 ms |
-| 32 | 0.0800 ms (119 GB/s, 1.48x) / 0.1185 ms | 0.0691 ms (134 GB/s, 1.70x) / 0.1174 ms | 0.0697 ms (133 GB/s, 1.57x) / 0.1097 ms |
-| 64 | 0.0856 ms (121 GB/s, 1.40x) / 0.1202 ms | 0.0745 ms (131 GB/s, 1.57x) / 0.1169 ms | 0.0739 ms (132 GB/s, 1.49x) / 0.1102 ms |
+| 1 | 0.0481 ms (182 GB/s, 2.45x) / 0.1177 ms | 0.0479 ms (183 GB/s, 2.42x) / 0.1162 ms | 0.0427 ms (205 GB/s, 2.54x) / 0.1085 ms |
+| 4 | 0.0479 ms (185 GB/s, 2.43x) / 0.1163 ms | 0.0428 ms (206 GB/s, 2.69x) / 0.1151 ms | 0.0421 ms (209 GB/s, 2.58x) / 0.1088 ms |
+| 8 | 0.0486 ms (184 GB/s, 2.40x) / 0.1166 ms | 0.0429 ms (207 GB/s, 2.68x) / 0.1148 ms | 0.0429 ms (207 GB/s, 2.54x) / 0.1086 ms |
+| 16 | 0.0493 ms (185 GB/s, 2.39x) / 0.1179 ms | 0.0433 ms (208 GB/s, 2.68x) / 0.1161 ms | 0.0434 ms (207 GB/s, 2.52x) / 0.1095 ms |
+| 32 | 0.0678 ms (140 GB/s, 1.76x) / 0.1195 ms | 0.0586 ms (158 GB/s, 1.98x) / 0.1158 ms | 0.0584 ms (158 GB/s, 1.87x) / 0.1095 ms |
+| 64 | 0.0720 ms (143 GB/s, 1.66x) / 0.1196 ms | 0.0642 ms (153 GB/s, 1.82x) / 0.1168 ms | 0.0641 ms (153 GB/s, 1.72x) / 0.1102 ms |
 
-- Decode 比 torch 基线快 1.4–2.7x：`M <= 16` 时 ~0.041–0.048 ms（有效带宽 189–216 GB/s，HBM 屋顶的 ~21–24%），受限于单 block 串行 k-tile 的延迟（`N = 4096` 仅 64 个 N-block，split-K=4 后 256 blocks）。
+- Decode 比 torch 基线快 1.7–2.7x：`M <= 16` 走 BM=16 decode kernel，~0.042–0.049 ms（有效带宽 180–210 GB/s，HBM 屋顶的 ~20–23%），受限于单 block 串行 k-tile 的延迟（`N = 4096` 仅 64 个 N-block，split-K=4 后 256 blocks）；`M = 32/64` 走 BM=64/BN=64 prefill kernel（split-K=4），从 1.4–1.7x 提升到 1.7–2.0x。
 - **后续优化方向**：更高 split-K（受 partial 写回与 reduce 开销约束，实测 8 路反而变慢）、专用 GEMV/小 M SIMT 路径（避免 Tensor Core tile 的固定开销）、`BN=32` 提升 N 方向并行度。
