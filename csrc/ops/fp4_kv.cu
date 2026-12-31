@@ -7,11 +7,14 @@
  */
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
 #include <c10/util/Float8_e4m3fn.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "tinyops/common.h"
@@ -99,6 +102,136 @@ __host__ __device__ __forceinline__ void StoreT(T* p, int64_t i, float v) {
   p[i] = static_cast<T>(v);
 }
 
+// 128-bit vector traits for a 16-element FP4 block (one thread per block).
+template <typename T>
+struct Fp4Vec;
+
+template <>
+struct Fp4Vec<float> {
+  static constexpr int kElems = 4;
+  using Raw = float4;
+  __device__ static Raw LoadRaw(const float* p) { return *reinterpret_cast<const float4*>(p); }
+  __device__ static void StoreRaw(float* p, Raw v) { *reinterpret_cast<float4*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
+  }
+  __device__ static Raw Pack(const float* in) { return make_float4(in[0], in[1], in[2], in[3]); }
+};
+
+template <>
+struct Fp4Vec<double> {
+  static constexpr int kElems = 2;
+  using Raw = double2;
+  __device__ static Raw LoadRaw(const double* p) { return *reinterpret_cast<const double2*>(p); }
+  __device__ static void StoreRaw(double* p, Raw v) { *reinterpret_cast<double2*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    out[0] = static_cast<float>(v.x);
+    out[1] = static_cast<float>(v.y);
+  }
+  __device__ static Raw Pack(const float* in) { return make_double2(in[0], in[1]); }
+};
+
+template <>
+struct Fp4Vec<at::Half> {
+  static constexpr int kElems = 8;
+  using Raw = uint4;
+  __device__ static Raw LoadRaw(const at::Half* p) {
+    return *reinterpret_cast<const uint4*>(p);
+  }
+  __device__ static void StoreRaw(at::Half* p, Raw v) { *reinterpret_cast<uint4*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[k]));
+      out[2 * k] = f.x;
+      out[2 * k + 1] = f.y;
+    }
+  }
+  __device__ static Raw Pack(const float* in) {
+    uint32_t bits[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const __half2 h = __float22half2_rn(make_float2(in[2 * k], in[2 * k + 1]));
+      bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(bits[0], bits[1], bits[2], bits[3]);
+  }
+};
+
+template <>
+struct Fp4Vec<at::BFloat16> {
+  static constexpr int kElems = 8;
+  using Raw = uint4;
+  __device__ static Raw LoadRaw(const at::BFloat16* p) {
+    return *reinterpret_cast<const uint4*>(p);
+  }
+  __device__ static void StoreRaw(at::BFloat16* p, Raw v) { *reinterpret_cast<uint4*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits[k]));
+      out[2 * k] = f.x;
+      out[2 * k + 1] = f.y;
+    }
+  }
+  __device__ static Raw Pack(const float* in) {
+    uint32_t bits[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(in[2 * k], in[2 * k + 1]));
+      bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(bits[0], bits[1], bits[2], bits[3]);
+  }
+};
+
+template <typename T>
+__device__ __forceinline__ void LoadBlock16(const T* src, bool aligned, float out[16]) {
+  using Vt = Fp4Vec<T>;
+  constexpr int E = Vt::kElems;
+  if (aligned) {
+#pragma unroll
+    for (int c = 0; c < 16 / E; ++c) {
+      Vt::Unpack(Vt::LoadRaw(src + c * E), out + c * E);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      out[i] = static_cast<float>(src[i]);
+    }
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void StoreBlock16(T* dst, bool aligned, const float in[16]) {
+  using Vt = Fp4Vec<T>;
+  constexpr int E = Vt::kElems;
+  if (aligned) {
+#pragma unroll
+    for (int c = 0; c < 16 / E; ++c) {
+      Vt::StoreRaw(dst + c * E, Vt::Pack(in + c * E));
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      dst[i] = static_cast<T>(in[i]);
+    }
+  }
+}
+
+__device__ __forceinline__ bool Aligned16(const void* p) {
+  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+__device__ __forceinline__ bool Aligned8(const void* p) {
+  return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u;
+}
+
 template <typename T>
 void FakeQuantCpu(const T* x, T* out, int64_t rows, int64_t dim) {
   const int64_t nb = dim / 16;
@@ -120,25 +253,27 @@ void FakeQuantCpu(const T* x, T* out, int64_t rows, int64_t dim) {
 }
 
 template <typename T>
-__global__ void FakeQuantKernel(const T* __restrict__ x, T* __restrict__ out, int64_t total_blocks,
-                                int64_t dim) {
+__global__ void FakeQuantKernel(const T* __restrict__ x, T* __restrict__ out, int64_t total_blocks) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_blocks) {
     return;
   }
-  const int64_t row = idx / (dim / 16);
-  const int64_t blk = idx % (dim / 16);
-  const T* src = x + row * dim + blk * 16;
-  T* dst = out + row * dim + blk * 16;
+  const T* src = x + idx * 16;
+  T* dst = out + idx * 16;
+  float v[16];
+  LoadBlock16(src, Aligned16(src), v);
   float amax = 0.0f;
+#pragma unroll
   for (int i = 0; i < 16; ++i) {
-    amax = fmaxf(amax, fabsf(LoadT(src, i)));
+    amax = fmaxf(amax, fabsf(v[i]));
   }
   const float scale = BlockScale(amax);
+  float q[16];
+#pragma unroll
   for (int i = 0; i < 16; ++i) {
-    const float q = RoundFp4(ClampF(LoadT(src, i) / scale, -6.0f, 6.0f));
-    StoreT(dst, i, q * scale);
+    q[i] = RoundFp4(ClampF(v[i] / scale, -6.0f, 6.0f)) * scale;
   }
+  StoreBlock16(dst, Aligned16(dst), q);
 }
 
 template <typename T>
@@ -169,25 +304,41 @@ void QuantizeCpu(const T* x, uint8_t* codes, uint8_t* scales, int64_t rows, int6
 
 template <typename T>
 __global__ void QuantizeKernel(const T* __restrict__ x, uint8_t* __restrict__ codes,
-                               uint8_t* __restrict__ scales, int64_t total_blocks, int64_t dim) {
+                               uint8_t* __restrict__ scales, int64_t total_blocks) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_blocks) {
     return;
   }
-  const int64_t nb = dim / 16;
-  const int64_t row = idx / nb;
-  const int64_t blk = idx % nb;
-  const T* src = x + row * dim + blk * 16;
+  const T* src = x + idx * 16;
+  float v[16];
+  LoadBlock16(src, Aligned16(src), v);
   float amax = 0.0f;
+#pragma unroll
   for (int i = 0; i < 16; ++i) {
-    amax = fmaxf(amax, fabsf(LoadT(src, i)));
+    amax = fmaxf(amax, fabsf(v[i]));
   }
   const float scale = BlockScale(amax);
-  uint8_t* dst = codes + idx * 8;
+  uint8_t packed[8];
+#pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const float q0 = RoundFp4(ClampF(LoadT(src, 2 * i) / scale, -6.0f, 6.0f));
-    const float q1 = RoundFp4(ClampF(LoadT(src, 2 * i + 1) / scale, -6.0f, 6.0f));
-    dst[i] = static_cast<uint8_t>((Fp4Code(q0) & 0xFu) | ((Fp4Code(q1) & 0xFu) << 4));
+    const float q0 = RoundFp4(ClampF(v[2 * i] / scale, -6.0f, 6.0f));
+    const float q1 = RoundFp4(ClampF(v[2 * i + 1] / scale, -6.0f, 6.0f));
+    packed[i] = static_cast<uint8_t>((Fp4Code(q0) & 0xFu) | ((Fp4Code(q1) & 0xFu) << 4));
+  }
+  uint8_t* dst = codes + idx * 8;
+  if (Aligned8(dst)) {
+    *reinterpret_cast<uint2*>(dst) = make_uint2(
+        packed[0] | (static_cast<uint32_t>(packed[1]) << 8) |
+            (static_cast<uint32_t>(packed[2]) << 16) |
+            (static_cast<uint32_t>(packed[3]) << 24),
+        packed[4] | (static_cast<uint32_t>(packed[5]) << 8) |
+            (static_cast<uint32_t>(packed[6]) << 16) |
+            (static_cast<uint32_t>(packed[7]) << 24));
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      dst[i] = packed[i];
+    }
   }
   scales[idx] = FloatToFp8E4M3(scale);
 }
@@ -213,22 +364,38 @@ void DequantCpu(const uint8_t* codes, const uint8_t* scales, TOut* out, int64_t 
 template <typename TOut>
 __global__ void DequantKernel(const uint8_t* __restrict__ codes,
                               const uint8_t* __restrict__ scales, TOut* __restrict__ out,
-                              int64_t total_blocks, int64_t dim) {
+                              int64_t total_blocks) {
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_blocks) {
     return;
   }
-  const int64_t nb = dim / 16;
-  const int64_t row = idx / nb;
-  const int64_t blk = idx % nb;
   const float scale = Fp8E4M3ToFloat(scales[idx]);
   const uint8_t* src = codes + idx * 8;
-  TOut* dst = out + row * dim + blk * 16;
-  for (int i = 0; i < 8; ++i) {
-    const uint8_t byte = src[i];
-    StoreT(dst, 2 * i, Fp4CodeValue(byte & 0xFu) * scale);
-    StoreT(dst, 2 * i + 1, Fp4CodeValue((byte >> 4) & 0xFu) * scale);
+  uint8_t bytes[8];
+  if (Aligned8(src)) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(src);
+    const uint32_t lo = raw.x;
+    const uint32_t hi = raw.y;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      bytes[i] = static_cast<uint8_t>((lo >> (8 * i)) & 0xFFu);
+      bytes[4 + i] = static_cast<uint8_t>((hi >> (8 * i)) & 0xFFu);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      bytes[i] = src[i];
+    }
   }
+  float v[16];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint8_t byte = bytes[i];
+    v[2 * i] = Fp4CodeValue(byte & 0xFu) * scale;
+    v[2 * i + 1] = Fp4CodeValue((byte >> 4) & 0xFu) * scale;
+  }
+  TOut* dst = out + idx * 16;
+  StoreBlock16(dst, Aligned16(dst), v);
 }
 
 }  // namespace
@@ -254,7 +421,7 @@ torch::Tensor FakeQuantCompressedKv(const torch::Tensor& x) {
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "fake_quant_compressed_kv", [&] {
       FakeQuantKernel<scalar_t><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const scalar_t*>(x.data_ptr()),
-          reinterpret_cast<scalar_t*>(out.data_ptr()), total, dim);
+          reinterpret_cast<scalar_t*>(out.data_ptr()), total);
     });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
   } else {
@@ -292,7 +459,7 @@ std::tuple<torch::Tensor, torch::Tensor> QuantizeCompressedKvFp4(const torch::Te
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "quantize_compressed_kv_fp4", [&] {
       QuantizeKernel<scalar_t><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const scalar_t*>(x.data_ptr()), codes.data_ptr<uint8_t>(),
-          scales.data_ptr<uint8_t>(), total, dim);
+          scales.data_ptr<uint8_t>(), total);
     });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
   } else {
@@ -342,7 +509,7 @@ torch::Tensor DequantCompressedKvFp4(const torch::Tensor& codes, const torch::Te
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, out_dtype, "dequant_compressed_kv_fp4", [&] {
       DequantKernel<scalar_t><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
           codes.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(),
-          reinterpret_cast<scalar_t*>(out.data_ptr()), total, dim);
+          reinterpret_cast<scalar_t*>(out.data_ptr()), total);
     });
     TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
   } else {

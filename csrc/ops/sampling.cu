@@ -19,6 +19,8 @@
 
 #include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "tinyops/common.h"
@@ -154,6 +156,10 @@ __device__ __forceinline__ float LoadF(const T* p, int64_t i) {
   return static_cast<float>(p[i]);
 }
 
+__device__ __forceinline__ bool IsAligned16Dev(const void* p) {
+  return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
 __device__ __forceinline__ uint32_t NonNegFloatBits(float v) {
   return __float_as_uint(v <= 0.0f ? 0.0f : v);
 }
@@ -185,6 +191,206 @@ __device__ __forceinline__ int NextPow2(int n) {
     p <<= 1;
   }
   return p;
+}
+
+// ---------------------------------------------------------------------------
+// 128-bit vectorized row access helpers
+// ---------------------------------------------------------------------------
+template <typename T>
+struct SampVec;
+
+template <>
+struct SampVec<float> {
+  static constexpr int kElems = 4;
+  using Raw = float4;
+
+  __device__ static Raw LoadRaw(const float* p) { return *reinterpret_cast<const float4*>(p); }
+  __device__ static void StoreRaw(float* p, Raw v) { *reinterpret_cast<float4*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
+  }
+  __device__ static Raw Pack(const float* in) { return make_float4(in[0], in[1], in[2], in[3]); }
+};
+
+template <>
+struct SampVec<double> {
+  static constexpr int kElems = 2;
+  using Raw = double2;
+
+  __device__ static Raw LoadRaw(const double* p) { return *reinterpret_cast<const double2*>(p); }
+  __device__ static void StoreRaw(double* p, Raw v) { *reinterpret_cast<double2*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    out[0] = static_cast<float>(v.x);
+    out[1] = static_cast<float>(v.y);
+  }
+  __device__ static Raw Pack(const float* in) { return make_double2(in[0], in[1]); }
+};
+
+template <>
+struct SampVec<at::Half> {
+  static constexpr int kElems = 8;
+  using Raw = uint4;
+
+  __device__ static Raw LoadRaw(const at::Half* p) {
+    return *reinterpret_cast<const uint4*>(p);
+  }
+  __device__ static void StoreRaw(at::Half* p, Raw v) { *reinterpret_cast<uint4*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[k]));
+      out[2 * k] = f.x;
+      out[2 * k + 1] = f.y;
+    }
+  }
+  __device__ static Raw Pack(const float* in) {
+    uint32_t bits[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const __half2 h = __float22half2_rn(make_float2(in[2 * k], in[2 * k + 1]));
+      bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(bits[0], bits[1], bits[2], bits[3]);
+  }
+};
+
+template <>
+struct SampVec<at::BFloat16> {
+  static constexpr int kElems = 8;
+  using Raw = uint4;
+
+  __device__ static Raw LoadRaw(const at::BFloat16* p) {
+    return *reinterpret_cast<const uint4*>(p);
+  }
+  __device__ static void StoreRaw(at::BFloat16* p, Raw v) { *reinterpret_cast<uint4*>(p) = v; }
+  __device__ static void Unpack(Raw v, float* out) {
+    const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits[k]));
+      out[2 * k] = f.x;
+      out[2 * k + 1] = f.y;
+    }
+  }
+  __device__ static Raw Pack(const float* in) {
+    uint32_t bits[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const __nv_bfloat162 h = __float22bfloat162_rn(make_float2(in[2 * k], in[2 * k + 1]));
+      bits[k] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(bits[0], bits[1], bits[2], bits[3]);
+  }
+};
+
+// Applies ``fn(index, value)`` to every element of a row, using 4-way unrolled
+// 128-bit loads with a scalar fallback for unaligned rows / tail elements.
+template <typename T, typename Fn>
+__device__ __forceinline__ void RowScan(const T* __restrict__ row, int64_t V, bool aligned,
+                                        Fn&& fn) {
+  using Vt = SampVec<T>;
+  constexpr int E = Vt::kElems;
+  const int64_t tid = static_cast<int64_t>(threadIdx.x);
+  const int64_t stride = static_cast<int64_t>(blockDim.x);
+  int64_t tail = 0;
+  if (aligned) {
+    const int64_t chunks = V / E;
+    int64_t c = tid;
+    for (; c + 3 * stride < chunks; c += 4 * stride) {
+      typename Vt::Raw r[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        r[u] = Vt::LoadRaw(row + (c + u * stride) * E);
+      }
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        float v[E];
+        Vt::Unpack(r[u], v);
+        const int64_t base = (c + u * stride) * E;
+#pragma unroll
+        for (int k = 0; k < E; ++k) {
+          fn(base + k, v[k]);
+        }
+      }
+    }
+    for (; c < chunks; c += stride) {
+      float v[E];
+      Vt::Unpack(Vt::LoadRaw(row + c * E), v);
+      const int64_t base = c * E;
+#pragma unroll
+      for (int k = 0; k < E; ++k) {
+        fn(base + k, v[k]);
+      }
+    }
+    tail = chunks * E;
+  }
+  for (int64_t d = tail + tid; d < V; d += stride) {
+    fn(d, LoadF(row, d));
+  }
+}
+
+// Vectorized read-modify-write over a row; ``fn(index, value)`` returns the
+// output value. Requires both pointers aligned for the vector path.
+template <typename T, typename Fn>
+__device__ __forceinline__ void RowTransform(const T* __restrict__ src, T* __restrict__ dst,
+                                             int64_t V, bool aligned, Fn&& fn) {
+  using Vt = SampVec<T>;
+  constexpr int E = Vt::kElems;
+  const int64_t tid = static_cast<int64_t>(threadIdx.x);
+  const int64_t stride = static_cast<int64_t>(blockDim.x);
+  int64_t tail = 0;
+  if (aligned) {
+    const int64_t chunks = V / E;
+    int64_t c = tid;
+    for (; c + 3 * stride < chunks; c += 4 * stride) {
+      typename Vt::Raw r[4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        r[u] = Vt::LoadRaw(src + (c + u * stride) * E);
+      }
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        float v[E];
+        Vt::Unpack(r[u], v);
+        const int64_t base = (c + u * stride) * E;
+        float o[E];
+#pragma unroll
+        for (int k = 0; k < E; ++k) {
+          o[k] = fn(base + k, v[k]);
+        }
+        Vt::StoreRaw(dst + base, Vt::Pack(o));
+      }
+    }
+    for (; c < chunks; c += stride) {
+      float v[E];
+      Vt::Unpack(Vt::LoadRaw(src + c * E), v);
+      const int64_t base = c * E;
+      float o[E];
+#pragma unroll
+      for (int k = 0; k < E; ++k) {
+        o[k] = fn(base + k, v[k]);
+      }
+      Vt::StoreRaw(dst + base, Vt::Pack(o));
+    }
+    tail = chunks * E;
+  }
+  for (int64_t d = tail + tid; d < V; d += stride) {
+    dst[d] = static_cast<T>(fn(d, LoadF(src, d)));
+  }
+}
+
+__device__ __forceinline__ void HistAddInt(int* __restrict__ bins, uint32_t bin) {
+  const unsigned active = __activemask();
+  const unsigned peers = __match_any_sync(active, bin);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int leader = __ffs(peers) - 1;
+  if (lane == leader) {
+    atomicAdd(&bins[bin], __popc(peers));
+  }
 }
 
 __device__ __forceinline__ void BitonicSortShared(float* vals, int* idxs, int n) {
@@ -236,6 +442,7 @@ __device__ void RadixSelectTopK(const T* xr, int64_t V, int64_t k, TopKShared& s
   const int tid = static_cast<int>(threadIdx.x);
   const int threads = static_cast<int>(blockDim.x);
   const int K = static_cast<int>(k);
+  const bool aligned = IsAligned16Dev(xr);
   if (tid == 0) {
     st.prefix = 0u;
     st.remaining = K;
@@ -249,12 +456,12 @@ __device__ void RadixSelectTopK(const T* xr, int64_t V, int64_t k, TopKShared& s
     __syncthreads();
     const uint32_t prefix = st.prefix;
     const uint32_t mask_hi = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
-    for (int64_t d = tid; d < V; d += threads) {
-      const uint32_t key = FloatKey(LoadF(xr, d));
+    RowScan(xr, V, aligned, [&](int64_t, float v) {
+      const uint32_t key = FloatKey(v);
       if ((key & mask_hi) == (prefix & mask_hi)) {
-        atomicAdd(&st.hist[(key >> shift) & 0xFF], 1);
+        HistAddInt(st.hist, (key >> shift) & 0xFFu);
       }
-    }
+    });
     __syncthreads();
     if (tid == 0) {
       int rem = st.remaining;
@@ -297,8 +504,8 @@ __device__ void GatherTopKCandidates(const T* xr, int64_t V, int64_t k, TopKShar
   }
   __syncthreads();
   const bool gather_eq = equal_count <= K;
-  for (int64_t d = tid; d < V; d += threads) {
-    const float v = LoadF(xr, d);
+  const bool aligned = IsAligned16Dev(xr);
+  RowScan(xr, V, aligned, [&](int64_t d, float v) {
     const uint32_t key = FloatKey(v);
     if (key > thr_key) {
       const int slot = atomicAdd(&st.counter, 1);
@@ -313,7 +520,7 @@ __device__ void GatherTopKCandidates(const T* xr, int64_t V, int64_t k, TopKShar
         st.eq_idx[slot] = static_cast<int>(d);
       }
     }
-  }
+  });
   __syncthreads();
   if (gather_eq) {
     const int eq_n = st.eq_counter < K ? st.eq_counter : K;
@@ -547,6 +754,7 @@ __global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ 
   }
   const T* xr = x + row * V;
   const int tid = static_cast<int>(threadIdx.x);
+  const bool aligned = IsAligned16Dev(xr);
   float mx;
   float sum = 0.0f;
   bool any_nan;
@@ -560,8 +768,7 @@ __global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ 
     float mx_local = -std::numeric_limits<float>::infinity();
     float s = 0.0f;
     bool has_nan = false;
-    for (int64_t d = tid; d < V; d += blockDim.x) {
-      const float v = LoadF(xr, d);
+    RowScan(xr, V, aligned, [&](int64_t, float v) {
       if (v != v) {
         has_nan = true;
       } else if (v > mx_local) {
@@ -572,7 +779,7 @@ __global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ 
       } else if (v > -std::numeric_limits<float>::infinity()) {
         s += expf(v - mx_local);
       }
-    }
+    });
     mx = BlockMax(mx_local, warp_s);
     any_nan = BlockSum(has_nan ? 1.0f : 0.0f, warp_s) > 0.0f;
     if (!any_nan) {
@@ -589,14 +796,13 @@ __global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ 
   } else {
     float mx_local = -std::numeric_limits<float>::infinity();
     bool has_nan = false;
-    for (int64_t d = tid; d < V; d += blockDim.x) {
-      const float v = LoadF(xr, d);
+    RowScan(xr, V, aligned, [&](int64_t, float v) {
       if (v != v) {
         has_nan = true;
       } else {
         mx_local = fmaxf(mx_local, v);
       }
-    }
+    });
     mx = BlockMax(mx_local, warp_s);
     any_nan = BlockSum(has_nan ? 1.0f : 0.0f, warp_s) > 0.0f;
     if (!any_nan) {
@@ -604,9 +810,7 @@ __global__ void RowLogsumexpKernel(const T* __restrict__ x, float* __restrict__ 
           mx == -std::numeric_limits<float>::infinity()) {
         sum = 1.0f;
       } else {
-        for (int64_t d = tid; d < V; d += blockDim.x) {
-          sum += expf(LoadF(xr, d) - mx);
-        }
+        RowScan(xr, V, aligned, [&](int64_t, float v) { sum += expf(v - mx); });
         sum = BlockSum(sum, warp_s);
       }
     }
@@ -637,13 +841,12 @@ __global__ void ArgmaxKernel(const T* __restrict__ x, int32_t* __restrict__ out,
   const T* xr = x + row * V;
   float bv = -std::numeric_limits<float>::infinity();
   int bi = std::numeric_limits<int>::max();
-  for (int64_t d = threadIdx.x; d < V; d += blockDim.x) {
-    const float v = LoadF(xr, d);
+  RowScan(xr, V, IsAligned16Dev(xr), [&](int64_t d, float v) {
     if (BetterPair(v, static_cast<int>(d), bv, bi)) {
       bv = v;
       bi = static_cast<int>(d);
     }
-  }
+  });
   BlockArgMax(bv, bi, warp_v, warp_i);
   if (threadIdx.x == 0) {
     out[row] = bi == std::numeric_limits<int>::max() ? 0 : bi;
@@ -662,13 +865,12 @@ __global__ void TopK1Kernel(const T* __restrict__ x, float* __restrict__ out_val
   const T* xr = x + row * V;
   float bv = -std::numeric_limits<float>::infinity();
   int bi = std::numeric_limits<int>::max();
-  for (int64_t d = threadIdx.x; d < V; d += blockDim.x) {
-    const float v = LoadF(xr, d);
+  RowScan(xr, V, IsAligned16Dev(xr), [&](int64_t d, float v) {
     if (BetterPair(v, static_cast<int>(d), bv, bi)) {
       bv = v;
       bi = static_cast<int>(d);
     }
-  }
+  });
   BlockArgMax(bv, bi, warp_v, warp_i);
   if (threadIdx.x == 0) {
     out_val[row] = bv;
@@ -690,6 +892,140 @@ __global__ void TopKRadixKernel(const T* __restrict__ x, float* __restrict__ out
   int rank_in_tie;
   int equal_count;
   RadixSelectTopK(xr, V, k, st, thr_key, rank_in_tie, equal_count);
+  GatherTopKCandidates(xr, V, k, st, thr_key, rank_in_tie, equal_count);
+  const int K = static_cast<int>(k);
+  const int n = NextPow2(K);
+  for (int i = K + static_cast<int>(threadIdx.x); i < n; i += blockDim.x) {
+    st.sel_val[i] = -std::numeric_limits<float>::infinity();
+    st.sel_idx[i] = std::numeric_limits<int>::max();
+  }
+  __syncthreads();
+  if (n > 1) {
+    BitonicSortShared(st.sel_val, st.sel_idx, n);
+  }
+  for (int i = threadIdx.x; i < K; i += blockDim.x) {
+    out_val[row * k + i] = st.sel_val[i];
+    out_idx[row * k + i] = st.sel_idx[i];
+  }
+}
+
+// Multi-block radix-select top_k for small row counts: each pass splits the
+// row across S blocks (coalesced 128-bit loads into a per-block shared
+// histogram), then a merge kernel picks the winning radix bucket. State lives
+// in a small int32 buffer so no host synchronization is required.
+template <typename T>
+__global__ void TopKPartialHistKernel(const T* __restrict__ x, int32_t* __restrict__ partial,
+                                      const int32_t* __restrict__ state, int64_t rows, int64_t V,
+                                      int S, int shift) {
+  __shared__ int hist[256];
+  const int b = static_cast<int>(blockIdx.x);
+  const int64_t row = b / S;
+  const int s = b - static_cast<int>(row) * S;
+  if (row >= rows) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int i = tid; i < 256; i += static_cast<int>(blockDim.x)) {
+    hist[i] = 0;
+  }
+  __syncthreads();
+  const T* xr = x + row * V;
+  const uint32_t mask_hi = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+  const uint32_t prefix = (shift == 24) ? 0u : static_cast<uint32_t>(state[row * 3]);
+  using Vt = SampVec<T>;
+  constexpr int E = Vt::kElems;
+  if (IsAligned16Dev(xr)) {
+    const int64_t chunks = V / E;
+    const int64_t c_begin = chunks * s / S;
+    const int64_t c_end = chunks * (s + 1) / S;
+    for (int64_t c = c_begin + tid; c < c_end; c += blockDim.x) {
+      float v[E];
+      Vt::Unpack(Vt::LoadRaw(xr + c * E), v);
+#pragma unroll
+      for (int k = 0; k < E; ++k) {
+        const uint32_t key = FloatKey(v[k]);
+        if ((key & mask_hi) == (prefix & mask_hi)) {
+          HistAddInt(hist, (key >> shift) & 0xFFu);
+        }
+      }
+    }
+    if (s == S - 1) {
+      for (int64_t d = chunks * E + tid; d < V; d += blockDim.x) {
+        const uint32_t key = FloatKey(LoadF(xr, d));
+        if ((key & mask_hi) == (prefix & mask_hi)) {
+          HistAddInt(hist, (key >> shift) & 0xFFu);
+        }
+      }
+    }
+  } else {
+    const int64_t d_begin = V * s / S;
+    const int64_t d_end = V * (s + 1) / S;
+    for (int64_t d = d_begin + tid; d < d_end; d += blockDim.x) {
+      const uint32_t key = FloatKey(LoadF(xr, d));
+      if ((key & mask_hi) == (prefix & mask_hi)) {
+        HistAddInt(hist, (key >> shift) & 0xFFu);
+      }
+    }
+  }
+  __syncthreads();
+  int32_t* out = partial + (row * S + s) * 256;
+  for (int i = tid; i < 256; i += static_cast<int>(blockDim.x)) {
+    out[i] = hist[i];
+  }
+}
+
+__global__ void TopKMergeHistKernel(const int32_t* __restrict__ partial, int32_t* __restrict__ state,
+                                    int64_t rows, int S, int shift, int64_t k) {
+  __shared__ int hist[256];
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int32_t* p = partial + row * S * 256;
+  for (int i = tid; i < 256; i += static_cast<int>(blockDim.x)) {
+    int sum = 0;
+    for (int s = 0; s < S; ++s) {
+      sum += p[s * 256 + i];
+    }
+    hist[i] = sum;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t prefix = (shift == 24) ? 0u : static_cast<uint32_t>(state[row * 3]);
+    int rem = (shift == 24) ? static_cast<int>(k) : state[row * 3 + 1];
+    int chosen = 0;
+    int cum = 0;
+    for (int b = 255; b >= 0; --b) {
+      const int c = hist[b];
+      if (cum + c >= rem) {
+        chosen = b;
+        rem -= cum;
+        break;
+      }
+      cum += c;
+    }
+    state[row * 3] = static_cast<int32_t>(prefix | (static_cast<uint32_t>(chosen) << shift));
+    state[row * 3 + 1] = rem;
+    if (shift == 0) {
+      state[row * 3 + 2] = hist[chosen];
+    }
+  }
+}
+
+template <typename T>
+__global__ void TopKGatherKernel(const T* __restrict__ x, float* __restrict__ out_val,
+                                 int32_t* __restrict__ out_idx, const int32_t* __restrict__ state,
+                                 int64_t rows, int64_t V, int64_t k) {
+  __shared__ TopKShared st;
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const T* xr = x + row * V;
+  const uint32_t thr_key = static_cast<uint32_t>(state[row * 3]);
+  const int rank_in_tie = state[row * 3 + 1];
+  const int equal_count = state[row * 3 + 2];
   GatherTopKCandidates(xr, V, k, st, thr_key, rank_in_tie, equal_count);
   const int K = static_cast<int>(k);
   const int n = NextPow2(K);
@@ -842,25 +1178,22 @@ __global__ void TopKRenormRadixKernel(const T* __restrict__ probs, T* __restrict
   }
   __syncthreads();
   float sum = 0.0f;
-  for (int64_t d = tid; d < V; d += blockDim.x) {
+  RowScan(pr, V, IsAligned16Dev(pr), [&](int64_t d, float v) {
     if (bits[d >> 6] & (1ULL << (d & 63))) {
-      sum += LoadF(pr, d);
+      sum += v;
     }
-  }
+  });
   sum = BlockSum(sum, warp_s);
   const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-  for (int64_t d = tid; d < V; d += blockDim.x) {
-    if (bits[d >> 6] & (1ULL << (d & 63))) {
-      yr[d] = static_cast<T>(LoadF(pr, d) * inv);
-    } else {
-      yr[d] = static_cast<T>(0.0f);
-    }
-  }
+  RowTransform(pr, yr, V, IsAligned16Dev(pr) && IsAligned16Dev(yr), [&](int64_t d, float v) {
+    return (bits[d >> 6] & (1ULL << (d & 63))) ? v * inv : 0.0f;
+  });
 }
 
+// Scalar fallback for rows whose pointers are not 16-byte aligned.
 template <typename T>
-__global__ void TopPRenormKernel(const T* __restrict__ probs, T* __restrict__ out, int64_t rows,
-                                 int64_t V, double topp) {
+__global__ void TopPRenormScalarKernel(const T* __restrict__ probs, T* __restrict__ out,
+                                       int64_t rows, int64_t V, double topp) {
   __shared__ float warp_s[kRowWarps];
   __shared__ float scan[kRowThreads];
   const int64_t row = blockIdx.x;
@@ -972,6 +1305,245 @@ __global__ void TopPRenormKernel(const T* __restrict__ probs, T* __restrict__ ou
   }
 }
 
+// Radix-select the nucleus threshold with conflict-free per-thread 5-bit
+// histograms (7 vectorized passes instead of a 32-step bitwise binary search)
+// and emit the renormalized row in a single coalesced pass.
+template <typename T>
+__global__ void TopPRenormKernel(const T* __restrict__ probs, T* __restrict__ out, int64_t rows,
+                                 int64_t V, double topp) {
+  constexpr int kHistStride = 33;
+  constexpr int kPasses = 7;
+  constexpr int kShifts[kPasses] = {27, 22, 17, 12, 7, 2, 0};
+  constexpr int kBits[kPasses] = {5, 5, 5, 5, 5, 5, 2};
+  __shared__ float thr_hist[kRowThreads * kHistStride];
+  __shared__ float hist[32];
+  __shared__ int cnt_hist[4];
+  __shared__ int tie_warp_tot[kRowWarps];
+  __shared__ uint32_t sh_prefix;
+  __shared__ float sh_cum;
+  __shared__ float sh_target;
+  __shared__ int sh_zero;
+  __shared__ int sh_num_ties;
+  __shared__ int sh_nsel;
+  __shared__ float sh_inv;
+  const int64_t row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  const T* pr = probs + row * V;
+  T* yr = out + row * V;
+  const int tid = static_cast<int>(threadIdx.x);
+  const bool aligned = IsAligned16Dev(pr) && IsAligned16Dev(yr);
+  if (topp <= 0.0 || topp >= 1.0) {
+    RowTransform(pr, yr, V, aligned, [](int64_t, float v) { return v; });
+    return;
+  }
+  if (tid == 0) {
+    sh_prefix = 0u;
+    sh_cum = 0.0f;
+    sh_target = 0.0f;
+    sh_zero = 0;
+    sh_num_ties = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      cnt_hist[b] = 0;
+    }
+  }
+  __syncthreads();
+  float* th = thr_hist + tid * kHistStride;
+  for (int pass = 0; pass < kPasses; ++pass) {
+    const int shift = kShifts[pass];
+    const int nb = kBits[pass];
+    const int nbins = 1 << nb;
+    const uint32_t bin_mask = static_cast<uint32_t>(nbins - 1);
+    const uint32_t mask_hi = (shift + nb >= 32) ? 0u : (0xFFFFFFFFu << (shift + nb));
+    for (int b = 0; b < kHistStride; ++b) {
+      th[b] = 0.0f;
+    }
+    const uint32_t prefix = sh_prefix;
+    const bool last_pass = (pass == kPasses - 1);
+    RowScan(pr, V, IsAligned16Dev(pr), [&](int64_t, float v) {
+      const float p = fmaxf(v, 0.0f);
+      const uint32_t key = __float_as_uint(p);
+      if ((key & mask_hi) == (prefix & mask_hi)) {
+        const uint32_t bin = (key >> shift) & bin_mask;
+        th[bin] += p;
+        if (last_pass) {
+          atomicAdd(&cnt_hist[bin], 1);
+        }
+      }
+    });
+    __syncthreads();
+    if (tid < nbins) {
+      float s = 0.0f;
+      for (int t = 0; t < kRowThreads; ++t) {
+        s += thr_hist[t * kHistStride + tid];
+      }
+      hist[tid] = s;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      if (pass == 0) {
+        float total = 0.0f;
+        for (int b = 0; b < nbins; ++b) {
+          total += hist[b];
+        }
+        if (!(total > 0.0f)) {
+          sh_zero = 1;
+        } else {
+          sh_target = static_cast<float>(topp) * total;
+        }
+      }
+      if (!sh_zero) {
+        const uint32_t prefix_cur = sh_prefix;
+        float acc = sh_cum;
+        int chosen = 0;
+        for (int b = nbins - 1; b >= 0; --b) {
+          acc += hist[b];
+          if (acc >= sh_target) {
+            chosen = b;
+            break;
+          }
+        }
+        // sh_cum holds the sum of all elements strictly above the chosen bin.
+        sh_prefix = prefix_cur | (static_cast<uint32_t>(chosen) << shift);
+        sh_cum = acc - hist[chosen];
+        if (last_pass) {
+          sh_num_ties = cnt_hist[chosen];
+        }
+      }
+    }
+    __syncthreads();
+    if (sh_zero) {
+      break;
+    }
+  }
+  if (sh_zero) {
+    RowTransform(pr, yr, V, aligned, [](int64_t, float) { return 0.0f; });
+    return;
+  }
+  if (tid == 0) {
+    const float threshold = __uint_as_float(sh_prefix);
+    const float need = sh_target - sh_cum;
+    const int num_ties = sh_num_ties;
+    int n_sel = 0;
+    float acc = 0.0f;
+    while (acc < need && n_sel < num_ties) {
+      acc += threshold;
+      ++n_sel;
+    }
+    const float sum_sel = sh_cum + acc;
+    sh_nsel = n_sel;
+    sh_inv = sum_sel > 0.0f ? 1.0f / sum_sel : 0.0f;
+  }
+  __syncthreads();
+  const uint32_t thr_key = sh_prefix;
+  const int n_sel = sh_nsel;
+  const int num_ties = sh_num_ties;
+  const float inv = sh_inv;
+  if (n_sel >= num_ties) {
+    RowTransform(pr, yr, V, aligned, [=](int64_t, float v) {
+      const float p = fmaxf(v, 0.0f);
+      const uint32_t key = __float_as_uint(p);
+      return key >= thr_key ? p * inv : 0.0f;
+    });
+    return;
+  }
+  if (n_sel == 0) {
+    RowTransform(pr, yr, V, aligned, [=](int64_t, float v) {
+      const float p = fmaxf(v, 0.0f);
+      const uint32_t key = __float_as_uint(p);
+      return key > thr_key ? p * inv : 0.0f;
+    });
+    return;
+  }
+  // Only part of the threshold ties are kept: select the first n_sel ties in
+  // index order with a coalesced, vectorized tile scan.
+  using Vt = SampVec<T>;
+  constexpr int E = Vt::kElems;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  int64_t tie_base = 0;
+  const int64_t chunks = V / E;
+  const int64_t tiles = (chunks + kRowThreads - 1) / kRowThreads;
+  for (int64_t tile = 0; tile < tiles; ++tile) {
+    const int64_t c = tile * kRowThreads + tid;
+    const bool active = c < chunks;
+    float v[E];
+    int local_ord[E];
+    int cnt = 0;
+    if (active) {
+      Vt::Unpack(Vt::LoadRaw(pr + c * E), v);
+#pragma unroll
+      for (int k = 0; k < E; ++k) {
+        const float p = fmaxf(v[k], 0.0f);
+        const uint32_t key = __float_as_uint(p);
+        local_ord[k] = cnt;
+        if (key == thr_key) {
+          ++cnt;
+        }
+      }
+    }
+    int incl = cnt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int up = __shfl_up_sync(0xffffffffu, incl, off);
+      if (lane >= off) {
+        incl += up;
+      }
+    }
+    if (lane == 31) {
+      tie_warp_tot[warp] = incl;
+    }
+    __syncthreads();
+    int warp_base = 0;
+    int tile_total = 0;
+#pragma unroll
+    for (int w = 0; w < kRowWarps; ++w) {
+      const int t = tie_warp_tot[w];
+      if (w < warp) {
+        warp_base += t;
+      }
+      tile_total += t;
+    }
+    const int64_t unit_base = tie_base + warp_base + (incl - cnt);
+    if (active) {
+      float o[E];
+#pragma unroll
+      for (int k = 0; k < E; ++k) {
+        const float p = fmaxf(v[k], 0.0f);
+        const uint32_t key = __float_as_uint(p);
+        bool sel = false;
+        if (key > thr_key) {
+          sel = true;
+        } else if (key == thr_key) {
+          sel = (unit_base + local_ord[k]) < n_sel;
+        }
+        o[k] = sel ? p * inv : 0.0f;
+      }
+      Vt::StoreRaw(yr + c * E, Vt::Pack(o));
+    }
+    tie_base += tile_total;
+    __syncthreads();
+  }
+  const int64_t tail_start = chunks * E;
+  if (tid == 0 && tail_start < V) {
+    int64_t ord = tie_base;
+    for (int64_t d = tail_start; d < V; ++d) {
+      const float p = fmaxf(LoadF(pr, d), 0.0f);
+      const uint32_t key = __float_as_uint(p);
+      bool sel = false;
+      if (key > thr_key) {
+        sel = true;
+      } else if (key == thr_key) {
+        sel = ord < n_sel;
+        ++ord;
+      }
+      yr[d] = static_cast<T>(sel ? p * inv : 0.0f);
+    }
+  }
+}
+
 template <typename T>
 __global__ void MinPRenormKernel(const T* __restrict__ probs, T* __restrict__ out, int64_t rows,
                                  int64_t V, double min_p) {
@@ -982,32 +1554,29 @@ __global__ void MinPRenormKernel(const T* __restrict__ probs, T* __restrict__ ou
   }
   const T* pr = probs + row * V;
   T* yr = out + row * V;
-  const int tid = static_cast<int>(threadIdx.x);
+  const bool aligned = IsAligned16Dev(pr) && IsAligned16Dev(yr);
   if (min_p <= 0.0) {
-    for (int64_t d = tid; d < V; d += blockDim.x) {
-      yr[d] = pr[d];
-    }
+    RowTransform(pr, yr, V, aligned, [](int64_t, float v) { return v; });
     return;
   }
   float max_p = 0.0f;
-  for (int64_t d = tid; d < V; d += blockDim.x) {
-    max_p = fmaxf(max_p, fmaxf(LoadF(pr, d), 0.0f));
-  }
+  RowScan(pr, V, IsAligned16Dev(pr),
+          [&](int64_t, float v) { max_p = fmaxf(max_p, fmaxf(v, 0.0f)); });
   max_p = BlockMax(max_p, warp_s);
   const float threshold = static_cast<float>(min_p) * max_p;
   float sum = 0.0f;
-  for (int64_t d = tid; d < V; d += blockDim.x) {
-    const float p = fmaxf(LoadF(pr, d), 0.0f);
+  RowScan(pr, V, IsAligned16Dev(pr), [&](int64_t, float v) {
+    const float p = fmaxf(v, 0.0f);
     if (p >= threshold) {
       sum += p;
     }
-  }
+  });
   sum = BlockSum(sum, warp_s);
   const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-  for (int64_t d = tid; d < V; d += blockDim.x) {
-    const float p = fmaxf(LoadF(pr, d), 0.0f);
-    yr[d] = (p >= threshold) ? static_cast<T>(p * inv) : static_cast<T>(0.0f);
-  }
+  RowTransform(pr, yr, V, aligned, [&](int64_t, float v) {
+    const float p = fmaxf(v, 0.0f);
+    return p >= threshold ? p * inv : 0.0f;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1871,6 +2440,25 @@ std::tuple<torch::Tensor, torch::Tensor> TopK(const torch::Tensor& x, int64_t k)
         TopK1Kernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
             x.data_ptr<scalar_t>(), vals.data_ptr<float>(), idx.data_ptr<int32_t>(), rows, V);
         TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+      } else if (k <= kTopKRadixCap && rows <= 32) {
+        int split = static_cast<int>(128 / rows);
+        split = split < 2 ? 2 : (split > 16 ? 16 : split);
+        const auto int_opts = x.options().dtype(at::kInt);
+        auto partial = torch::empty({rows * split, 256}, int_opts);
+        auto state = torch::empty({rows, 3}, int_opts);
+        for (int shift = 24; shift >= 0; shift -= 8) {
+          TopKPartialHistKernel<scalar_t>
+              <<<static_cast<unsigned int>(rows * split), kRowThreads, 0, stream>>>(
+                  x.data_ptr<scalar_t>(), partial.data_ptr<int32_t>(), state.data_ptr<int32_t>(),
+                  rows, V, split, shift);
+          TopKMergeHistKernel<<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+              partial.data_ptr<int32_t>(), state.data_ptr<int32_t>(), rows, split, shift, k);
+          TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
+        }
+        TopKGatherKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+            x.data_ptr<scalar_t>(), vals.data_ptr<float>(), idx.data_ptr<int32_t>(),
+            state.data_ptr<int32_t>(), rows, V, k);
+        TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
       } else if (k <= kTopKRadixCap) {
         TopKRadixKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
             x.data_ptr<scalar_t>(), vals.data_ptr<float>(), idx.data_ptr<int32_t>(), rows, V, k);
@@ -1958,10 +2546,19 @@ torch::Tensor TopPRenormProbs(const torch::Tensor& probs, double topp) {
   } else {
     c10::cuda::CUDAGuard guard(probs.device());
     auto stream = at::cuda::getCurrentCUDAStream();
+    const bool aligned = IsAligned16(probs.data_ptr()) && IsAligned16(out.data_ptr()) &&
+                         (static_cast<size_t>(V) * probs.element_size()) % 16 == 0;
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, probs.scalar_type(), "top_p_renorm_probs_cuda", [&] {
-          TopPRenormKernel<scalar_t><<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
-              probs.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, V, topp);
+          if (aligned) {
+            TopPRenormKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+                    probs.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, V, topp);
+          } else {
+            TopPRenormScalarKernel<scalar_t>
+                <<<static_cast<unsigned int>(rows), kRowThreads, 0, stream>>>(
+                    probs.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, V, topp);
+          }
           TINYOPS_CHECK_CUDA_ERROR(cudaGetLastError());
         });
   }

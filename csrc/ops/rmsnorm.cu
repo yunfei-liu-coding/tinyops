@@ -182,6 +182,14 @@ void LaunchRmsNormCuda(const scalar_t* x, const scalar_t* weight, scalar_t* y, i
       } else if (nvec <= 2048) {
         RmsNormCachedKernel<scalar_t, 256, 8><<<blocks, 256, 0, stream>>>(
             x, weight, y, rows, hidden, eps);
+      } else if constexpr (std::is_same_v<scalar_t, float>) {
+        if (nvec <= 4096) {
+          RmsNormCachedKernel<scalar_t, 256, 16><<<blocks, 256, 0, stream>>>(
+              x, weight, y, rows, hidden, eps);
+        } else {
+          RmsNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, weight, y, rows, hidden, eps,
+                                                                   true);
+        }
       } else {
         RmsNormKernel<scalar_t, 256><<<blocks, 256, 0, stream>>>(x, weight, y, rows, hidden, eps,
                                                                  true);

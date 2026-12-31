@@ -105,14 +105,14 @@ tinyops.chain_speculative_sampling(
 ## 设计思路
 
 - **校验**：CPU/CUDA、dtype、contiguous、`dim >= 1`、`V > 0`；`top_k` 校验 `1 <= k <= V`；`min_p ∈ [0, 1]`；`uniform_samples` 为同设备 contiguous fp32 且元素数等于 `rows`；`topk >= 1`；`chain_speculative_sampling` 校验 `(B,S,V)/(B,S)/(B,S+1,V)` shape、dtype、设备、`draft_token_ids` 为 int32/int64 且 contiguous、`uniform_samples` 为 contiguous fp32 且元素数 `B*(S+1)`。
-- **CUDA 实现**（每个 block 处理一行，256 threads，8 warp）：
+- **CUDA 实现**（通用行扫描 / 变换辅助函数 `RowScan` / `RowTransform`：对齐时 128-bit 向量化、4 路展开预取，非对齐或尾部回退标量；默认每 block 一行 256 threads，8 warp）：
   - `SoftmaxKernel`：两遍 block 归约（max、sum exp），直接写 fp32；`log_softmax` 同 kernel 复用。`V >= 16384` 时走 split-V 两阶段路径：`SoftmaxPartialKernel` 按 `chunk=2048/4096`（rows<=16 用 2048，否则 4096）在 `(rows * chunks)` 个 block 上并行计算每块 `(max, sum_exp)`，`SoftmaxFinalizeKernel` 合并 partial 得到全局 max/sum 并归一化输出，提升小 batch 的 SM 利用率。
-  - `RowLogsumexpKernel`：每行单 block，先求 max 并检测 NaN，再求 `sum exp(x - max)`；写出 `(max, log(sum))`，对 `±inf`/NaN 做稳定处理。
-  - `ArgmaxKernel` / `TopK1Kernel`：每线程跨步扫描维护 `(value, index)`（并列取小索引），warp shuffle + shared 归约。
-  - `TopKRadixKernel`：对 fp32 值做保序 uint32 位键变换（`-0/+0` 归一为同键），用 4 轮 8-bit radix histogram 选出第 k 大阈值键；再收集严格大于阈值的元素和阈值并列元素（并列超过 k 时用 per-tile warp ballot 按索引升序取前若干），最后用 shared bitonic sort 输出降序 `(value, index)`；`k == 1` 走专用 `TopK1Kernel`，`k > 1024` 回退原 `TopKKernel` 位图迭代路径。
+  - `RowLogsumexpKernel`：每行单 block，向量化扫描先求 max 并检测 NaN，再求 `sum exp(x - max)`（fp16/bf16 用单次全局读的在线 max + exp-sum）；写出 `(max, log(sum))`，对 `±inf`/NaN 做稳定处理。
+  - `ArgmaxKernel` / `TopK1Kernel`：128-bit 向量化跨步扫描维护 `(value, index)`（并列取小索引），warp shuffle + shared 归约。
+  - `TopKRadixKernel`：对 fp32 值做保序 uint32 位键变换（`-0/+0` 归一为同键），用 4 轮 8-bit radix histogram（warp `match_any` + `popc` 聚合后单次 shared atomic）选出第 k 大阈值键；再收集严格大于阈值的元素和阈值并列元素（并列超过 k 时用 per-tile warp ballot 按索引升序取前若干），最后用 shared bitonic sort 输出降序 `(value, index)`；`k == 1` 走专用 `TopK1Kernel`，`k > 1024` 回退原 `TopKKernel` 位图迭代路径。`rows <= 32 && k <= 1024` 时走 **multi-block split-V radix**：每轮把每行切到 `S ∈ [2, 16]` 个 block（`S = clamp(128 / rows, 2, 16)`）分别用 128-bit 向量读取建立 shared histogram，写入全局 partial 缓冲区，再由 merge kernel 选择桶并更新设备端状态（prefix / remaining / equal_count），4 轮后由 gather kernel 完成候选收集与排序；全程无 host 同步，兼容 CUDA Graph。
   - `TopKRenormRadixKernel`：复用同一 radix 阈值/候选收集逻辑，用 shared 位图标记选中的 top-k 索引，再 block 归约求和并写回归一化概率；`topk >= V` 在 host 侧直接 `copy_`，`topk > 1024` 回退 `TopKRenormKernel`。
-  - `TopPRenormKernel`：为避免 `O(V log V)` 排序，使用 **非负 float 位序单调性** 做 32 轮二分，找满足 `sum_{p >= t} p >= topp * sum` 的最大阈值 `t`；对 `p == t` 的并列项按索引升序用 256 线程分块前缀和（Hillis-Steele block scan）补齐到目标累计和，再归一化。复杂度 `O(32 * V / 256)`，适合大词表。
-  - `MinPRenormKernel`：block 求 `max(p)`，阈值 `min_p * max`，筛选后 block 归约求和并归一化。
+  - `TopPRenormKernel`：为避免 `O(V log V)` 排序与 32 轮全量扫描，使用 **冲突自由的 per-thread 5-bit radix 直方图**（256 线程各持 33 槽 float 直方图、padding 错开 bank；6 轮 5-bit + 1 轮 2-bit 共 7 轮）按非负 float 位序选出满足 `sum_{p >= t} p >= topp * sum` 的最大阈值键，并直接从直方图得到严格大于阈值的和；`p == t` 的并列项数在最后一轮一并统计，常见情况（并列项全部或全部不保留）用单次向量化读写完成，部分并列时用向量化 tile + warp 前缀计数按索引升序保留前若干项，再归一化。非 16B 对齐行回退标量 kernel。
+  - `MinPRenormKernel`：向量化扫描求 `max(p)`，阈值 `min_p * max`，第二遍归约求和，第三遍向量化读写筛选归一化。
   - `SamplingFromProbsKernel` / `SamplingFromLogitsKernel`：每个线程负责连续 chunk（`ceil(V/256)`），计算 chunk 和并用 block inclusive scan 得到前缀；定位包含 `target = u * total` 的 chunk 后在该线程内顺序扫描找到首个 `acc > target` 的索引；`u = 1` 或无满足时回退到最后一个正值索引。`sampling_from_logits` 在同一 kernel 内先做 max 归约再计算 `exp((x - max) / temperature)`，避免物化概率张量；`temperature <= 0` 走 argmax 分支。
   - `ChainSpeculativeSamplingKernel`：thread 0 串行完成每请求的接受/拒绝链与前缀输出，并统计独立接受数和实际输出前缀长度；随后全 block 协作对 `max(target - draft, 0)` 残差分布（全接受时为 `target[b, S]`）做一次 block 前缀和逆 CDF 采样，写入拒绝位置/ bonus token，尾部填 `-1`。
   - 所有 kernel 使用 `CUDAGuard` + 当前 stream，launch 后检查 `cudaGetLastError()`，无 host 同步；`TopKKernel` / `TopKRenormKernel` / `TopKRenormRadixKernel` 的动态 shared 位图超过 48 KB 时调用 `cudaFuncSetAttribute`。
@@ -151,10 +151,12 @@ tinyops.chain_speculative_sampling(
 完整数据见 [benchmark_results.md](../../benchmark/sampling/benchmark_results.md)。关键观察（`V = 151936`）：
 
 - `softmax` / `log_softmax`：split-V 路径使小 batch 从 0.41 ms 降到约 0.020–0.022 ms（rows=1 fp32，快于 torch 的 0.051 ms）；partial 归约 kernel 将 chunk 值缓存到寄存器（单次全局读），rows=128 fp32 从 0.378 降到 0.324 ms（快于 torch 0.379 ms，1.17x），fp16/bf16 rows=128 从 0.278 降到 0.240 ms（torch 0.523 ms，2.2x）；
-- `top_k`：radix-select 路径使 `k=50` 从 7–15 ms 降到约 0.53 ms（rows=1/8）与 1.0–1.05 ms（rows=32/128），相比旧实现约 14–15x 提升；仍慢于 `torch.topk`（0.12–0.85 ms，约 1.2–4.4x），后续可通过 multi-block split-V radix 进一步提升小 batch；
-- `top_p_renorm_probs` 在 rows>=8 与 sort+cumsum 基线相当或更快（fp32 rows=128 约 1.46x），`min_p_renorm_prob` 与 `sampling_from_logits` 在大 rows 保持优势（`sampling_from_logits` rows=128 约 1.8x）；fp16/bf16 的 top_p 因单 block/行读取 fp16 较慢，仍有优化空间；
-- `row_logsumexp`：fp32 rows=1/8/32/128 约 0.045/0.046/0.089/0.189 ms，对比 torch 组合实现 0.071/0.092/0.240/0.743 ms（最高 3.9x）；fp16/bf16 采用在线 max + exp-sum 单次全局读取（fp32 保持两趟无分支循环），rows=128 从约 0.386 降到 0.236 ms（约 3.8x）；
-- `chain_speculative_sampling`（B=rows, S=2）：B=1/8/32/128 约 0.14/0.20/0.26/0.99 ms（fp32），延迟主要来自最终残差/目标分布的逆 CDF 扫描。
+- `top_k`：向量化 radix-select + 小 batch multi-block split-V（`rows <= 32`）使 `k=50` 达到 rows=1/8/32/128 约 0.11/0.11/0.22/0.47 ms（fp32）与 0.11/0.11/0.18/0.33 ms（fp16/bf16），对比 `torch.topk` 约 1.1–2.6x；
+- `top_p_renorm_probs`：per-thread 5-bit radix 直方图 + 单次 coalesced 输出使 fp32 rows=1/8/32/128 约 0.16/0.19/0.29/0.83 ms（对比 sort+cumsum 基线最高 9.2x），fp16/bf16 rows=128 约 0.44 ms（约 17x）；fp16/bf16 rows=1 约 0.20 ms（约 0.9x，单 block 延迟受限）；
+- `min_p_renorm_prob`：向量化三遍读写使 fp32 rows=1/128 约 0.039/0.38 ms（1.6–2.5x），fp16/bf16 rows=1/128 约 0.025/0.20 ms（约 3–6x）；
+- `sampling_from_logits` 在大 rows 保持优势（rows=128 fp32/16-bit 约 1.8x / 2.6x）；fp16/bf16 rows=1 约 0.21 ms（约 0.63x），受单 block 每线程连续 chunk 扫描延迟限制；
+- `row_logsumexp`：向量化扫描使 fp32 rows=1/8/32/128 约 0.028/0.029/0.054/0.185 ms（对比 torch 组合实现 0.074/0.093/0.240/0.744 ms，2.6–4.5x）；fp16/bf16 在线 max + exp-sum 单次全局读取，rows=1/8/32/128 约 0.054/0.055/0.059/0.071 ms（对比 torch 0.080/0.102/0.277/0.891 ms，最高 12.6x）；
+- `chain_speculative_sampling`（B=rows, S=2）：B=1/8/32/128 约 0.14/0.20/0.27/0.99 ms（fp32），延迟主要来自最终残差/目标分布的逆 CDF 扫描。
 
 ### 复现
 

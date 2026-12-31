@@ -40,7 +40,7 @@ out = tinyops.dequant_compressed_kv_fp4(codes, scales, out_dtype=None, *, stream
 
 ## 设计思路
 
-- **CUDA**：`FakeQuantKernel` / `QuantizeKernel` / `DequantizeKernel` 均为每线程处理一个 16 元素块（grid-stride），fp32 计算块 amax 与 scale；scale 经 `c10::Float8_e4m3fn` 转换得到 e4m3 舍入后的值再参与量化（与 sglang 的 `e4m3` scale 语义一致）；`round_fp4` 用 `rintf`（half-to-even）并 clamp 到 `[-6, 6]`；`dequant` 读取 scale 位模式转 float 后乘码值，写出指定 `out_dtype`。
+- **CUDA**：`FakeQuantKernel` / `QuantizeKernel` / `DequantizeKernel` 均为每线程处理一个 16 元素块（线性展开 `idx*16`，无行/块除法），fp32 计算块 amax 与 scale；16 元素块一次 128-bit 向量化读入寄存器后复用（`fake_quant`/`quantize` 不再二次读取输入），输出按 dtype 用 128-bit 向量写出，量化码用 8 字节 `uint2` 写出，非 16B/8B 对齐时自动回退标量路径；scale 经 `c10::Float8_e4m3fn` 转换得到 e4m3 舍入后的值再参与量化（与 sglang 的 `e4m3` scale 语义一致）；`round_fp4` 用 `rintf`（half-to-even）并 clamp 到 `[-6, 6]`；`dequant` 读取 scale 位模式转 float 后乘码值，写出指定 `out_dtype`。
 - **CPU**：逐块相同公式实现，空张量（`numel == 0`）直接返回正确形状/类型的空结果。
 - **无 host 同步**，兼容 CUDA Graph 与非默认 stream；`numel == 0` 提前返回。
 
@@ -59,11 +59,11 @@ out = tinyops.dequant_compressed_kv_fp4(codes, scales, out_dtype=None, *, stream
 
 | dtype | rows=64 | rows=256 | rows=1024 |
 |---|---:|---:|---:|
-| float32 | 49.7x | 56.4x | 32.9x |
-| float16 | 109.1x | 210.3x | 45.0x |
-| bfloat16 | 192.5x | 145.8x | 31.8x |
+| float32 | 44.6x | 45.1x | 45.9x |
+| float16 | 45.3x | 48.2x | 52.9x |
+| bfloat16 | 46.0x | 46.9x | 53.2x |
 
-quantize + dequantize 两次 kernel 合计：rows=1024 时 0.046–0.071 ms（67–196 GB/s），rows=256 时约 0.014–0.017 ms；基线 torch 逐元素实现约 0.8–3.1 ms。
+quantize + dequantize 两次 kernel 合计：rows=1024 时 0.016–0.020 ms（291–445 GB/s），rows=256 时约 0.014–0.015 ms（受启动开销限制）；基线 torch 逐元素实现约 0.65–0.93 ms。
 
 复现：
 

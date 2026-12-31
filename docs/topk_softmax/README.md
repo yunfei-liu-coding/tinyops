@@ -27,11 +27,10 @@ topk_softmax(logits, k, normalize=True):
 ## 设计思路
 
 - **CPU**：每行 double 精度 softmax（减去行最大值后 exp 求和），随后 O(E·k) 逐轮选择最大值（`best < 0 || w > best_val` 保证并列取小下标），最后按 `top_sum` 归一化。
-- **CUDA**：每行一个 block（256 线程，grid-stride 覆盖行；dynamic shared 缓存该行 fp32 概率，要求 `E <= 12272`）。
-  - `BlockReduceMax` 求行最大值 → 写 shared 概率并 `BlockReduceSum` 求 softmax 分母 → 归一化到 shared；
-  - k 轮 `BlockReduceArgMax`（值大优先、并列取小下标）选出 top-k，选中的概率置 `-inf` 排除；
-  - 最后在 thread 0 重归一化并写 `weights` / `ids`。
-  - 单 kernel 完成、无 host 同步、兼容 CUDA Graph；输出 `weights` fp32、`ids` int32。
+- **CUDA**：
+  - **warp 快速路径**（`E <= 256 && k <= 8`）：每 warp 处理一行，lane 跨步读取 logits 到寄存器；warp shuffle 求 max 与 exp 和，k 轮 shuffle argmax（值大优先、并列取小下标）选出 top-k 并就地置 `-inf` 排除，最后归一化写出 `weights`（fp32）/ `ids`（int32）。一次 kernel 完成、无 host 同步。
+  - **通用路径**（更大 `E` 或 `k`）：每行一个 block（256 线程，grid-stride 覆盖行；dynamic shared 缓存该行 fp32 概率，要求 `E <= 12272`）：`BlockReduceMax` 求行最大值 → 写 shared 概率并 `BlockReduceSum` 求 softmax 分母 → 归一化到 shared → k 轮 `BlockReduceArgMax` 选出 top-k → thread 0 重归一化并写出。
+  - 兼容 CUDA Graph，输出 `weights` fp32、`ids` int32。
 - **校验**：设备、dtype、contiguous、`dim >= 1`、`E > 0`、`1 <= k <= E`、CUDA shared 容量（`E <= 12272`）。
 
 ## 测试
@@ -50,11 +49,11 @@ topk_softmax(logits, k, normalize=True):
 
 | dtype | tokens=1 ours (ms) | tokens=128 ours (ms) | tokens=1024 ours (ms) | tokens=8192 ours (ms) | speedup 范围 |
 |---|---:|---:|---:|---:|---:|
-| float32 | 0.0105 | 0.0109 | 0.0303 | 0.1823 | 0.50–5.43x |
-| float16 | 0.0103 | 0.0095 | 0.0261 | 0.1542 | 0.58–4.98x |
-| bfloat16 | 0.0091 | 0.0097 | 0.0262 | 0.1551 | 0.78–4.92x |
+| float32 | 0.0081 | 0.0095 | 0.0108 | 0.0331 | 2.76–4.52x |
+| float16 | 0.0083 | 0.0086 | 0.0092 | 0.0282 | 3.29–5.35x |
+| bfloat16 | 0.0074 | 0.0088 | 0.0094 | 0.0284 | 3.27–6.04x |
 
-说明：小批量（`tokens <= 1024`）单 kernel 实现比 torch 多 kernel 路径快 1.5–5.4x；`tokens=8192` 时每行一个 block、k 轮串行归约的 top-k 成为瓶颈，略慢于 torch 优化过的 sort/topk（0.15–0.18 ms vs 0.09–0.12 ms），后续可改为多行/block 或基于 radix/bitonic 的 top-k 优化。完整数据见 [benchmark/topk_softmax/benchmark_results.md](../../benchmark/topk_softmax/benchmark_results.md)。
+说明：warp 快速路径在小批量（`tokens <= 1024`）受启动开销限制约 7–10 µs（比 torch 多 kernel 路径快 4–6x）；`tokens=8192` 时仍快于 torch（0.028–0.033 ms vs 0.091–0.093 ms，约 2.8–3.3x）。完整数据见 [benchmark/topk_softmax/benchmark_results.md](../../benchmark/topk_softmax/benchmark_results.md)。
 
 ### 复现
 
