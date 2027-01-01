@@ -853,6 +853,26 @@ bool TryLaunchHcMixF32GemvCuda(const float* x, const float* w_down, const float*
 }
 
 // ---------------------------------------------------------------------------
+// cp.async helpers (sm_80+): 16-byte global -> shared copies with a predicate
+// that zero-fills the destination instead of reading memory.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void HcMixCpAsync16(void* smem, const void* gmem, bool pred) {
+  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  const int src_size = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(saddr), "l"(gmem),
+               "r"(src_size));
+}
+
+__device__ __forceinline__ void HcMixCpAsyncCommit() {
+  asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template <int N>
+__device__ __forceinline__ void HcMixCpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+// ---------------------------------------------------------------------------
 // CUDA: float32 tiled SIMT kernels (256 threads, BM x 64 tile, 4 columns per
 // thread; BM = 16 for small batches and BM = 64 otherwise)
 // ---------------------------------------------------------------------------
@@ -1062,6 +1082,364 @@ __global__ void HcMixUpF32Kernel(const float* __restrict__ t, const float* __res
 }
 
 // ---------------------------------------------------------------------------
+// CUDA: float32 stage-2 fast kernel (cp.async 4-stage pipeline, float4 shared
+// loads, 256 threads, BM x 64 tile, per-thread kTM x 4 register tile). Loops
+// over the hc groups inside the block and folds sigmoid(acc) * x into comb so
+// the gate matrix is never materialized. Requires L % 4 == 0 and 16B aligned
+// t / w_up.
+// ---------------------------------------------------------------------------
+template <int BM>
+__global__ void HcMixUpF32FastKernel(const float* __restrict__ t, const float* __restrict__ w_up,
+                                     const float* __restrict__ x, float* __restrict__ out,
+                                     int64_t M, int64_t L, int64_t K, int64_t hs, int64_t hc,
+                                     float inv_hc) {
+  constexpr int BN = 64;
+  constexpr int BK = 32;
+  constexpr int kThreads = 256;
+  constexpr int kStages = 4;
+  constexpr int kStride = BK + 4;
+  constexpr int kTM = BM / 16;
+  constexpr int kMG = BM / kTM;      // 16
+  constexpr int kNG = kThreads / kMG;  // 16
+  constexpr int kTN = BN / kNG;        // 4
+  constexpr int kChunks = BK / 4;      // 8 chunks of 4 floats per row
+  constexpr int kAChunks = BM * kChunks;
+  constexpr int kBChunks = BN * kChunks;
+  constexpr int kAIters = (kAChunks + kThreads - 1) / kThreads;
+  constexpr int kBIters = kBChunks / kThreads;
+
+  extern __shared__ __align__(16) uint32_t smem_raw[];
+  float* smem = reinterpret_cast<float*>(smem_raw);
+  float* sA = smem;
+  float* sB = smem + kStages * BM * kStride;
+
+  const int tid = threadIdx.x;
+  const int m_g = tid / kNG;
+  const int n_g = tid % kNG;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.x) * BM;
+  const int64_t j0 = static_cast<int64_t>(blockIdx.y) * BN;
+
+  float comb[kTM][kTN];
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) {
+      comb[i][j] = 0.0f;
+    }
+  }
+
+  const int64_t k_tiles = (L + BK - 1) / BK;
+  for (int64_t g = 0; g < hc; ++g) {
+    float acc[kTM][kTN];
+#pragma unroll
+    for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        acc[i][j] = 0.0f;
+      }
+    }
+    auto issue_tile = [&](int64_t k0, int stage) {
+      float* sa = &sA[stage * BM * kStride];
+      float* sb = &sB[stage * BN * kStride];
+#pragma unroll
+      for (int it = 0; it < kAIters; ++it) {
+        const int idx = tid + it * kThreads;
+        if (idx < kAChunks) {
+          const int r = idx >> 3;
+          const int c4 = idx & 7;
+          const int64_t gm = m0 + r;
+          const int64_t gk = k0 + c4 * 4;
+          HcMixCpAsync16(&sa[r * kStride + c4 * 4], t + gm * L + gk, gm < M && gk < L);
+        }
+      }
+#pragma unroll
+      for (int it = 0; it < kBIters; ++it) {
+        const int idx = tid + it * kThreads;
+        const int r = idx >> 3;
+        const int c4 = idx & 7;
+        const int64_t jn = j0 + r;
+        const int64_t gk = k0 + c4 * 4;
+        HcMixCpAsync16(&sb[r * kStride + c4 * 4], w_up + (g * hs + jn) * L + gk,
+                       jn < hs && gk < L);
+      }
+    };
+    auto compute_tile = [&](int stage) {
+      const float* sa = &sA[stage * BM * kStride];
+      const float* sb = &sB[stage * BN * kStride];
+#pragma unroll
+      for (int ks = 0; ks < BK; ks += 4) {
+        float4 av[kTM];
+#pragma unroll
+        for (int i = 0; i < kTM; ++i) {
+          av[i] = *reinterpret_cast<const float4*>(&sa[(m_g + i * kMG) * kStride + ks]);
+        }
+        float4 bv[kTN];
+#pragma unroll
+        for (int j = 0; j < kTN; ++j) {
+          bv[j] = *reinterpret_cast<const float4*>(&sb[(n_g + j * kNG) * kStride + ks]);
+        }
+#pragma unroll
+        for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+          for (int j = 0; j < kTN; ++j) {
+            acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
+            acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
+            acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
+            acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+          }
+        }
+      }
+    };
+
+    for (int s = 0; s < kStages - 1 && s < k_tiles; ++s) {
+      issue_tile(static_cast<int64_t>(s) * BK, s);
+      HcMixCpAsyncCommit();
+    }
+    for (int64_t t = 0; t < k_tiles; ++t) {
+      const int stage = static_cast<int>(t % kStages);
+      const int64_t remaining = k_tiles - 1 - t;
+      if (remaining >= 2) {
+        HcMixCpAsyncWait<2>();
+      } else if (remaining == 1) {
+        HcMixCpAsyncWait<1>();
+      } else {
+        HcMixCpAsyncWait<0>();
+      }
+      __syncthreads();
+      compute_tile(stage);
+      if (t + kStages - 1 < k_tiles) {
+        issue_tile((t + kStages - 1) * BK, static_cast<int>((t + kStages - 1) % kStages));
+        HcMixCpAsyncCommit();
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kTM; ++i) {
+      const int64_t gm = m0 + m_g + i * kMG;
+      if (gm >= M) {
+        continue;
+      }
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        const int64_t jj = j0 + n_g + j * kNG;
+        if (jj < hs) {
+          comb[i][j] += SigmoidF(acc[i][j]) * x[gm * K + g * hs + jj];
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {
+    const int64_t gm = m0 + m_g + i * kMG;
+    if (gm >= M) {
+      continue;
+    }
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) {
+      const int64_t jj = j0 + n_g + j * kNG;
+      if (jj < hs) {
+        out[gm * hs + jj] = comb[i][j] * inv_hc;
+      }
+    }
+  }
+}
+
+template <int BM>
+void LaunchHcMixUpF32Fast(const float* t, const float* w_up, const float* x, float* out, int64_t M,
+                          int64_t L, int64_t K, int64_t hs, int64_t hc, float inv_hc,
+                          cudaStream_t stream) {
+  constexpr int kSmemBytes = 4 * (BM + 64) * 36 * 4;
+  if constexpr (kSmemBytes > 48 * 1024) {
+    cudaFuncSetAttribute(HcMixUpF32FastKernel<BM>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+  }
+  const dim3 grid(static_cast<unsigned int>(CeilDiv(M, BM)),
+                  static_cast<unsigned int>(CeilDiv(hs, 64)));
+  HcMixUpF32FastKernel<BM><<<grid, 256, kSmemBytes, stream>>>(t, w_up, x, out, M, L, K, hs, hc,
+                                                              inv_hc);
+}
+
+// ---------------------------------------------------------------------------
+// CUDA: float32 stage-1 fast kernel (cp.async 4-stage pipeline, float4 shared
+// loads, 128 threads, BM x 64 tile, kTM x kTN register tile; supports split-K
+// partials). Requires K % 4 == 0 and 16B aligned x / w_down.
+// ---------------------------------------------------------------------------
+template <int BM>
+__global__ void HcMixDownF32FastKernel(const float* __restrict__ x,
+                                       const float* __restrict__ w_down, float* __restrict__ t,
+                                       float* __restrict__ partial, int64_t M, int64_t N,
+                                       int64_t K, float inv_hc) {
+  constexpr int BN = 64;
+  constexpr int BK = 32;
+  constexpr int kThreads = 128;
+  constexpr int kStages = 4;
+  constexpr int kStride = BK + 4;
+  constexpr int kTM = 4;
+  constexpr int kMG = BM / kTM;     // BM=32: 8, BM=64: 16
+  constexpr int kNG = kThreads / kMG;  // BM=32: 16, BM=64: 8
+  constexpr int kTN = BN / kNG;        // BM=32: 4, BM=64: 8
+  constexpr int kChunks = BK / 4;      // 8 chunks of 4 floats per row
+  constexpr int kAChunks = BM * kChunks;
+  constexpr int kBChunks = BN * kChunks;
+  constexpr int kAIters = kAChunks / kThreads;
+  constexpr int kBIters = kBChunks / kThreads;
+
+  extern __shared__ __align__(16) uint32_t smem_raw[];
+  float* smem = reinterpret_cast<float*>(smem_raw);
+  float* sA = smem;
+  float* sB = smem + kStages * BM * kStride;
+
+  const int tid = threadIdx.x;
+  const int m_g = tid / kNG;
+  const int n_g = tid % kNG;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * BN;
+  const int64_t m0 = static_cast<int64_t>(blockIdx.y) * BM;
+  const int z = static_cast<int>(blockIdx.z);
+  const int split = static_cast<int>(gridDim.z);
+  const int64_t k_tiles_all = (K + BK - 1) / BK;
+  const int64_t t_begin = k_tiles_all * z / split;
+  const int64_t t_end_raw = k_tiles_all * (z + 1) / split;
+  const int64_t k_begin = t_begin * BK;
+  const int64_t k_end_raw = t_end_raw * BK;
+  const int64_t k_end = k_end_raw < K ? k_end_raw : K;
+  const int64_t k_tiles =
+      k_end > k_begin ? (k_end - k_begin + BK - 1) / BK : 0;
+
+  float acc[kTM][kTN];
+#pragma unroll
+  for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+    for (int j = 0; j < kTN; ++j) {
+      acc[i][j] = 0.0f;
+    }
+  }
+
+  auto issue_tile = [&](int64_t k0, int stage) {
+    float* sa = &sA[stage * BM * kStride];
+    float* sb = &sB[stage * BN * kStride];
+#pragma unroll
+    for (int it = 0; it < kAIters; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 3;
+      const int c4 = idx & 7;
+      const int64_t gm = m0 + r;
+      const int64_t gk = k0 + c4 * 4;
+      HcMixCpAsync16(&sa[r * kStride + c4 * 4], x + gm * K + gk, gm < M && gk < K);
+    }
+#pragma unroll
+    for (int it = 0; it < kBIters; ++it) {
+      const int idx = tid + it * kThreads;
+      const int r = idx >> 3;
+      const int c4 = idx & 7;
+      const int64_t gn = n0 + r;
+      const int64_t gk = k0 + c4 * 4;
+      HcMixCpAsync16(&sb[r * kStride + c4 * 4], w_down + gn * K + gk, gn < N && gk < K);
+    }
+  };
+  auto compute_tile = [&](int stage) {
+    const float* sa = &sA[stage * BM * kStride];
+    const float* sb = &sB[stage * BN * kStride];
+#pragma unroll
+    for (int ks = 0; ks < BK; ks += 4) {
+      float4 av[kTM];
+#pragma unroll
+      for (int i = 0; i < kTM; ++i) {
+        av[i] = *reinterpret_cast<const float4*>(&sa[(m_g + i * kMG) * kStride + ks]);
+      }
+      float4 bv[kTN];
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        bv[j] = *reinterpret_cast<const float4*>(&sb[(n_g + j * kNG) * kStride + ks]);
+      }
+#pragma unroll
+      for (int i = 0; i < kTM; ++i) {
+#pragma unroll
+        for (int j = 0; j < kTN; ++j) {
+          acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
+          acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
+          acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
+          acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+        }
+      }
+    }
+  };
+
+  for (int s = 0; s < kStages - 1 && s < k_tiles; ++s) {
+    issue_tile(k_begin + static_cast<int64_t>(s) * BK, s);
+    HcMixCpAsyncCommit();
+  }
+  for (int64_t t = 0; t < k_tiles; ++t) {
+    const int stage = static_cast<int>(t % kStages);
+    const int64_t remaining = k_tiles - 1 - t;
+    if (remaining >= 2) {
+      HcMixCpAsyncWait<2>();
+    } else if (remaining == 1) {
+      HcMixCpAsyncWait<1>();
+    } else {
+      HcMixCpAsyncWait<0>();
+    }
+    __syncthreads();
+    compute_tile(stage);
+    if (t + kStages - 1 < k_tiles) {
+      issue_tile(k_begin + (t + kStages - 1) * BK,
+                 static_cast<int>((t + kStages - 1) % kStages));
+      HcMixCpAsyncCommit();
+    }
+  }
+
+  if (partial != nullptr) {
+    float* pbase = partial + static_cast<int64_t>(z) * M * N;
+#pragma unroll
+    for (int i = 0; i < kTM; ++i) {
+      const int64_t gm = m0 + m_g + i * kMG;
+      if (gm >= M) {
+        continue;
+      }
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        const int64_t gn = n0 + n_g + j * kNG;
+        if (gn < N) {
+          pbase[gm * N + gn] = acc[i][j];
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kTM; ++i) {
+      const int64_t gm = m0 + m_g + i * kMG;
+      if (gm >= M) {
+        continue;
+      }
+#pragma unroll
+      for (int j = 0; j < kTN; ++j) {
+        const int64_t gn = n0 + n_g + j * kNG;
+        if (gn < N) {
+          const float a = acc[i][j] * inv_hc;
+          t[gm * N + gn] = a * SigmoidF(a);
+        }
+      }
+    }
+  }
+}
+
+template <int BM>
+void LaunchHcMixDownF32Fast(const float* x, const float* w_down, float* t, float* partial,
+                            int64_t M, int64_t N, int64_t K, float inv_hc, int split,
+                            cudaStream_t stream) {
+  constexpr int kSmemBytes = 4 * (BM + 64) * 36 * 4;
+  if constexpr (kSmemBytes > 48 * 1024) {
+    cudaFuncSetAttribute(HcMixDownF32FastKernel<BM>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+  }
+  const dim3 grid(static_cast<unsigned int>(CeilDiv(N, 64)),
+                  static_cast<unsigned int>(CeilDiv(M, BM)),
+                  static_cast<unsigned int>(split));
+  HcMixDownF32FastKernel<BM><<<grid, 128, kSmemBytes, stream>>>(x, w_down, t, partial, M, N, K,
+                                                               inv_hc);
+}
+
+// ---------------------------------------------------------------------------
 // CUDA launchers
 // ---------------------------------------------------------------------------
 template <typename T>
@@ -1144,7 +1522,13 @@ void LaunchHcMixF32Cuda(const float* x, const float* w_down, const float* w_up, 
   const dim3 grid1(static_cast<unsigned int>(CeilDiv(L, 64)),
                    static_cast<unsigned int>(CeilDiv(M, bm1)),
                    static_cast<unsigned int>(split));
-  if (bm1 == 16) {
+  if (bm1 >= 32 && (K & 3) == 0 && IsAligned16(x) && IsAligned16(w_down)) {
+    if (bm1 == 32) {
+      LaunchHcMixDownF32Fast<32>(x, w_down, t_buf, partial_buf, M, L, K, inv_hc, split, stream);
+    } else {
+      LaunchHcMixDownF32Fast<64>(x, w_down, t_buf, partial_buf, M, L, K, inv_hc, split, stream);
+    }
+  } else if (bm1 == 16) {
     HcMixDownF32Kernel<16><<<grid1, 256, 0, stream>>>(x, w_down, t_buf, partial_buf, M, L, K,
                                                       inv_hc);
   } else if (bm1 == 32) {
@@ -1173,6 +1557,14 @@ void LaunchHcMixF32Cuda(const float* x, const float* w_down, const float* w_up, 
   }
   const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, bm2)),
                    static_cast<unsigned int>(CeilDiv(hs, 64)));
+  if (bm2 >= 32 && (L & 3) == 0 && IsAligned16(t_buf) && IsAligned16(w_up)) {
+    if (bm2 == 32) {
+      LaunchHcMixUpF32Fast<32>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc, stream);
+    } else {
+      LaunchHcMixUpF32Fast<64>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc, stream);
+    }
+    return;
+  }
   if (bm2 == 16) {
     HcMixUpF32Kernel<16, false><<<grid2, 256, 0, stream>>>(t_buf, w_up, x, out, nullptr, M, L, K,
                                                            hs, hc, inv_hc);
