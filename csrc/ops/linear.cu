@@ -497,12 +497,6 @@ bool TryLaunchSmallMF32(const float* x, const float* w, const float* bias, float
     LaunchSmallMF32<16, 32>(x, w, bias, y, M, N, K, stream);
   } else if (M <= 32) {
     LaunchSmallMF32<32, 64>(x, w, bias, y, M, N, K, stream);
-  } else if (M <= 64) {
-    LaunchSmallMF32<64, 64>(x, w, bias, y, M, N, K, stream);
-  } else if (M <= 128) {
-    // Wide 64x128 tile with 256 threads (8 warps/SM) keeps the 4x8 register
-    // tile at 1.5 B/FMA while doubling warps per SM for M = 65..128.
-    LaunchSmallMF32<64, 128, 3, 256>(x, w, bias, y, M, N, K, stream);
   } else {
     LaunchSmallMF32<64, 64>(x, w, bias, y, M, N, K, stream);
   }
@@ -765,6 +759,18 @@ using SplitKF32Small = cutlass::gemm::device::GemmSplitKParallel<
     cutlass::epilogue::thread::Convert<float, 1, float, cutlass::FloatRoundStyle::round_to_nearest>,
     cutlass::reduction::thread::ReduceAdd<float, float, 1>,
     cutlass::gemm::threadblock::GemmSplitKHorizontalThreadblockSwizzle, 3>;
+// Split-K variant of the 128x128 Large SIMT tile: for M = 65..128 the plain
+// 128x128 grid has only N/128 CTAs (32 for N=4096), so splitting K raises CTA
+// count to ~2 full waves while keeping the higher per-SM efficiency of Large.
+using SplitKF32Large = cutlass::gemm::device::GemmSplitKParallel<
+    float, cutlass::layout::RowMajor, float, cutlass::layout::ColumnMajor, float,
+    cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<128, 128, 8>, cutlass::gemm::GemmShape<32, 64, 8>,
+    cutlass::gemm::GemmShape<1, 1, 1>,
+    cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
+    cutlass::epilogue::thread::Convert<float, 1, float, cutlass::FloatRoundStyle::round_to_nearest>,
+    cutlass::reduction::thread::ReduceAdd<float, float, 1>,
+    cutlass::gemm::threadblock::GemmSplitKHorizontalThreadblockSwizzle, 2>;
 template <typename Gemm>
 bool RunSplitKGemm(const typename Gemm::ElementA* a, const typename Gemm::ElementB* b,
                    typename Gemm::ElementC* d, int64_t M, int64_t N, int64_t K, float beta,
@@ -850,8 +856,8 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
     if (!done && K > 0) {
       if constexpr (std::is_same_v<scalar_t, float>) {
         const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
-        if (M <= 128 ||
-            (M <= 256 && large_blocks * 2 < static_cast<int64_t>(sm_count))) {
+        if (M <= 64 ||
+            (M > 128 && M <= 256 && large_blocks * 2 < static_cast<int64_t>(sm_count))) {
           done = TryLaunchSmallMF32(x, w, bias, y, M, N, K, stream);
         }
       } else {
@@ -873,17 +879,34 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
           LaunchFillBiasCuda<scalar_t>(y, bias, M * N, N, stream);
         }
         if (M <= 128) {
-          const int64_t m_tiles = (M + 63) / 64;
-          const int64_t base_blocks = m_tiles * ((N + 63) / 64);
-          int split_k = static_cast<int>((256 + base_blocks - 1) / base_blocks);
-          split_k = std::min(split_k, 8);
-          split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, K / 8));
-          if (split_k >= 2) {
-            used_cutlass = cutlass_impl::RunSplitKGemm<cutlass_impl::SplitKF32Small>(
-                x, w, y, M, N, K, beta, split_k, stream);
+          if (M > 64) {
+            // M = 65..128: split-K on the 128x128 Large tile (higher per-SM
+            // efficiency than the 64x128 SIMT tile, split raises the CTA count
+            // to ~2 full waves).
+            const int64_t base_blocks = ((N + 127) / 128);
+            int split_k = static_cast<int>((160 + base_blocks - 1) / base_blocks);
+            split_k = std::min(split_k, 8);
+            split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, (K / 8) / 4));
+            if (split_k >= 2) {
+              used_cutlass = cutlass_impl::RunSplitKGemm<cutlass_impl::SplitKF32Large>(
+                  x, w, y, M, N, K, beta, split_k, stream);
+            } else {
+              used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Large>(
+                  x, w, y, M, N, K, beta, stream);
+            }
           } else {
-            used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small>(
-                x, w, y, M, N, K, beta, stream);
+            const int64_t m_tiles = (M + 63) / 64;
+            const int64_t base_blocks = m_tiles * ((N + 63) / 64);
+            int split_k = static_cast<int>((256 + base_blocks - 1) / base_blocks);
+            split_k = std::min(split_k, 8);
+            split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, K / 8));
+            if (split_k >= 2) {
+              used_cutlass = cutlass_impl::RunSplitKGemm<cutlass_impl::SplitKF32Small>(
+                  x, w, y, M, N, K, beta, split_k, stream);
+            } else {
+              used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small>(
+                  x, w, y, M, N, K, beta, stream);
+            }
           }
         } else {
           // Large 128x128 tiles need enough CTAs to fill the GPU; for small
