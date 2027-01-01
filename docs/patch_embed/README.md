@@ -41,13 +41,13 @@
 
 | patches | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
 |---:|---|---|---|
-| 256 | 0.071 ms (1.05x) / 0.075 ms | 0.0244 ms (0.88x) / 0.0214 ms | 0.0243 ms (0.81x) / 0.0197 ms |
-| 1024 | 0.187 ms (1.14x) / 0.214 ms | 0.072 ms (1.28x) / 0.092 ms | 0.067 ms (1.64x) / 0.110 ms |
-| 4096 | 0.738 ms (1.05x) / 0.772 ms | 0.245 ms (0.95x) / 0.233 ms | 0.228 ms (0.98x) / 0.224 ms |
+| 256 | 0.071 ms (1.00x) / 0.071 ms | 0.0245 ms (0.82x) / 0.0201 ms | 0.0242 ms (0.82x) / 0.0198 ms |
+| 1024 | 0.186 ms (1.15x) / 0.214 ms | 0.068 ms (1.29x) / 0.087 ms | 0.067 ms (1.64x) / 0.110 ms |
+| 4096 | 0.738 ms (1.05x) / 0.779 ms | 0.231 ms (0.97x) / 0.224 ms | 0.228 ms (0.98x) / 0.223 ms |
 
-计算吞吐：f32 为 12.69 / 19.38 / 19.63 TFLOPS（FP32 屋顶的 36.6% / 55.8% / 56.6%），f16 为 37.19 / 50.33 / 59.15 TFLOPS（Tensor Core 屋顶的 53.6% / 72.5% / 85.2%），bf16 为 37.33 / 54.25 / 63.56 TFLOPS（53.8% / 78.1% / 91.6%）。
+计算吞吐：f32 为 12.76 / 19.51 / 19.63 TFLOPS（FP32 屋顶的 36.8% / 56.2% / 56.6%），f16 为 37.01 / 53.68 / 62.79 TFLOPS（Tensor Core 屋顶的 53.3% / 77.3% / 90.4%），bf16 为 37.37 / 54.13 / 63.57 TFLOPS（53.8% / 78.0% / 91.6%）。
 
-大 batch 下 f16/bf16 已达 Tensor Core 屋顶的 ~85–92%，与 torch 持平；小 batch（256 patches）此前用 `32x128` tile（仅 2 warp/block，72 CTA，31.6–35 TFLOPS），现 `M <= 256` 且 128×128 CTA 不足时直接走手写 `LinearSmallMTCKernel<64,64>`（8 warp、cp.async 4 级流水、bias 在 epilogue 融合，省去一次 fill kernel），f16/bf16 从 0.037 ms 降至 0.0244 ms（约 54% 屋顶，torch 在该尺寸下走 cuBLAS split-K，约 0.8–0.9x）。fp32 小 batch 的 `M=256` 直接走手写 `LinearSmallMF32Kernel`（`64x64x4`、128 线程、cp.async 4 级流水、float4 寄存器复用，72 CTA，融合 bias），从 0.097 ms 降至 0.071 ms（9.36 → 12.69 TFLOPS，约 1.05x torch）。2-D 图像路径另有 im2col 开销（未单独 benchmark）。
+大 batch 下 f16/bf16 已达 Tensor Core 屋顶的 ~90–92%，与 torch 持平；小 batch（256 patches）此前用 `32x128` tile（仅 2 warp/block，72 CTA，31.6–35 TFLOPS），现 `M <= 256` 且 `large_blocks * 4 < sm_count`（极小小网格）时直接走手写 `LinearSmallMTCKernel<64,64>`（8 warp、cp.async 4 级流水、bias 在 epilogue 融合，省去一次 fill kernel），f16/bf16 从 0.037 ms 降至 0.0242–0.0245 ms（约 54% 屋顶，torch 在该尺寸下走 cuBLAS split-K，约 0.82x）。fp32 小 batch 的 `M=256` 直接走手写 `LinearSmallMF32Kernel`（`64x64x4`、128 线程、cp.async 4 级流水、float4 寄存器复用，72 CTA，融合 bias），从 0.097 ms 降至 0.071 ms（9.36 → 12.76 TFLOPS，约 1.00x torch）。2-D 图像路径另有 im2col 开销（未单独 benchmark）。
 
 ### 复现
 

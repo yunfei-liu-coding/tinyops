@@ -341,19 +341,17 @@ __device__ __forceinline__ void CpAsyncWait() {
 // enough. Bias is added in fp32 in the epilogue (single rounding).
 // Requires: K % 4 == 0 and 16-byte aligned x / weight pointers.
 // ---------------------------------------------------------------------------
-template <int BM, int BN>
+template <int BM, int BN, int kStages, int kThreads>
 __global__ void LinearSmallMF32Kernel(const float* __restrict__ x,
                                       const float* __restrict__ w,
                                       const float* __restrict__ bias, float* __restrict__ y,
                                       int64_t M, int64_t N, int64_t K) {
   constexpr int kBN = BN;
   constexpr int kBK = 32;
-  constexpr int kThreads = 128;
-  constexpr int kStages = 4;
   constexpr int kStride = kBK + 4;  // 36 floats per row (16B aligned)
   constexpr int kTM = (BM == 16) ? 2 : 4;
   constexpr int kMG = BM / kTM;         // 8 / 8 / 16 row groups
-  constexpr int kNG = kThreads / kMG;   // 16 / 16 / 8 column groups
+  constexpr int kNG = kThreads / kMG;   // column groups
   constexpr int kTN = kBN / kNG;        // 2 / 4 / 8 columns per thread
   constexpr int kAChunks = BM * (kBK / 4);
   constexpr int kBChunks = kBN * (kBK / 4);
@@ -440,8 +438,8 @@ __global__ void LinearSmallMF32Kernel(const float* __restrict__ x,
   for (int64_t t = 0; t < k_tiles; ++t) {
     const int stage = static_cast<int>(t % kStages);
     const int64_t remaining = k_tiles - 1 - t;
-    if (remaining >= 2) {
-      CpAsyncWait<2>();
+    if (remaining >= kStages - 2) {
+      CpAsyncWait<kStages - 2>();
     } else if (remaining == 1) {
       CpAsyncWait<1>();
     } else {
@@ -475,17 +473,18 @@ __global__ void LinearSmallMF32Kernel(const float* __restrict__ x,
   }
 }
 
-template <int BM, int BN>
+template <int BM, int BN, int kStages = 4, int kThreads = 128>
 void LaunchSmallMF32(const float* x, const float* w, const float* bias, float* y, int64_t M,
                      int64_t N, int64_t K, cudaStream_t stream) {
-  constexpr int kSmemBytes = 4 * (BM + BN) * 36 * 4;
+  constexpr int kSmemBytes = kStages * (BM + BN) * 36 * 4;
   if constexpr (kSmemBytes > 48 * 1024) {
-    cudaFuncSetAttribute(LinearSmallMF32Kernel<BM, BN>,
+    cudaFuncSetAttribute(LinearSmallMF32Kernel<BM, BN, kStages, kThreads>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
   }
   const dim3 grid(static_cast<unsigned int>(CeilDiv(N, BN)),
                   static_cast<unsigned int>(CeilDiv(M, BM)));
-  LinearSmallMF32Kernel<BM, BN><<<grid, 128, kSmemBytes, stream>>>(x, w, bias, y, M, N, K);
+  LinearSmallMF32Kernel<BM, BN, kStages, kThreads>
+      <<<grid, kThreads, kSmemBytes, stream>>>(x, w, bias, y, M, N, K);
 }
 
 bool TryLaunchSmallMF32(const float* x, const float* w, const float* bias, float* y, int64_t M,
@@ -498,6 +497,12 @@ bool TryLaunchSmallMF32(const float* x, const float* w, const float* bias, float
     LaunchSmallMF32<16, 32>(x, w, bias, y, M, N, K, stream);
   } else if (M <= 32) {
     LaunchSmallMF32<32, 64>(x, w, bias, y, M, N, K, stream);
+  } else if (M <= 64) {
+    LaunchSmallMF32<64, 64>(x, w, bias, y, M, N, K, stream);
+  } else if (M <= 128) {
+    // Wide 64x128 tile with 256 threads (8 warps/SM) keeps the 4x8 register
+    // tile at 1.5 B/FMA while doubling warps per SM for M = 65..128.
+    LaunchSmallMF32<64, 128, 3, 256>(x, w, bias, y, M, N, K, stream);
   } else {
     LaunchSmallMF32<64, 64>(x, w, bias, y, M, N, K, stream);
   }
@@ -852,7 +857,7 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
       } else {
         const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
         if (M <= 64 ||
-            (M <= 256 && large_blocks * 2 < static_cast<int64_t>(sm_count))) {
+            (M <= 256 && large_blocks * 4 < static_cast<int64_t>(sm_count))) {
           done = TryLaunchSmallMTC<scalar_t>(x, w, bias, y, M, N, K, stream);
         }
       }

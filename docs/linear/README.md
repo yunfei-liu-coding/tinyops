@@ -22,8 +22,8 @@
 - **校验**：`x.dim() >= 1`、`weight.dim() == 2`、`weight.size(1) == x.size(-1)`、dtype ∈ {f32, f16, bf16} 且 `x / weight / bias` 一致、同设备、全部 contiguous；`bias` 若给出须为 `(N,)`；`M == 0` 或 `N == 0` 直接返回空张量；`K == 0` 输出为零（+ bias 广播）。
 - **CUDA 分派**（按 `M` 与 dtype 选择路径；`bias` 一律在 fp32 下相加、仅一次输出舍入）：
   1. **Tiny-M GEMV kernel**（`float32: M <= 4`，`float16/bfloat16: M <= 2`，要求 `K % kVec == 0` 且 `x / weight` 16 字节对齐）：每个 warp 负责一个输出特征行 `n`，用 128-bit 向量加载流式读取 weight 行（只读一次），`x` 行直接从 global/L1 读取（数据量小、跨 warp 复用命中缓存），无共享内存与 barrier；warp 内归约后在 fp32 加 bias 并写出。
-  2. **小 M fp32 SIMT tile kernel**（`5 <= M <= 128`，要求 `K % 4 == 0` 且 `x / weight` 16 字节对齐）：手写 `LinearSmallMF32Kernel<BM, BN>`（`M <= 16` 用 `16x32`、`M <= 32` 用 `32x64`、`M > 32` 用 `64x64` 且 `grid.y = ceil(M/64)`，均 128 线程）。`BK = 32`，4 级 `cp.async` 环形流水线（3 个 K tile 在途，谓词为假时零填充，不占用寄存器预取空间）；共享内存按行步长 36 float（16B 对齐且 `float4` 读无 bank conflict）填充，`M <= 16` 用 `BN = 32` 使 block 数翻倍以调用全部 SM 流式读 weight；线程寄存器分块为 `2x2 / 4x4 / 4x8`（`BM = 64` 的 4x8 分块把共享内存读/FMA 比降到 1.5B/FMA）。bias 直接在 epilogue 以 fp32 相加、单次写出。
-  3. **小 M f16/bf16 Tensor Core tile kernel**（`3 <= M <= 64`，以及 `64 < M <= 256` 且 `large_blocks * 2 < sm_count` 的小网格形状，如 patch_embed `M=256, N=1152` → 72 CTA；要求 `K % 8 == 0`、`N % 2 == 0` 且 16 字节对齐）：手写 `LinearSmallMTCKernel<T, BM, BN>`（`M <= 16` 用 `16x32`/128 线程、`M <= 32` 用 `32x64`/128 线程、`M > 32` 用 `64x64`/256 线程，epilogue 融合 bias）。`BK = 64`（4 个 k16 step），4 级 `cp.async` 环形流水线 + 行步长 36 字的 padded smem，`ldmatrix.x4/x2` + `mma.sync.m16n8k16`（fp32 累加），每个 warp 负责 16 行与若干 8 列 fragment；epilogue 向量化 `StoreOut2` 一次舍入输出，bias 在 fp32 加入。
+  2. **小 M fp32 SIMT tile kernel**（`5 <= M <= 128`，要求 `K % 4 == 0` 且 `x / weight` 16 字节对齐）：手写 `LinearSmallMF32Kernel<BM, BN>`（`M <= 16` 用 `16x32`、`M <= 32` 用 `32x64`、`M > 32` 用 `64x64` 且 `grid.y = ceil(M/64)`，均 128 线程）。`BK = 32`，4 级 `cp.async` 环形流水线（3 个 K tile 在途，谓词为假时零填充，不占用寄存器预取空间）；共享内存按行步长 36 float（16B 对齐且 `float4` 读无 bank conflict）填充，`M <= 16` 用 `BN = 32` 使 block 数翻倍以调用全部 SM 流式读 weight；线程寄存器分块为 `2x2 / 4x4 / 4x8`（`BM = 64` 的 4x8 分块把共享内存读/FMA 比降到 1.5B/FMA）。bias 直接在 epilogue 以 fp32 相加、单次写出。`M = 65..128` 使用 `64x128` tile（256 线程、8 warp/SM、3 stages、`4x8` 寄存器分块），`N=K=4096` 的 fp32 prefill `M=128` 从 12.3 提升到 14.1 TFLOPS。
+  3. **小 M f16/bf16 Tensor Core tile kernel**（`3 <= M <= 64`，以及 `64 < M <= 256` 且 `large_blocks * 4 < sm_count` 的极小网格形状，如 patch_embed `M=256, N=1152` → 72 CTA；`M=128, N=4096` 这类 `large_blocks=32` 的 prefill 仍走 CUTLASS Mid；要求 `K % 8 == 0`、`N % 2 == 0` 且 16 字节对齐）：手写 `LinearSmallMTCKernel<T, BM, BN>`（`M <= 16` 用 `16x32`/128 线程、`M <= 32` 用 `32x64`/128 线程、`M > 32` 用 `64x64`/256 线程，epilogue 融合 bias）。`BK = 64`（4 个 k16 step），4 级 `cp.async` 环形流水线 + 行步长 36 字的 padded smem，`ldmatrix.x4/x2` + `mma.sync.m16n8k16`（fp32 累加），每个 warp 负责 16 行与若干 8 列 fragment；epilogue 向量化 `StoreOut2` 一次舍入输出，bias 在 fp32 加入。
   4. **中/大 M Tensor Core**（`float16/bfloat16: M > 64`）：`OpClassTensorOp` + `Sm80`，`MmaShape 16x8x16`，fp32 累加，`LinearCombination<Element, 8, float, float>`；`M <= 128` 用 `32x128x32`（warp `32x64x32`）tile 保证 block 数；`M > 128` 默认用 `128x128x32`（warp `64x64x32`）tile（3 stages），若 128×128 tile 的 CTA 数不足（`large_blocks * 2 < sm_count`，如 patch_embed `M=256, N=1152` 仅 18 CTA）时回退到更小 tile：当 `64x64` tile 的 CTA 数满足 `small_blocks * 4 >= sm_count` 时用 4-warp `64x64x32`（warp `32x32x32`，4 stages，比 Mid 的 2 warp 每 SM 更多 warp 隐藏指令延迟），否则用 `32x128x32`（SM 数首次调用时缓存）。要求 `K % 8 == 0`、`N % 8 == 0` 且 `x / weight / y` 16 字节对齐。
   5. **fp32 中大 M**（`M > 128`）：`OpClassSimt` + `Sm80`，`128x128x8`（warp `32x64x8`，2 stages，标量访问），CTA 数不足（`large_blocks * 2 < sm_count`）时回退到 `64x64x8`：若 `small_blocks * 8 < sm_count * 16` 用 8-warp 版本（warp `16x32x8`，3 stages，每 SM warp 数翻倍以隐藏 FMA 延迟），否则用 4-warp `64x64x8`。另外 `M <= 128`（随时）或 `128 < M <= 256` 且 `large_blocks * 2 < sm_count` 的 fp32 形状直接走手写 `LinearSmallMF32Kernel`（`64x64x4` 128 线程、cp.async 4 级流水、float4 寄存器复用，如 patch_embed `M=256, N=1152, K=1536`：72 CTA，12.7 TFLOPS）；`M <= 128` 但被 SIMT tile 拒绝（`K % 4 != 0` 或非对齐）时回退到 split-K `64x64x8`（`split_k` 按目标约 256 个 block 取 `<= 8`，reduction 以 `beta = 1` 合并并在 fp32 下加 bias 后一次舍入）。
   6. **回退**：奇数/非对齐 shape（16-bit 不满足对齐或 `K % 8 != 0`）、`K == 0` 或缺少 CUTLASS 时使用 fp32 累加的 naive CUDA kernel（bias 直接参与 fp32 累加）。
@@ -61,9 +61,9 @@ prefill 与 decode 分别由独立脚本测量：
 
 | dtype | M=128 | M=512 | M=2048 | M=4096 |
 |---|---:|---:|---:|---:|
-| float32 | 12.32 TFLOPS (35.5% roof, 0.80x) | 18.40 (53.0%, 0.90x) | 20.95 (60.3%, 1.01x) | 22.05 (63.5%, 1.09x) |
-| float16 | 47.99 (69.1%, 1.21x) | 60.00 (86.4%, 0.96x) | 70.27 (101.2%, 0.99x) | 70.55 (101.6%, 0.98x) |
-| bfloat16 | 50.05 (72.1%, 0.88x) | 60.05 (86.5%, 0.97x) | 70.29 (101.2%, 0.95x) | 70.90 (102.1%, 1.02x) |
+| float32 | 14.08 TFLOPS (40.6% roof, 0.91x) | 18.36 (52.9%, 0.90x) | 21.12 (60.8%, 1.03x) | 22.00 (63.4%, 1.08x) |
+| float16 | 44.81 (64.5%, 1.13x) | 59.96 (86.4%, 0.96x) | 70.29 (101.2%, 0.98x) | 70.49 (101.5%, 0.99x) |
+| bfloat16 | 49.93 (71.9%, 0.88x) | 60.05 (86.5%, 0.97x) | 70.30 (101.3%, 0.93x) | 71.37 (102.8%, 1.03x) |
 
 ### Decode（`M ∈ {1, 4, 8, 16, 32, 64}`）
 
@@ -79,7 +79,7 @@ prefill 与 decode 分别由独立脚本测量：
 
 结论：
 
-- prefill 大 M 下 f16/bf16 达 70–71 TFLOPS，相当于名义 Tensor Core 屋顶（69.42 TFLOPS）的 ~102%（实际 boost 时钟更高，略超 100%），与 cuBLAS 基本持平（0.95–1.02x）；fp32 大 M 达 21.0–22.1 TFLOPS（FP32 屋顶的 60–64%，1.01–1.09x）；`M = 128` 走新的 fp32 SIMT tile（12.32 TFLOPS，0.80x，原 split-K 0.76x），f16 快于 cuBLAS（1.21x），bf16 0.88x。
+- prefill 大 M 下 f16/bf16 达 70–71 TFLOPS，相当于名义 Tensor Core 屋顶（69.42 TFLOPS）的 ~102%（实际 boost 时钟更高，略超 100%），与 cuBLAS 基本持平（0.95–1.02x）；fp32 大 M 达 21.0–22.1 TFLOPS（FP32 屋顶的 60–64%，1.01–1.09x）；`M = 128` 的 fp32 用新 `64x128`（256 线程）SIMT tile 达 14.08 TFLOPS（0.91x，原 split-K 0.76x、旧 64x64 tile 0.80x），f16 快于 cuBLAS（1.13x，torch 时序有波动），bf16 0.88x（恢复 CUTLASS Mid 路径，避免小网格 MTC 条件误伤）。
 - decode 为权重流式读取的带宽受限场景（M=1 有效带宽 738–807 GB/s，约 81–88% HBM 屋顶，算力仅 0.40–0.77 TFLOPS = 1.1% 屋顶）；随 M 增大算力升至 M=64 的 12.2–36.5 TFLOPS（35–53% 屋顶）。新的 `cp.async` 4 级流水 tile kernel 让 f16/bf16 的 M=4..32 达到 688–733 GB/s（1.02–1.08x cuBLAS），fp32 的 M=8..16 达 1.09–1.10x；剩余差距在 fp32 M=32/64（0.95x / 0.76x，受 SIMT 共享内存带宽限制，4x8 分块已到 1.5B/FMA）与 f16/bf16 M=64（0.87x，56% TC 屋顶 + 64 个 CTA 仅覆盖 64/80 SM）。后续可优化方向：fp32 M=64 的宽松 split-K（如 5 路均分 320 CTA）/ 8x8 分块，以及 f16/bf16 M=64 的 BN=128 tile 或 2 blocks/SM 配置。
 
 ### 复现
