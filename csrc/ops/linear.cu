@@ -725,6 +725,16 @@ struct TensorOpGemm {
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
       cutlass::gemm::GemmShape<64, 64, 32>, cutlass::gemm::GemmShape<32, 32, 32>,
       cutlass::gemm::GemmShape<16, 8, 16>, Epilogue, Swizzle, 4>;
+  // Split-K variant of the 64x64 tile: fallback for narrow small-M shapes
+  // where SmallMTC has no K-split and launches too few CTAs.
+  using SplitKSmall = cutlass::gemm::device::GemmSplitKParallel<
+      Element, LayoutA, Element, LayoutB, Element, LayoutC, float,
+      cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+      cutlass::gemm::GemmShape<64, 64, 32>, cutlass::gemm::GemmShape<32, 32, 32>,
+      cutlass::gemm::GemmShape<16, 8, 16>, Epilogue,
+      cutlass::epilogue::thread::Convert<float, 8, float, cutlass::FloatRoundStyle::round_to_nearest>,
+      cutlass::reduction::thread::ReduceAdd<float, float, 8>,
+      cutlass::gemm::threadblock::GemmSplitKHorizontalThreadblockSwizzle, 3>;
 };
 
 // fp32 SIMT configs (scalar loads / epilogue; the SIMT path requires
@@ -857,6 +867,7 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
     // use it only for M <= 2 (the TC tile wins from M = 3 upwards).
     constexpr int kTinyM = std::is_same_v<scalar_t, float> ? 4 : 2;
     bool done = false;
+    bool small_m_splitk = false;
     if (K > 0 && M <= kTinyM) {
       done = TryLaunchTinyM<scalar_t>(x, w, bias, y, M, N, K, stream);
     }
@@ -870,7 +881,14 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
         }
       } else {
         if (M <= 64) {
-          done = TryLaunchSmallMTC<scalar_t>(x, w, bias, y, M, N, K, stream);
+          // SmallMTC has no split-K: with narrow N and a long K reduction the
+          // grid is only N/64 CTAs (e.g. M=50, N=1024, K=4096 -> 16 CTAs on
+          // 70-80 SMs). Defer those shapes to CUTLASS SplitKSmall below.
+          small_m_splitk = M > 16 && N <= 2048 && K >= 2048 &&
+                           (bias == nullptr || K >= 4096);
+          if (!small_m_splitk) {
+            done = TryLaunchSmallMTC<scalar_t>(x, w, bias, y, M, N, K, stream);
+          }
         }
       }
     }
@@ -962,9 +980,29 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
           }
           const Element* c_ptr = bias_fused ? reinterpret_cast<const Element*>(bias) : d;
           const int64_t ldc = bias_fused ? 0 : N;
-          if (M <= 128) {
-            // M <= 64 is handled by the small-M TC tile above; only shapes it
-            // rejects (misaligned pointers / odd N) can land here.
+          if (M <= 64) {
+            if (small_m_splitk) {
+              const int64_t base_blocks = (N + 63) / 64;
+              int split_k = static_cast<int>((256 + base_blocks - 1) / base_blocks);
+              split_k = std::min(split_k, 8);
+              split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, K / 32));
+              if (split_k >= 2) {
+                if (bias != nullptr && bias_fused) {
+                  LaunchFillBiasCuda<scalar_t>(y, bias, M * N, N, stream);
+                }
+                used_cutlass = cutlass_impl::RunSplitKGemm<
+                    typename cutlass_impl::TensorOpGemm<Element>::SplitKSmall>(
+                    a, b, d, M, N, K, beta, split_k, stream);
+              }
+            }
+            if (!used_cutlass) {
+              // Shapes SmallMTC rejects (misaligned pointers / odd N) or
+              // narrow shapes without enough K to split land on the 32x128 tile.
+              used_cutlass = cutlass_impl::RunGemm<
+                  typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, c_ptr, ldc, d, M, N,
+                                                                    K, beta, stream);
+            }
+          } else if (M <= 128) {
             used_cutlass = cutlass_impl::RunGemm<
                 typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, c_ptr, ldc, d, M, N,
                                                                   K, beta, stream);

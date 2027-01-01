@@ -866,7 +866,7 @@ __device__ __forceinline__ float Exp2Approx(float x) {
 // for 4). Query heads sharing the same KV head are packed into one CTA so the
 // K/V tile is loaded once and reused across all heads (GQA sharing).
 // Shared: sQ [kWarps*16][D+8], sK [BK][D+8], sVt [D][BK+8] (16-bit, padded).
-template <typename T, int kD, int kBK, int kWarps>
+template <typename T, int kD, int kBK, int kWarps, bool kPaged>
 __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
     const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
     T* __restrict__ out, const AttentionPrefillParams p, const void* __restrict__ cu_q,
@@ -917,7 +917,7 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
       return;
     }
     b = found;
-    if (p.is_paged) {
+    if constexpr (kPaged) {
       prefix_len = LoadIndex(p.prefix_lens, p.pl_is64, b);
       k_seq_start = q_seq_start;  // suffix KV rows align with the query rows
       k_len = prefix_len + q_len;
@@ -1087,12 +1087,17 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
         uint4 raw_k = make_uint4(0u, 0u, 0u, 0u);
         uint4 raw_v = make_uint4(0u, 0u, 0u, 0u);
         if (d0 < kD && k_row < k_limit) {
-          const T* k_ptr;
-          const T* v_ptr;
-          KvRowPtrs<T>(p, b, hkv, prefix_len, k_row, k_base, v_base, kv_row_stride, kD, k_ptr,
-                       v_ptr);
-          raw_k = *reinterpret_cast<const uint4*>(k_ptr + d0);
-          raw_v = *reinterpret_cast<const uint4*>(v_ptr + d0);
+          if constexpr (kPaged) {
+            const T* k_ptr;
+            const T* v_ptr;
+            KvRowPtrs<T>(p, b, hkv, prefix_len, k_row, k_base, v_base, kv_row_stride, kD, k_ptr,
+                         v_ptr);
+            raw_k = *reinterpret_cast<const uint4*>(k_ptr + d0);
+            raw_v = *reinterpret_cast<const uint4*>(v_ptr + d0);
+          } else {
+            raw_k = *reinterpret_cast<const uint4*>(k_base + k_row * kv_row_stride + d0);
+            raw_v = *reinterpret_cast<const uint4*>(v_base + k_row * kv_row_stride + d0);
+          }
         }
         *reinterpret_cast<uint4*>(&sK[kk * kPad + d0]) = raw_k;
         *reinterpret_cast<uint4*>(&sV[kk * kPad + d0]) = raw_v;
@@ -1280,7 +1285,7 @@ __global__ void __launch_bounds__(32 * kWarps) AttentionPrefillTcKernel(
 // ---------------------------------------------------------------------------
 // CUDA launcher
 // ---------------------------------------------------------------------------
-template <typename T, int kD, int kBK, int kWarps>
+template <typename T, int kD, int kBK, int kWarps, bool kPaged>
 void LaunchTcKernel(const T* q, const T* k, const T* v, T* out, AttentionPrefillParams p,
                     const void* cu_q, const void* cu_k, int64_t q_tokens, cudaStream_t stream) {
   constexpr int kThreads = 32 * kWarps;
@@ -1289,7 +1294,7 @@ void LaunchTcKernel(const T* q, const T* k, const T* v, T* out, AttentionPrefill
   constexpr int kPad = kDPad + 8;
   constexpr int kQElems = (kD <= 128) ? 0 : kRowsPerCta * kPad;
   constexpr int kSmem = (kQElems + 2 * kBK * kPad) * static_cast<int>(sizeof(T));
-  auto kernel = AttentionPrefillTcKernel<T, kD, kBK, kWarps>;
+  auto kernel = AttentionPrefillTcKernel<T, kD, kBK, kWarps, kPaged>;
   // The opt-in dynamic shared memory limit is per device; set it on every
   // launch so layers split across multiple GPUs all get the large smem budget.
   TINYOPS_CHECK_CUDA_ERROR(
@@ -1363,7 +1368,11 @@ void LaunchForD(const T* q, const T* k, const T* v, T* out, const AttentionPrefi
     // shared memory: for D <= 128 the shared footprint is 2 * kBK * kPad
     // halves (34 KB at D=128, kBK=64), allowing 2 CTAs per SM for latency
     // hiding across softmax / mma phases.
-    LaunchTcKernel<T, kD, kBK, 4>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+    if (p.is_paged) {
+      LaunchTcKernel<T, kD, kBK, 4, true>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+    } else {
+      LaunchTcKernel<T, kD, kBK, 4, false>(q, k, v, out, p, cu_q, cu_k, q_tokens, stream);
+    }
     return;
   }
 
