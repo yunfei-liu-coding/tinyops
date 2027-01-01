@@ -710,6 +710,14 @@ struct TensorOpGemm {
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
       cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
       cutlass::gemm::GemmShape<16, 8, 16>, Epilogue, Swizzle, 3>;
+  // 4-warp 64x64 tile (warp 32x32): more warps per SM than Mid (2 warps) while
+  // exposing ~4x more CTAs than Large for small-grid shapes (e.g. patch_embed
+  // M=256, N=1152).
+  using Small64 = cutlass::gemm::device::Gemm<
+      Element, LayoutA, Element, LayoutB, Element, LayoutC, float,
+      cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+      cutlass::gemm::GemmShape<64, 64, 32>, cutlass::gemm::GemmShape<32, 32, 32>,
+      cutlass::gemm::GemmShape<16, 8, 16>, Epilogue, Swizzle, 4>;
 };
 
 // fp32 SIMT configs (scalar loads / epilogue; the SIMT path requires
@@ -896,9 +904,16 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
             // the 32x128 tile which exposes ~4x more parallelism.
             const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
             if (large_blocks * 2 < sm_count) {
-              used_cutlass = cutlass_impl::RunGemm<
-                  typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, d, M, N, K, beta,
-                                                                    stream);
+              const int64_t small_blocks = ((M + 63) / 64) * ((N + 63) / 64);
+              if (small_blocks * 4 >= sm_count) {
+                used_cutlass = cutlass_impl::RunGemm<
+                    typename cutlass_impl::TensorOpGemm<Element>::Small64>(a, b, d, M, N, K,
+                                                                           beta, stream);
+              } else {
+                used_cutlass = cutlass_impl::RunGemm<
+                    typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, d, M, N, K, beta,
+                                                                      stream);
+              }
             } else {
               used_cutlass = cutlass_impl::RunGemm<
                   typename cutlass_impl::TensorOpGemm<Element>::Large>(a, b, d, M, N, K, beta,

@@ -20,7 +20,7 @@
 ## 设计思路
 
 - **校验**：dtype / 设备 / contiguous / 维度 / 通道数 / 可整除性 / bias 形状与 dtype；`K == 0` 时直接返回 `bias` 广播或 0。
-- **展平路径**：`x` 与 `weight` 直接 `view` 成 2-D，复用 `tinyops.linear`（CUTLASS Tensor Core / SIMT 后端）；`linear` 在 `M > 128` 时按 128×128 tile 的 CTA 数相对 SM 数选择 tile（`large_blocks * 2 < sm_count` 时回退到 32×128 / 64×64 tile），避免小 batch（如 256 patches → 18 CTA）填充不满 GPU。
+- **展平路径**：`x` 与 `weight` 直接 `view` 成 2-D，复用 `tinyops.linear`（CUTLASS Tensor Core / SIMT 后端）；`linear` 在 `M > 128` 时按 128×128 tile 的 CTA 数相对 SM 数选择 tile（`large_blocks * 2 < sm_count` 时 f16/bf16 优先用 4-warp `64x64x32`（`small_blocks * 4 >= sm_count`），否则回退 `32x128`；fp32 回退 `64x64x8`），避免小 batch（如 256 patches → 18 CTA）填充不满 GPU。
 - **2-D 图像路径**：CUDA 上先生成 `(B*H'*W', C*kh*kw)` 的 im2col 缓冲（一个 block 处理一个 patch），再调用 `linear` 并 `view` 为 `(B, H'*W', out)`；当 `kw`/`W` 可被向量宽度整除且指针 16B 对齐时走 `Im2Col2DVecKernel`（128-bit 拷贝每个连续 kernel 行片段），否则回退标量 `Im2Col2DKernel`；CPU 上按标量循环构造 im2col 缓冲后调用 `linear`。
 - **CUDA 调度**：`CUDAGuard` + 当前 stream，无 host 同步，兼容 CUDA Graph。
 
@@ -41,13 +41,13 @@
 
 | patches | f32 ours / torch | f16 ours / torch | bf16 ours / torch |
 |---:|---|---|---|
-| 256 | 0.097 ms (0.71x) / 0.068 ms | 0.037 ms (0.54x) / 0.020 ms | 0.037 ms (0.53x) / 0.020 ms |
-| 1024 | 0.184 ms (1.17x) / 0.215 ms | 0.068 ms (1.29x) / 0.087 ms | 0.067 ms (1.65x) / 0.110 ms |
-| 4096 | 0.746 ms (1.04x) / 0.778 ms | 0.233 ms (0.96x) / 0.223 ms | 0.229 ms (0.96x) / 0.220 ms |
+| 256 | 0.097 ms (0.71x) / 0.069 ms | 0.025 ms (0.80x) / 0.020 ms | 0.031 ms (0.92x) / 0.028 ms |
+| 1024 | 0.186 ms (1.15x) / 0.214 ms | 0.067 ms (1.28x) / 0.086 ms | 0.067 ms (1.64x) / 0.110 ms |
+| 4096 | 0.739 ms (1.04x) / 0.771 ms | 0.228 ms (0.97x) / 0.222 ms | 0.228 ms (0.97x) / 0.220 ms |
 
-计算吞吐：f32 为 9.38 / 19.65 / 19.43 TFLOPS（FP32 屋顶的 27.0% / 56.6% / 56.0%），f16 为 24.49 / 53.48 / 62.26 TFLOPS（Tensor Core 屋顶的 35.3% / 77.0% / 89.7%），bf16 为 24.48 / 54.18 / 63.41 TFLOPS（35.3% / 78.0% / 91.3%）。
+计算吞吐：f32 为 9.36 / 19.49 / 19.62 TFLOPS（FP32 屋顶的 27.0% / 56.1% / 56.5%），f16 为 36.67 / 54.32 / 63.62 TFLOPS（Tensor Core 屋顶的 52.8% / 78.2% / 91.6%），bf16 为 29.55 / 54.34 / 63.62 TFLOPS（42.6% / 78.3% / 91.6%）。
 
-大 batch 下 f16/bf16 已达 Tensor Core 屋顶的 ~90%，与 torch 持平；小 batch（256 patches）改用 32×128 tile 后较之前（0.163 / 0.063 / 0.064 ms，20% 屋顶）提升约 1.7x（仍低于 torch 的小网格 cuBLAS split-K 实现）；2-D 图像路径另有 im2col 开销（未单独 benchmark）。
+大 batch 下 f16/bf16 已达 Tensor Core 屋顶的 ~92%，与 torch 持平；小 batch（256 patches）此前用 `32x128` tile（仅 2 warp/block，72 CTA），现改为 4-warp `64x64x32`（warp `32x32x32`，4 stages）后 f16/bf16 从 0.037 ms（35% 屋顶）降至 0.025–0.031 ms（43–53% 屋顶，约 1.2–1.5x；torch 时序在 0.020–0.028 ms 有波动，小网格下 torch 走 cuBLAS split-K）；fp32 小 batch 仍受 SIMT 4 warp/SM 占用限制（0.71x）。2-D 图像路径另有 im2col 开销（未单独 benchmark）。
 
 ### 复现
 
