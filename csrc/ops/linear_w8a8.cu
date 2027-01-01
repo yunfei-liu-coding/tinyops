@@ -299,13 +299,18 @@ __global__ void LinearW8A8SmallMTCKernel(const int8_t* __restrict__ xq,
       for (int mt = 0; mt < kMTiles; ++mt) {
         LdMatrixX4(a[mt], &sa[(row_a + mt * 16) * kStride + ks * 8 + col_a]);
       }
+      // Prefetch B one n-tile ahead to hide ldmatrix latency (volatile asm).
+      uint32_t b[2][2];
+      LdMatrixX2(b[0], &sb[row_b * kStride + ks * 8 + col_b]);
 #pragma unroll
       for (int nt = 0; nt < kNTiles; ++nt) {
-        uint32_t b[2];
-        LdMatrixX2(b, &sb[(row_b + nt * 8) * kStride + ks * 8 + col_b]);
+        if (nt + 1 < kNTiles) {
+          LdMatrixX2(b[(nt + 1) & 1],
+                     &sb[(row_b + (nt + 1) * 8) * kStride + ks * 8 + col_b]);
+        }
 #pragma unroll
         for (int mt = 0; mt < kMTiles; ++mt) {
-          MmaInt8::Run(acc[mt][nt], a[mt], b);
+          MmaInt8::Run(acc[mt][nt], a[mt], b[nt & 1]);
         }
       }
     }

@@ -176,9 +176,9 @@ __global__ void HcMixDownKernel(const T* __restrict__ x, const T* __restrict__ w
     for (int ks = 0; ks < 2; ++ks) {
       uint32_t a[4];
       LdMatrixX4(a, &sA[buf][row_a * kStrideWords + ks * 8 + col_a]);
+      uint32_t b[2];
 #pragma unroll
       for (int nt = 0; nt < kNTiles; ++nt) {
-        uint32_t b[2];
         LdMatrixX2(b, &sB[buf][(row_b + nt * 8) * kStrideWords + ks * 8 + col_b]);
         MmaF16<T>::Run(acc[nt], a, b);
       }
@@ -424,9 +424,9 @@ __global__ void HcMixUpKernel(const T* __restrict__ t, const T* __restrict__ w_u
       for (int ks = 0; ks < 2; ++ks) {
         uint32_t a[4];
         LdMatrixX4(a, &sA[buf][row_a * kStrideWords + ks * 8 + col_a]);
+        uint32_t b[2];
 #pragma unroll
         for (int nt = 0; nt < kNTiles; ++nt) {
-          uint32_t b[2];
           LdMatrixX2(b, &sB[buf][(row_b + nt * 8) * kStrideWords + ks * 8 + col_b]);
           MmaF16<T>::Run(acc[nt], a, b);
         }
@@ -1446,7 +1446,7 @@ void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_bu
                      int64_t L, int64_t hs, int64_t hc, cudaStream_t stream) {
   const float inv_hc = 1.0f / static_cast<float>(hc);
   // Stage 1: t = cast(silu((x @ w_down^T) / hc))
-  const int bm1 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
+  const int bm1 = (M <= 16) ? 16 : 64;
   const dim3 grid1(static_cast<unsigned int>(CeilDiv(L, kBN)),
                    static_cast<unsigned int>(CeilDiv(M, bm1)),
                    static_cast<unsigned int>(split));
@@ -1478,14 +1478,23 @@ void LaunchHcMixCuda(const T* x, const T* w_down, const T* w_up, T* out, T* t_bu
   }
   // Stage 2: out = mean_hc(sigmoid(t @ w_up^T) * x)
   const int bm2 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
-  if (bm2 == 16 && hc > 1 && up_partial_buf != nullptr) {
+  if (bm2 <= 32 && hc > 1 && up_partial_buf != nullptr) {
     // Split the hc groups across blocks (grid.z) to raise SM occupancy for
     // small batches, then reduce the fp32 partials in group order.
-    const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, bm2)),
-                     static_cast<unsigned int>(CeilDiv(hs, 32)),
-                     static_cast<unsigned int>(hc));
-    HcMixUpKernel<T, 16, 32, true><<<grid2, kThreads, 0, stream>>>(
-        t_buf, w_up, x, out, up_partial_buf, M, L, K, hs, hc, inv_hc);
+    if (bm2 == 16) {
+      const dim3 grid2(static_cast<unsigned int>(CeilDiv(M, 16)),
+                       static_cast<unsigned int>(CeilDiv(hs, 32)),
+                       static_cast<unsigned int>(hc));
+      HcMixUpKernel<T, 16, 32, true><<<grid2, kThreads, 0, stream>>>(
+          t_buf, w_up, x, out, up_partial_buf, M, L, K, hs, hc, inv_hc);
+    } else {
+      // M <= 64: one 64-row m-block reads each weight row once and BN = 32
+      // keeps 80 n-blocks x hc groups = 320 CTAs.
+      const dim3 grid2(1u, static_cast<unsigned int>(CeilDiv(hs, 32)),
+                       static_cast<unsigned int>(hc));
+      HcMixUpKernel<T, 64, 32, true><<<grid2, kThreads, 0, stream>>>(
+          t_buf, w_up, x, out, up_partial_buf, M, L, K, hs, hc, inv_hc);
+    }
     const int64_t total = M * hs;
     HcMixUpReduceKernel<T><<<NumBlocks(total), kThreadsPerBlock, 0, stream>>>(
         up_partial_buf, total, hc, inv_hc, out);
@@ -1716,11 +1725,11 @@ torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
         }
       }
       // Split-K for the down GEMM when its output grid is too small to fill the GPU.
-      const int bm1 = (M <= 16) ? 16 : ((M <= 64) ? 32 : 64);
+      const int bm1 = (M <= 16) ? 16 : 64;
       const int64_t blocks_mn = CeilDiv(M, bm1) * CeilDiv(L, kBN);
       const int64_t k_tiles = CeilDiv(K, kBK);
       int split = 1;
-      while (split < 64 && blocks_mn * split < 320 && split * 4 <= k_tiles) {
+      while (split < 64 && blocks_mn * split < 160 && split * 4 <= k_tiles) {
         split *= 2;
       }
       torch::Tensor partial;
@@ -1731,7 +1740,7 @@ torch::Tensor HcMix(const torch::Tensor& x, const torch::Tensor& w_down,
       }
       torch::Tensor up_partial;
       float* up_partial_ptr = nullptr;
-      if (M <= 16 && hc > 1) {
+      if (M <= 64 && hc > 1) {
         up_partial = torch::empty({hc, M, hs}, x.options().dtype(at::kFloat));
         up_partial_ptr = up_partial.data_ptr<float>();
       }

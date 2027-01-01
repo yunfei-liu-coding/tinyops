@@ -8,8 +8,10 @@
  * accumulation, fp32 SIMT for float32) when 3rdparty/cutlass is available and
  * the tensor alignment allows vectorized loads; otherwise (odd shapes / missing
  * CUTLASS) a simple fp32-accumulating CUDA kernel handles the case. When bias
- * is present the output is pre-filled with the broadcast bias and the CUTLASS
- * epilogue adds it in fp32 (beta = 1), so the result is rounded only once.
+ * is present the CUTLASS epilogue adds it in fp32, either by reading the bias
+ * row as the C operand with leading dimension 0 (regular GEMM) or by
+ * pre-filling the output with the broadcast bias before a split-K GEMM
+ * (beta = 1), so the result is rounded only once.
  */
 #include <algorithm>
 #include <climits>
@@ -119,8 +121,8 @@ __global__ void FillBiasVecKernel(scalar_t* __restrict__ y, const scalar_t* __re
   }
 }
 
-// Pre-fill the output with the broadcast bias so the CUTLASS epilogue can use
-// beta = 1 and add it in fp32 before the single output rounding.
+// Pre-fill the output with the broadcast bias so a split-K CUTLASS GEMM (which
+// does not read C) can use beta = 1 and add it in fp32 before rounding.
 template <typename scalar_t>
 void LaunchFillBiasCuda(scalar_t* y, const scalar_t* bias, int64_t total, int64_t N,
                         cudaStream_t stream) {
@@ -506,12 +508,12 @@ bool TryLaunchSmallMF32(const float* x, const float* w, const float* bias, float
 // ---------------------------------------------------------------------------
 // Small-M float16 / bfloat16 Tensor Core tile kernel (decode / small prefill)
 //
-// A block computes a BM x BN output tile (BM = 16/32/64, BN = 32 / 64 / 64)
-// with 4 warps (BM = 64: 8 warps); every warp owns 16 rows and kNTiles
-// 8-column fragments, running mma.sync.m16n8k16 (fp32 accumulate) fed by
-// ldmatrix from padded shared memory (row stride 36 words). K tiles stream
-// through a 4-stage cp.async ring (3 K tiles in flight per block). Bias is
-// added in fp32 in the epilogue (single rounding).
+// A block computes a BM x BN output tile (BM = 16/32/64, BN = 32 / 64) with
+// 4 warps (BM = 64: 8 warps); every warp owns 16 rows and kNTiles 8-column
+// fragments, running mma.sync.m16n8k16 (fp32 accumulate) fed by ldmatrix from
+// padded shared memory (row stride 36 words). K tiles stream through a 4-stage
+// cp.async ring (3 K tiles in flight per block). Bias is added in fp32 in the
+// epilogue (single rounding).
 // Requires: K % 8 == 0, N % 2 == 0 and 16-byte aligned x / weight / y pointers.
 // ---------------------------------------------------------------------------
 template <typename T, int BM, int BN>
@@ -592,11 +594,17 @@ __global__ void LinearSmallMTCKernel(const T* __restrict__ x, const T* __restric
     for (int ks = 0; ks < kKSteps; ++ks) {
       uint32_t a[4];
       LdMatrixX4(a, &sa[row_a * kStride + ks * 8 + col_a]);
+      // B fragments are prefetched one n-tile ahead: ldmatrix/mma are volatile
+      // asm, so without this the compiler cannot hide the ldmatrix latency.
+      uint32_t b[2][2];
+      LdMatrixX2(b[0], &sb[row_b * kStride + ks * 8 + col_b]);
 #pragma unroll
       for (int nt = 0; nt < kNTiles; ++nt) {
-        uint32_t b[2];
-        LdMatrixX2(b, &sb[(row_b + nt * 8) * kStride + ks * 8 + col_b]);
-        MmaF16<T>::Run(acc[nt], a, b);
+        if (nt + 1 < kNTiles) {
+          LdMatrixX2(b[(nt + 1) & 1],
+                     &sb[(row_b + (nt + 1) * 8) * kStride + ks * 8 + col_b]);
+        }
+        MmaF16<T>::Run(acc[nt], a, b[nt & 1]);
       }
     }
   };
@@ -609,8 +617,8 @@ __global__ void LinearSmallMTCKernel(const T* __restrict__ x, const T* __restric
   for (int64_t t = 0; t < k_tiles; ++t) {
     const int stage = static_cast<int>(t % kStages);
     const int64_t remaining = k_tiles - 1 - t;
-    if (remaining >= 2) {
-      CpAsyncWait<2>();
+    if (remaining >= kStages - 2) {
+      CpAsyncWait<kStages - 2>();
     } else if (remaining == 1) {
       CpAsyncWait<1>();
     } else {
@@ -668,7 +676,7 @@ template <typename T>
 bool TryLaunchSmallMTC(const T* x, const T* w, const T* bias, T* y, int64_t M, int64_t N,
                        int64_t K, cudaStream_t stream) {
   if (K <= 0 || K % 8 != 0 || (N & 1) != 0 || !IsAligned16(x) || !IsAligned16(w) ||
-      !IsAligned16(y)) {
+      !IsAligned16(y) || (bias != nullptr && !IsAligned16(bias))) {
     return false;
   }
   if (M <= 16) {
@@ -727,7 +735,7 @@ using GemmF32Large = cutlass::gemm::device::Gemm<
     cutlass::gemm::GemmShape<128, 128, 8>, cutlass::gemm::GemmShape<32, 64, 8>,
     cutlass::gemm::GemmShape<1, 1, 1>,
     cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
-    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2>;
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3>;
 using GemmF32Small = cutlass::gemm::device::Gemm<
     float, cutlass::layout::RowMajor, float, cutlass::layout::ColumnMajor, float,
     cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
@@ -746,19 +754,6 @@ using GemmF32Small8W = cutlass::gemm::device::Gemm<
     cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3>;
 
-// Split-K config for fp32 small M (only reached for shapes the vectorized
-// SIMT tile cannot take, e.g. K % 4 != 0 or misaligned pointers): the K
-// dimension is partitioned across threadblocks to raise occupancy while still
-// reading the weight matrix once.
-using SplitKF32Small = cutlass::gemm::device::GemmSplitKParallel<
-    float, cutlass::layout::RowMajor, float, cutlass::layout::ColumnMajor, float,
-    cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
-    cutlass::gemm::GemmShape<64, 64, 8>, cutlass::gemm::GemmShape<32, 32, 8>,
-    cutlass::gemm::GemmShape<1, 1, 1>,
-    cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
-    cutlass::epilogue::thread::Convert<float, 1, float, cutlass::FloatRoundStyle::round_to_nearest>,
-    cutlass::reduction::thread::ReduceAdd<float, float, 1>,
-    cutlass::gemm::threadblock::GemmSplitKHorizontalThreadblockSwizzle, 3>;
 // Split-K variant of the 128x128 Large SIMT tile: for M = 65..128 the plain
 // 128x128 grid has only N/128 CTAs (32 for N=4096), so splitting K raises CTA
 // count to ~2 full waves while keeping the higher per-SM efficiency of Large.
@@ -766,6 +761,19 @@ using SplitKF32Large = cutlass::gemm::device::GemmSplitKParallel<
     float, cutlass::layout::RowMajor, float, cutlass::layout::ColumnMajor, float,
     cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
     cutlass::gemm::GemmShape<128, 128, 8>, cutlass::gemm::GemmShape<32, 64, 8>,
+    cutlass::gemm::GemmShape<1, 1, 1>,
+    cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
+    cutlass::epilogue::thread::Convert<float, 1, float, cutlass::FloatRoundStyle::round_to_nearest>,
+    cutlass::reduction::thread::ReduceAdd<float, float, 1>,
+    cutlass::gemm::threadblock::GemmSplitKHorizontalThreadblockSwizzle, 2>;
+// Split-K variant of a 64x128 SIMT tile (warp 32x64, same 64-accumulator
+// register tiling as Large): for M <= 64 the 64-row m-tile matches M exactly
+// (no wasted compute) while N/128 = 32 base blocks x split_k raise the CTA
+// count to ~2 full waves.
+using SplitKF32Mid = cutlass::gemm::device::GemmSplitKParallel<
+    float, cutlass::layout::RowMajor, float, cutlass::layout::ColumnMajor, float,
+    cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<64, 128, 8>, cutlass::gemm::GemmShape<32, 64, 8>,
     cutlass::gemm::GemmShape<1, 1, 1>,
     cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
     cutlass::epilogue::thread::Convert<float, 1, float, cutlass::FloatRoundStyle::round_to_nearest>,
@@ -802,8 +810,8 @@ bool RunSplitKGemm(const typename Gemm::ElementA* a, const typename Gemm::Elemen
 
 template <typename Gemm>
 bool RunGemm(const typename Gemm::ElementA* a, const typename Gemm::ElementB* b,
-             typename Gemm::ElementC* d, int64_t M, int64_t N, int64_t K, float beta,
-             cudaStream_t stream) {
+             const typename Gemm::ElementC* c, int64_t ldc, typename Gemm::ElementC* d,
+             int64_t M, int64_t N, int64_t K, float beta, cudaStream_t stream) {
   using ElementA = typename Gemm::ElementA;
   using ElementB = typename Gemm::ElementB;
   using ElementC = typename Gemm::ElementC;
@@ -814,7 +822,7 @@ bool RunGemm(const typename Gemm::ElementA* a, const typename Gemm::ElementB* b,
       cutlass::gemm::GemmCoord(static_cast<int>(M), static_cast<int>(N), static_cast<int>(K)),
       cutlass::TensorRef<ElementA const, LayoutA>(a, LayoutA(static_cast<int>(K))),
       cutlass::TensorRef<ElementB const, LayoutB>(b, LayoutB(static_cast<int>(K))),
-      cutlass::TensorRef<ElementC const, LayoutC>(d, LayoutC(static_cast<int>(N))),
+      cutlass::TensorRef<ElementC const, LayoutC>(c, LayoutC(static_cast<int>(ldc))),
       cutlass::TensorRef<ElementC, LayoutC>(d, LayoutC(static_cast<int>(N))),
       typename Gemm::EpilogueOutputOp::Params(1.0f, beta));
   Gemm gemm_op;
@@ -856,14 +864,12 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
     if (!done && K > 0) {
       if constexpr (std::is_same_v<scalar_t, float>) {
         const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
-        if (M <= 64 ||
+        if (M <= 32 ||
             (M > 128 && M <= 256 && large_blocks * 2 < static_cast<int64_t>(sm_count))) {
           done = TryLaunchSmallMF32(x, w, bias, y, M, N, K, stream);
         }
       } else {
-        const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
-        if (M <= 64 ||
-            (M <= 256 && large_blocks * 4 < static_cast<int64_t>(sm_count))) {
+        if (M <= 64) {
           done = TryLaunchSmallMTC<scalar_t>(x, w, bias, y, M, N, K, stream);
         }
       }
@@ -875,9 +881,18 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
     if (!done && K > 0 && dims_fit_int) {
       const float beta = bias != nullptr ? 1.0f : 0.0f;
       if constexpr (std::is_same_v<scalar_t, float>) {
-        if (bias != nullptr) {
-          LaunchFillBiasCuda<scalar_t>(y, bias, M * N, N, stream);
-        }
+        // The bias row is passed as the C matrix operand with leading dimension
+        // 0 (every output row reads the same bias vector), so the epilogue adds
+        // it in fp32 without a separate pre-fill kernel. Split-K (which does
+        // not read C) still pre-fills the output.
+        const bool bias_fused = bias != nullptr;
+        const scalar_t* c_ptr = bias_fused ? bias : y;
+        const int64_t ldc = bias_fused ? 0 : N;
+        auto fill_bias = [&] {
+          if (bias != nullptr) {
+            LaunchFillBiasCuda<scalar_t>(y, bias, M * N, N, stream);
+          }
+        };
         if (M <= 128) {
           if (M > 64) {
             // M = 65..128: split-K on the 128x128 Large tile (higher per-SM
@@ -888,24 +903,26 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
             split_k = std::min(split_k, 8);
             split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, (K / 8) / 4));
             if (split_k >= 2) {
+              fill_bias();
               used_cutlass = cutlass_impl::RunSplitKGemm<cutlass_impl::SplitKF32Large>(
                   x, w, y, M, N, K, beta, split_k, stream);
             } else {
               used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Large>(
-                  x, w, y, M, N, K, beta, stream);
+                  x, w, c_ptr, ldc, y, M, N, K, beta, stream);
             }
           } else {
             const int64_t m_tiles = (M + 63) / 64;
-            const int64_t base_blocks = m_tiles * ((N + 63) / 64);
-            int split_k = static_cast<int>((256 + base_blocks - 1) / base_blocks);
+            const int64_t base_blocks = m_tiles * ((N + 127) / 128);
+            int split_k = static_cast<int>((160 + base_blocks - 1) / base_blocks);
             split_k = std::min(split_k, 8);
-            split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, K / 8));
+            split_k = std::min<int64_t>(split_k, std::max<int64_t>(1, (K / 8) / 4));
             if (split_k >= 2) {
-              used_cutlass = cutlass_impl::RunSplitKGemm<cutlass_impl::SplitKF32Small>(
+              fill_bias();
+              used_cutlass = cutlass_impl::RunSplitKGemm<cutlass_impl::SplitKF32Mid>(
                   x, w, y, M, N, K, beta, split_k, stream);
             } else {
               used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small>(
-                  x, w, y, M, N, K, beta, stream);
+                  x, w, c_ptr, ldc, y, M, N, K, beta, stream);
             }
           }
         } else {
@@ -917,14 +934,14 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
             const int64_t small_blocks = ((M + 63) / 64) * ((N + 63) / 64);
             if (small_blocks * 8 < static_cast<int64_t>(sm_count) * 16) {
               used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small8W>(
-                  x, w, y, M, N, K, beta, stream);
+                  x, w, c_ptr, ldc, y, M, N, K, beta, stream);
             } else {
               used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small>(
-                  x, w, y, M, N, K, beta, stream);
+                  x, w, c_ptr, ldc, y, M, N, K, beta, stream);
             }
           } else {
-            used_cutlass =
-                cutlass_impl::RunGemm<cutlass_impl::GemmF32Large>(x, w, y, M, N, K, beta, stream);
+            used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Large>(
+                x, w, c_ptr, ldc, y, M, N, K, beta, stream);
           }
         }
       } else {
@@ -937,35 +954,40 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
           const Element* a = reinterpret_cast<const Element*>(x);
           const Element* b = reinterpret_cast<const Element*>(w);
           Element* d = reinterpret_cast<Element*>(y);
-          if (bias != nullptr) {
+          // Fuse the bias through the C operand (ld = 0) when it is 16-byte
+          // aligned for the 8-element epilogue access; otherwise pre-fill.
+          const bool bias_fused = bias != nullptr && IsAligned16(bias);
+          if (bias != nullptr && !bias_fused) {
             LaunchFillBiasCuda<scalar_t>(y, bias, M * N, N, stream);
           }
+          const Element* c_ptr = bias_fused ? reinterpret_cast<const Element*>(bias) : d;
+          const int64_t ldc = bias_fused ? 0 : N;
           if (M <= 128) {
             // M <= 64 is handled by the small-M TC tile above; only shapes it
             // rejects (misaligned pointers / odd N) can land here.
             used_cutlass = cutlass_impl::RunGemm<
-                typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, d, M, N, K, beta,
-                                                                  stream);
+                typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, c_ptr, ldc, d, M, N,
+                                                                  K, beta, stream);
           } else {
-            // Large 128x128 tiles need enough CTAs to fill the GPU; for small
-            // grids (e.g. patch_embed M=256, N=1152 -> 18 CTAs) fall back to
-            // the 32x128 tile which exposes ~4x more parallelism.
+            // Small grids (e.g. patch_embed M=256, N=1152 -> 72 CTAs) use the
+            // 64x64 tile, which beats the 32x128 tile there; large grids use
+            // the 128x128 tile.
             const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
             if (large_blocks * 2 < sm_count) {
               const int64_t small_blocks = ((M + 63) / 64) * ((N + 63) / 64);
               if (small_blocks * 4 >= sm_count) {
                 used_cutlass = cutlass_impl::RunGemm<
-                    typename cutlass_impl::TensorOpGemm<Element>::Small64>(a, b, d, M, N, K,
-                                                                           beta, stream);
+                    typename cutlass_impl::TensorOpGemm<Element>::Small64>(a, b, c_ptr, ldc, d,
+                                                                           M, N, K, beta, stream);
               } else {
                 used_cutlass = cutlass_impl::RunGemm<
-                    typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, d, M, N, K, beta,
-                                                                      stream);
+                    typename cutlass_impl::TensorOpGemm<Element>::Mid>(a, b, c_ptr, ldc, d, M,
+                                                                       N, K, beta, stream);
               }
             } else {
               used_cutlass = cutlass_impl::RunGemm<
-                  typename cutlass_impl::TensorOpGemm<Element>::Large>(a, b, d, M, N, K, beta,
-                                                                      stream);
+                  typename cutlass_impl::TensorOpGemm<Element>::Large>(a, b, c_ptr, ldc, d, M,
+                                                                       N, K, beta, stream);
             }
           }
         }

@@ -423,7 +423,9 @@ __global__ void LinearW4A16DecodeKernel(const T* __restrict__ x,
 // through a 2-stage shared-memory pipeline: cp.async loads the next A tile
 // while the next B tile is loaded into registers, the mma of the current tile
 // runs, and the register-prefetched weights are dequantized into the other
-// smem buffer before a single __syncthreads per k-tile.
+// smem buffer before a single __syncthreads per k-tile. Inside mma_tile the
+// A fragments are prefetched one k-step ahead and the B fragments one n-tile
+// ahead (asm volatile prevents the compiler from reordering ldmatrix/mma).
 // ---------------------------------------------------------------------------
 template <typename T, typename out_t, int BM, int BN>
 __device__ __forceinline__ void LinearW4A16PrefillBody(
@@ -494,20 +496,31 @@ __device__ __forceinline__ void LinearW4A16PrefillBody(
   const int col_b = (lane & 8) ? 4 : 0;
 
   auto mma_tile = [&](int buf) {
+    uint32_t a[2][kMTiles][4];
+#pragma unroll
+    for (int mt = 0; mt < kMTiles; ++mt) {
+      LdMatrixX4(a[0][mt], &sA[buf][(row_a0 + mt * 16) * kStrideWords + col_a]);
+    }
 #pragma unroll
     for (int ks = 0; ks < 2; ++ks) {
-      uint32_t a[kMTiles][4];
-#pragma unroll
-      for (int mt = 0; mt < kMTiles; ++mt) {
-        LdMatrixX4(a[mt], &sA[buf][(row_a0 + mt * 16) * kStrideWords + ks * 8 + col_a]);
-      }
-#pragma unroll
-      for (int nt = 0; nt < kNTiles; ++nt) {
-        uint32_t b[2];
-        LdMatrixX2(b, &sB[buf][(row_b + nt * 8) * kStrideWords + ks * 8 + col_b]);
+      if (ks + 1 < 2) {
 #pragma unroll
         for (int mt = 0; mt < kMTiles; ++mt) {
-          MmaF16<T>::Run(acc[mt][nt], a[mt], b);
+          LdMatrixX4(a[(ks + 1) & 1][mt],
+                     &sA[buf][(row_a0 + mt * 16) * kStrideWords + (ks + 1) * 8 + col_a]);
+        }
+      }
+      uint32_t b[2][2];
+      LdMatrixX2(b[0], &sB[buf][row_b * kStrideWords + ks * 8 + col_b]);
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        if (nt + 1 < kNTiles) {
+          LdMatrixX2(b[(nt + 1) & 1],
+                     &sB[buf][(row_b + (nt + 1) * 8) * kStrideWords + ks * 8 + col_b]);
+        }
+#pragma unroll
+        for (int mt = 0; mt < kMTiles; ++mt) {
+          MmaF16<T>::Run(acc[mt][nt], a[ks & 1][mt], b[nt & 1]);
         }
       }
     }
@@ -845,9 +858,10 @@ void LaunchW4A16Cuda(const T* x, const int32_t* qweight, const T* scales, const 
     }
     // Prefill: pick the tile from the resulting block count. The 128 x 128
     // tile minimizes the weight dequantization and per-tile sync overhead, but
-    // needs enough blocks to fill 80 SMs with 2 resident blocks each without a
-    // large tail wave; smaller shapes stick to 64 x 64 for finer scheduling.
-    const bool big = CeilDiv(M, 128) * CeilDiv(N, 128) >= 512;
+    // needs enough blocks to fill 80 SMs with 2 resident blocks each; smaller
+    // shapes stick to 64 x 64 for finer scheduling.
+    const int64_t blocks128 = CeilDiv(M, 128) * CeilDiv(N, 128);
+    const bool big = blocks128 >= 512;
     const int bm = big ? 128 : 64;
     const int bn = big ? 128 : 64;
     const int64_t blocks_n_pf = CeilDiv(N, bn);

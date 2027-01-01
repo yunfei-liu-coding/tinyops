@@ -66,8 +66,8 @@ __global__ void LinearW4A8Kernel(const int8_t* __restrict__ xq,
   constexpr int kAIter = kAWords / kThreads;            // 1 (BM=16) or 4 (BM=64)
   constexpr int kBIter = kBK / 8;                       // 4 words per 16-byte half-row
 
-  __shared__ __align__(16) uint32_t sA[BM * kStrideWords];
-  __shared__ __align__(16) uint32_t sB[kBN * kStrideWords];
+  __shared__ __align__(16) uint32_t sA[2][BM * kStrideWords];
+  __shared__ __align__(16) uint32_t sB[2][kBN * kStrideWords];
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -118,67 +118,77 @@ __global__ void LinearW4A8Kernel(const int8_t* __restrict__ xq,
   const int64_t r0 = row_base + group_id;
   const int64_t r1 = r0 + 8;
 
-  for (int64_t g = g_begin; g < g_end; ++g) {
-    const int64_t k_begin = g * G;
-    const int64_t k_end = k_begin + G;
-    for (int64_t k0 = k_begin; k0 < k_end; k0 += kBK) {
-      // ---- Load the int8 activation tile A (BM x 32 bytes) ----
-      uint32_t a_vals[kAIter];
-#pragma unroll
-      for (int it = 0; it < kAIter; ++it) {
-        const int idx = tid + it * kThreads;
-        const int ra = idx >> 3;
-        const int cw = idx & 7;
-        const int64_t gm = m0 + ra;
-        a_vals[it] =
-            gm < M ? *reinterpret_cast<const uint32_t*>(xq + gm * K + k0 + cw * 4) : 0u;
-      }
-#pragma unroll
-      for (int it = 0; it < kAIter; ++it) {
-        const int idx = tid + it * kThreads;
-        const int ra = idx >> 3;
-        const int cw = idx & 7;
-        sA[ra * kStrideWords + cw] = a_vals[it];
-      }
+  // Software-pipelined k-tile loop: tile t+1 is prefetched into registers
+  // (A activations + B packed weights) while tile t runs its mma, then stored
+  // into the other shared-memory buffer before the single __syncthreads per
+  // tile. ldmatrix.B is issued one n-tile ahead of its mma because the inline
+  // asm is volatile and cannot be rescheduled by the compiler.
+  const int64_t k_begin = g_begin * G;
+  const int64_t k_end = g_end * G;
+  const int64_t tiles = (k_end - k_begin) / kBK;
 
-      // ---- Unpack the AWQ int4 weight tile B (64 x 32) to int8 (q - zp) ----
-      if (b_valid) {
-        const int z0 = (w_qzeros[g * J + j] >> shift) & 0xF;
-        const int32_t* p = qweight + (k0 + kh * 16) * J + j;
-        int32_t qw[16];
-#pragma unroll
-        for (int k = 0; k < 16; ++k) {
-          qw[k] = p[k * J];
-        }
-#pragma unroll
-        for (int w = 0; w < kBIter; ++w) {
-          const uint32_t v0 = static_cast<uint32_t>(((qw[4 * w + 0] >> shift) & 0xF) - z0) & 0xFFu;
-          const uint32_t v1 = static_cast<uint32_t>(((qw[4 * w + 1] >> shift) & 0xF) - z0) & 0xFFu;
-          const uint32_t v2 = static_cast<uint32_t>(((qw[4 * w + 2] >> shift) & 0xF) - z0) & 0xFFu;
-          const uint32_t v3 = static_cast<uint32_t>(((qw[4 * w + 3] >> shift) & 0xF) - z0) & 0xFFu;
-          sB[r_b * kStrideWords + kh * kBIter + w] = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
-        }
-      } else {
-#pragma unroll
-        for (int w = 0; w < kBIter; ++w) {
-          sB[r_b * kStrideWords + kh * kBIter + w] = 0u;
-        }
-      }
-      __syncthreads();
+  uint32_t av[kAIter];
+  int32_t qw[16];
 
-      // ---- int8 mma.m16n8k32 over the 32-wide k tile ----
-      uint32_t a[4];
-      LdMatrixX4(a, &sA[row_a * kStrideWords + col_a]);
+  auto load_tile = [&](int64_t k0) {
 #pragma unroll
-      for (int nt = 0; nt < kNTiles; ++nt) {
-        uint32_t b[2];
-        LdMatrixX2(b, &sB[(row_b + nt * 8) * kStrideWords + col_b]);
-        MmaInt8::Run(iacc[nt], a, b);
-      }
-      __syncthreads();
+    for (int it = 0; it < kAIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int ra = idx >> 3;
+      const int cw = idx & 7;
+      const int64_t gm = m0 + ra;
+      av[it] = gm < M ? *reinterpret_cast<const uint32_t*>(xq + gm * K + k0 + cw * 4) : 0u;
     }
+    if (b_valid) {
+      const int32_t* p = qweight + (k0 + kh * 16) * J + j;
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        qw[k] = p[k * J];
+      }
+    }
+  };
 
-    // ---- Flush the group's int32 accumulator into fp32 ----
+  auto store_tile = [&](int64_t g, int buf) {
+#pragma unroll
+    for (int it = 0; it < kAIter; ++it) {
+      const int idx = tid + it * kThreads;
+      const int ra = idx >> 3;
+      const int cw = idx & 7;
+      sA[buf][ra * kStrideWords + cw] = av[it];
+    }
+    if (b_valid) {
+      const int z0 = (w_qzeros[g * J + j] >> shift) & 0xF;
+#pragma unroll
+      for (int w = 0; w < kBIter; ++w) {
+        const uint32_t v0 = static_cast<uint32_t>(((qw[4 * w + 0] >> shift) & 0xF) - z0) & 0xFFu;
+        const uint32_t v1 = static_cast<uint32_t>(((qw[4 * w + 1] >> shift) & 0xF) - z0) & 0xFFu;
+        const uint32_t v2 = static_cast<uint32_t>(((qw[4 * w + 2] >> shift) & 0xF) - z0) & 0xFFu;
+        const uint32_t v3 = static_cast<uint32_t>(((qw[4 * w + 3] >> shift) & 0xF) - z0) & 0xFFu;
+        sB[buf][r_b * kStrideWords + kh * kBIter + w] = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+      }
+    } else {
+#pragma unroll
+      for (int w = 0; w < kBIter; ++w) {
+        sB[buf][r_b * kStrideWords + kh * kBIter + w] = 0u;
+      }
+    }
+  };
+
+  auto mma_tile = [&](int buf) {
+    uint32_t a[4];
+    LdMatrixX4(a, &sA[buf][row_a * kStrideWords + col_a]);
+    uint32_t b[2][2];
+    LdMatrixX2(b[0], &sB[buf][row_b * kStrideWords + col_b]);
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      if (nt + 1 < kNTiles) {
+        LdMatrixX2(b[(nt + 1) & 1], &sB[buf][(row_b + (nt + 1) * 8) * kStrideWords + col_b]);
+      }
+      MmaInt8::Run(iacc[nt], a, b[nt & 1]);
+    }
+  };
+
+  auto flush_group = [&](int64_t g) {
     float xs0;
     float xs1;
     if (x_group) {
@@ -206,6 +216,29 @@ __global__ void LinearW4A8Kernel(const int8_t* __restrict__ xq,
         iacc[nt][i] = 0;
       }
     }
+  };
+
+  if (tiles > 0) {
+    int cur = 0;
+    int64_t k0 = k_begin;
+    load_tile(k0);
+    store_tile(k0 / G, 0);
+    __syncthreads();
+    for (int64_t t = 0; t + 1 < tiles; ++t) {
+      const int nxt = cur ^ 1;
+      const int64_t k_next = k_begin + (t + 1) * kBK;
+      load_tile(k_next);
+      mma_tile(cur);
+      if ((k0 + kBK) % G == 0) {
+        flush_group(k0 / G);
+      }
+      store_tile(k_next / G, nxt);
+      __syncthreads();
+      cur = nxt;
+      k0 = k_next;
+    }
+    mma_tile(cur);
+    flush_group(k0 / G);
   }
 
   // ---- Epilogue: add bias in fp32 and round once to out_t (or write fp32
