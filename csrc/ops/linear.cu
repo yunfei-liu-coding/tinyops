@@ -710,9 +710,9 @@ struct TensorOpGemm {
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
       cutlass::gemm::GemmShape<128, 128, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
       cutlass::gemm::GemmShape<16, 8, 16>, Epilogue, Swizzle, 3>;
-  // 4-warp 64x64 tile (warp 32x32): more warps per SM than Mid (2 warps) while
-  // exposing ~4x more CTAs than Large for small-grid shapes (e.g. patch_embed
-  // M=256, N=1152).
+  // 4-warp 64x64 tile (warp 32x32, 4 stages): more warps per SM than Mid
+  // (2 warps) while exposing ~4x more CTAs than Large for small-grid shapes
+  // (e.g. patch_embed M=256, N=1152 -> 72 CTAs).
   using Small64 = cutlass::gemm::device::Gemm<
       Element, LayoutA, Element, LayoutB, Element, LayoutC, float,
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
@@ -736,6 +736,16 @@ using GemmF32Small = cutlass::gemm::device::Gemm<
     cutlass::gemm::GemmShape<1, 1, 1>,
     cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2>;
+// 8-warp 64x64 SIMT tile (warp 16x32): doubles warps per SM over GemmF32Small
+// while keeping the 64x64 block tile, for small-grid fp32 shapes where CTA
+// count is fixed (e.g. patch_embed M=256, N=1152 -> 72 CTAs).
+using GemmF32Small8W = cutlass::gemm::device::Gemm<
+    float, cutlass::layout::RowMajor, float, cutlass::layout::ColumnMajor, float,
+    cutlass::layout::RowMajor, float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<64, 64, 8>, cutlass::gemm::GemmShape<16, 32, 8>,
+    cutlass::gemm::GemmShape<1, 1, 1>,
+    cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 3>;
 
 // Split-K config for fp32 small M (only reached for shapes the vectorized
 // SIMT tile cannot take, e.g. K % 4 != 0 or misaligned pointers): the K
@@ -834,11 +844,15 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
     // Small-M tiled kernels (cp.async shared-memory pipeline + fused bias).
     if (!done && K > 0) {
       if constexpr (std::is_same_v<scalar_t, float>) {
-        if (M <= 128) {
+        const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
+        if (M <= 128 ||
+            (M <= 256 && large_blocks * 2 < static_cast<int64_t>(sm_count))) {
           done = TryLaunchSmallMF32(x, w, bias, y, M, N, K, stream);
         }
       } else {
-        if (M <= 64) {
+        const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
+        if (M <= 64 ||
+            (M <= 256 && large_blocks * 2 < static_cast<int64_t>(sm_count))) {
           done = TryLaunchSmallMTC<scalar_t>(x, w, bias, y, M, N, K, stream);
         }
       }
@@ -872,8 +886,14 @@ void LaunchLinearCuda(const scalar_t* x, const scalar_t* w, const scalar_t* bias
           // 64x64 tile which exposes ~4x more parallelism.
           const int64_t large_blocks = ((M + 127) / 128) * ((N + 127) / 128);
           if (large_blocks * 2 < sm_count) {
-            used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small>(
-                x, w, y, M, N, K, beta, stream);
+            const int64_t small_blocks = ((M + 63) / 64) * ((N + 63) / 64);
+            if (small_blocks * 8 < static_cast<int64_t>(sm_count) * 16) {
+              used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small8W>(
+                  x, w, y, M, N, K, beta, stream);
+            } else {
+              used_cutlass = cutlass_impl::RunGemm<cutlass_impl::GemmF32Small>(
+                  x, w, y, M, N, K, beta, stream);
+            }
           } else {
             used_cutlass =
                 cutlass_impl::RunGemm<cutlass_impl::GemmF32Large>(x, w, y, M, N, K, beta, stream);
