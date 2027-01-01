@@ -1088,15 +1088,13 @@ __global__ void HcMixUpF32Kernel(const float* __restrict__ t, const float* __res
 // the gate matrix is never materialized. Requires L % 4 == 0 and 16B aligned
 // t / w_up.
 // ---------------------------------------------------------------------------
-template <int BM>
+template <int BM, int BN, int kStages>
 __global__ void HcMixUpF32FastKernel(const float* __restrict__ t, const float* __restrict__ w_up,
                                      const float* __restrict__ x, float* __restrict__ out,
                                      int64_t M, int64_t L, int64_t K, int64_t hs, int64_t hc,
                                      float inv_hc) {
-  constexpr int BN = 64;
   constexpr int BK = 32;
   constexpr int kThreads = 256;
-  constexpr int kStages = 4;
   constexpr int kStride = BK + 4;
   constexpr int kTM = BM / 16;
   constexpr int kMG = BM / kTM;      // 16
@@ -1198,8 +1196,8 @@ __global__ void HcMixUpF32FastKernel(const float* __restrict__ t, const float* _
     for (int64_t t = 0; t < k_tiles; ++t) {
       const int stage = static_cast<int>(t % kStages);
       const int64_t remaining = k_tiles - 1 - t;
-      if (remaining >= 2) {
-        HcMixCpAsyncWait<2>();
+      if (remaining >= kStages - 2) {
+        HcMixCpAsyncWait<kStages - 2>();
       } else if (remaining == 1) {
         HcMixCpAsyncWait<1>();
       } else {
@@ -1245,19 +1243,19 @@ __global__ void HcMixUpF32FastKernel(const float* __restrict__ t, const float* _
   }
 }
 
-template <int BM>
+template <int BM, int BN, int kStages>
 void LaunchHcMixUpF32Fast(const float* t, const float* w_up, const float* x, float* out, int64_t M,
                           int64_t L, int64_t K, int64_t hs, int64_t hc, float inv_hc,
                           cudaStream_t stream) {
-  constexpr int kSmemBytes = 4 * (BM + 64) * 36 * 4;
+  constexpr int kSmemBytes = kStages * (BM + BN) * 36 * 4;
   if constexpr (kSmemBytes > 48 * 1024) {
-    cudaFuncSetAttribute(HcMixUpF32FastKernel<BM>,
+    cudaFuncSetAttribute(HcMixUpF32FastKernel<BM, BN, kStages>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
   }
   const dim3 grid(static_cast<unsigned int>(CeilDiv(M, BM)),
-                  static_cast<unsigned int>(CeilDiv(hs, 64)));
-  HcMixUpF32FastKernel<BM><<<grid, 256, kSmemBytes, stream>>>(t, w_up, x, out, M, L, K, hs, hc,
-                                                              inv_hc);
+                  static_cast<unsigned int>(CeilDiv(hs, BN)));
+  HcMixUpF32FastKernel<BM, BN, kStages><<<grid, 256, kSmemBytes, stream>>>(
+      t, w_up, x, out, M, L, K, hs, hc, inv_hc);
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,9 +1557,11 @@ void LaunchHcMixF32Cuda(const float* x, const float* w_down, const float* w_up, 
                    static_cast<unsigned int>(CeilDiv(hs, 64)));
   if (bm2 >= 32 && (L & 3) == 0 && IsAligned16(t_buf) && IsAligned16(w_up)) {
     if (bm2 == 32) {
-      LaunchHcMixUpF32Fast<32>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc, stream);
+      LaunchHcMixUpF32Fast<32, 64, 4>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc, stream);
     } else {
-      LaunchHcMixUpF32Fast<64>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc, stream);
+      // Wide 64x128 tile (8 warps/SM, 4x8 register tile -> 1.5 B/FMA) for the
+      // compute-bound large batch shapes.
+      LaunchHcMixUpF32Fast<64, 128, 3>(t_buf, w_up, x, out, M, L, K, hs, hc, inv_hc, stream);
     }
     return;
   }
