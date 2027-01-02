@@ -119,7 +119,8 @@ void FusedQkCpu(const T* q_gate, const T* k, const T* q_weight, const T* k_weigh
                 const float* cos_sin_cache, const torch::Tensor& positions,
                 const torch::Tensor& axis_map_opt, bool has_axis_map, bool has_gate,
                 int64_t tokens, int64_t num_q_heads, int64_t num_kv_heads, int64_t head_dim,
-                int64_t rotary_dim, float eps, T* q_out, T* k_out, T* gate_out) {
+                int64_t rotary_dim, float eps, int64_t q_row_stride, int64_t k_row_stride,
+                T* q_out, T* k_out, T* gate_out) {
   const bool pos_i64 = positions.scalar_type() == at::kLong;
   const bool pos_2d = positions.dim() == 2;
   const int64_t num_axes = pos_2d ? positions.size(0) : 1;
@@ -140,7 +141,7 @@ void FusedQkCpu(const T* q_gate, const T* k, const T* q_weight, const T* k_weigh
       }
     }
     for (int64_t h = 0; h < num_q_heads; ++h) {
-      const T* x = q_gate + (t * num_q_heads + h) * q_stride;
+      const T* x = q_gate + t * q_row_stride + h * q_stride;
       T* o = q_out + (t * num_q_heads + h) * head_dim;
       // CPU sequential version: compute norm then rope.
       float ss = 0.0f;
@@ -178,7 +179,7 @@ void FusedQkCpu(const T* q_gate, const T* k, const T* q_weight, const T* k_weigh
       }
     }
     for (int64_t h = 0; h < num_kv_heads; ++h) {
-      const T* x = k + (t * num_kv_heads + h) * head_dim;
+      const T* x = k + t * k_row_stride + h * head_dim;
       T* o = k_out + (t * num_kv_heads + h) * head_dim;
       float ss = 0.0f;
       for (int64_t d = 0; d < head_dim; ++d) {
@@ -218,7 +219,8 @@ __global__ void FusedQkKernel(const T* __restrict__ q_gate, const T* __restrict_
                               int64_t num_axes, const void* __restrict__ axis_map, bool has_map,
                               bool map_i64, bool has_gate, int64_t tokens, int64_t num_q_heads,
                               int64_t num_kv_heads, int64_t head_dim, int64_t rotary_dim,
-                              float eps, T* __restrict__ q_out, T* __restrict__ k_out,
+                              float eps, int64_t q_row_stride, int64_t k_row_stride,
+                              T* __restrict__ q_out, T* __restrict__ k_out,
                               T* __restrict__ gate_out) {
   extern __shared__ unsigned char smem_raw[];
   const int64_t t = blockIdx.x;
@@ -241,26 +243,30 @@ __global__ void FusedQkKernel(const T* __restrict__ q_gate, const T* __restrict_
   const void* map_ptr = has_map ? axis_map : nullptr;
   const int64_t q_stride = (has_gate ? 2 : 1) * head_dim;
   const int64_t total_heads = num_q_heads + num_kv_heads;
-  for (int64_t idx = warp; idx < total_heads; idx += 4) {
-    if (idx < num_q_heads) {
-      const T* x = q_gate + (t * num_q_heads + idx) * q_stride;
-      T* o = q_out + (t * num_q_heads + idx) * head_dim;
-      NormRopeGemmaHead<T>(x, q_weight, cos_sin_cache, pos, map_ptr, map_i64, head_dim,
-                           rotary_dim, eps, o, my_row, lane, 32);
-      if (has_gate) {
-        const T* g = x + head_dim;
-        T* go = gate_out + (t * num_q_heads + idx) * head_dim;
-        for (int64_t d = lane; d < head_dim; d += 32) {
-          go[d] = g[d];
-        }
+  // One warp per head; grid.y splits the heads across blocks so small-token
+  // decode batches (tokens=1) still use multiple SMs.
+  const int64_t idx = static_cast<int64_t>(blockIdx.y) * 4 + warp;
+  if (idx >= total_heads) {
+    return;
+  }
+  if (idx < num_q_heads) {
+    const T* x = q_gate + t * q_row_stride + idx * q_stride;
+    T* o = q_out + (t * num_q_heads + idx) * head_dim;
+    NormRopeGemmaHead<T>(x, q_weight, cos_sin_cache, pos, map_ptr, map_i64, head_dim,
+                         rotary_dim, eps, o, my_row, lane, 32);
+    if (has_gate) {
+      const T* g = x + head_dim;
+      T* go = gate_out + (t * num_q_heads + idx) * head_dim;
+      for (int64_t d = lane; d < head_dim; d += 32) {
+        go[d] = g[d];
       }
-    } else {
-      const int64_t h = idx - num_q_heads;
-      const T* x = k + (t * num_kv_heads + h) * head_dim;
-      T* o = k_out + (t * num_kv_heads + h) * head_dim;
-      NormRopeGemmaHead<T>(x, k_weight, cos_sin_cache, pos, map_ptr, map_i64, head_dim,
-                           rotary_dim, eps, o, my_row, lane, 32);
     }
+  } else {
+    const int64_t h = idx - num_q_heads;
+    const T* x = k + t * k_row_stride + h * head_dim;
+    T* o = k_out + (t * num_kv_heads + h) * head_dim;
+    NormRopeGemmaHead<T>(x, k_weight, cos_sin_cache, pos, map_ptr, map_i64, head_dim,
+                         rotary_dim, eps, o, my_row, lane, 32);
   }
 }
 
@@ -1113,8 +1119,8 @@ std::vector<torch::Tensor> FusedQkGemmaRmsnormRopeGate(
   TORCH_CHECK(k.scalar_type() == q_gate.scalar_type() && q_weight.scalar_type() == q_gate.scalar_type() &&
                   k_weight.scalar_type() == q_gate.scalar_type(),
               "tinyops.", op, ": all inputs must share dtype");
-  TORCH_CHECK(q_gate.dim() == 2 && k.dim() == 2 && q_gate.is_contiguous() && k.is_contiguous(),
-              "tinyops.", op, ": q_gate and k must be contiguous 2-D");
+  TORCH_CHECK(q_gate.dim() == 2 && k.dim() == 2 && q_gate.stride(1) == 1 && k.stride(1) == 1,
+              "tinyops.", op, ": q_gate and k must be 2-D with contiguous last dim");
   TORCH_CHECK(q_weight.dim() == 1 && q_weight.is_contiguous() && k_weight.dim() == 1 &&
                   k_weight.is_contiguous() && q_weight.numel() == head_dim &&
                   k_weight.numel() == head_dim,
@@ -1171,8 +1177,10 @@ std::vector<torch::Tensor> FusedQkGemmaRmsnormRopeGate(
   if (q_gate.is_cuda()) {
     const c10::cuda::CUDAGuard guard(device);
     const size_t smem = 4 * static_cast<size_t>(head_dim) * q_gate.element_size();
+    const dim3 grid(static_cast<unsigned int>(tokens),
+                    static_cast<unsigned int>((num_q_heads + num_kv_heads + 3) / 4));
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, q_gate.scalar_type(), "fused_qk_gemma_rmsnorm_rope_gate", [&] {
-      FusedQkKernel<scalar_t><<<static_cast<unsigned int>(tokens), 128, smem,
+      FusedQkKernel<scalar_t><<<grid, 128, smem,
                                 at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const scalar_t*>(q_gate.data_ptr()),
           reinterpret_cast<const scalar_t*>(k.data_ptr()),
@@ -1181,7 +1189,7 @@ std::vector<torch::Tensor> FusedQkGemmaRmsnormRopeGate(
           positions.data_ptr(), pos_i64, pos_stride, num_axes,
           has_map ? map_tensor.data_ptr() : nullptr, has_map,
           has_map && map_tensor.scalar_type() == at::kLong, has_gate, tokens, num_q_heads,
-          num_kv_heads, head_dim, rotary_dim, eps_f,
+          num_kv_heads, head_dim, rotary_dim, eps_f, q_gate.stride(0), k.stride(0),
           reinterpret_cast<scalar_t*>(q_out.data_ptr()),
           reinterpret_cast<scalar_t*>(k_out.data_ptr()),
           has_gate ? reinterpret_cast<scalar_t*>(gate_out.data_ptr()) : nullptr);
@@ -1195,7 +1203,8 @@ std::vector<torch::Tensor> FusedQkGemmaRmsnormRopeGate(
           reinterpret_cast<const scalar_t*>(q_weight.data_ptr()),
           reinterpret_cast<const scalar_t*>(k_weight.data_ptr()), cos_sin_cache.data_ptr<float>(),
           positions, map_tensor, has_map, has_gate, tokens, num_q_heads, num_kv_heads, head_dim,
-          rotary_dim, eps_f, reinterpret_cast<scalar_t*>(q_out.data_ptr()),
+          rotary_dim, eps_f, q_gate.stride(0), k.stride(0),
+          reinterpret_cast<scalar_t*>(q_out.data_ptr()),
           reinterpret_cast<scalar_t*>(k_out.data_ptr()),
           has_gate ? reinterpret_cast<scalar_t*>(gate_out.data_ptr()) : nullptr);
     });

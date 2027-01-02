@@ -100,6 +100,29 @@ def test_fused_qk_gemma_rmsnorm_rope_gate(device, dtype, has_gate, mrope):
         assert gate_out is None
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+def test_fused_qk_gemma_rmsnorm_rope_gate_strided(device, dtype):
+    """Merged-qkv slices (non-contiguous rows) must match contiguous inputs."""
+    torch.manual_seed(7)
+    tokens, nq, nk, dim, rot, cap = 3, 4, 2, 32, 16, 32
+    qkv = torch.randn(tokens, (2 * nq + 2 * nk) * dim, device=device, dtype=dtype)
+    q_gate = qkv[:, : 2 * nq * dim]
+    k = qkv[:, 2 * nq * dim : (2 * nq + nk) * dim]
+    qw = torch.randn(dim, device=device, dtype=dtype)
+    kw = torch.randn(dim, device=device, dtype=dtype)
+    cs = torch.randn(cap, rot, device=device)
+    positions = torch.randint(0, 12, (tokens,), device=device, dtype=torch.int64)
+    out = tinyops.fused_qk_gemma_rmsnorm_rope_gate(
+        q_gate, k, qw, kw, cs, positions, 1e-6, nq, nk, dim, rot, True
+    )
+    ref = tinyops.fused_qk_gemma_rmsnorm_rope_gate(
+        q_gate.contiguous(), k.contiguous(), qw, kw, cs, positions, 1e-6, nq, nk, dim, rot, True
+    )
+    for a, b in zip(out, ref):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
 def _ref_grouped_gemma(x, w, group_size, eps):
     dtype = x.dtype
     xf = x.float()

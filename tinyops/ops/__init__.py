@@ -25,6 +25,8 @@ from .embedding import embedding
 from .flow_update import flow_update
 from .fp8 import (
     fp8_scaled_mm,
+    fp8_scaled_mm_quant,
+    fp8_scaled_mm_quant_silu_mul,
     mxfp8_dequantize,
     mxfp8_group_quant,
     per_token_group_quant_fp8,
@@ -177,6 +179,8 @@ __all__ = [
     "embedding",
     "flow_update",
     "fp8_scaled_mm",
+    "fp8_scaled_mm_quant",
+    "fp8_scaled_mm_quant_silu_mul",
     "mxfp8_dequantize",
     "mxfp8_group_quant",
     "per_token_group_quant_fp8",

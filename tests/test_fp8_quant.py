@@ -48,6 +48,23 @@ def test_per_token_group_quant_fp8(device, dtype, group_size, ue8m0):
     torch.testing.assert_close(q.float(), ref_q.float(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("device", ["cpu"] + [f"cuda:{i}" for i in range(torch.cuda.device_count())])
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("group_size", [512, 1024])
+@pytest.mark.parametrize("ue8m0", [False, True])
+def test_per_token_group_quant_fp8_large_group(device, dtype, group_size, ue8m0):
+    """group_size >= 512 uses the block-per-group CUDA kernel."""
+    torch.manual_seed(3)
+    x = (torch.randn(3, 1024, device=device) * 2.0).to(dtype)
+    x[1, :] = 0.0
+    q, scale = tinyops.per_token_group_quant_fp8(x, group_size, 1e-10, ue8m0)
+    # Compute the reference on CPU: torch.ldexp on a non-current CUDA device can
+    # fault with cudaErrorIllegalAddress in some PyTorch builds.
+    ref_q, ref_scale = _ref_group_fp8(x.cpu(), group_size, 1e-10, ue8m0)
+    torch.testing.assert_close(scale.cpu(), ref_scale, rtol=1e-6, atol=0)
+    torch.testing.assert_close(q.float().cpu(), ref_q.float(), rtol=0, atol=0)
+
+
 def _ref_scaled_mm(x_q, x_scale, w_q, w_scale, bias, out_dtype):
     m, n = x_q.shape[0], w_q.shape[0]
     acc = x_q.float() @ w_q.float().T
@@ -82,6 +99,80 @@ def test_fp8_scaled_mm(device, out_dtype, scale_mode, has_bias):
     # Default out_dtype is bfloat16.
     out_bf = tinyops.fp8_scaled_mm(x_q, x_scale, w_q, w_scale, bias)
     assert out_bf.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("device", ["cpu"] + [f"cuda:{i}" for i in range(torch.cuda.device_count())])
+@pytest.mark.parametrize("out_dtype", DTYPES, ids=str)
+@pytest.mark.parametrize("shape", [(1, 128, 128), (5, 200, 256), (17, 64, 384), (33, 128, 512)])
+def test_fp8_scaled_mm_large_k(device, out_dtype, shape):
+    """K % 128 == 0 shapes; on SM89+/SM120 CUDA this exercises the mma.sync path."""
+    torch.manual_seed(2)
+    m, n, k = shape
+    x = torch.randn(m, k, device=device) * 2.0
+    w = torch.randn(n, k, device=device) * 2.0
+    x_q, x_scale = tinyops.per_token_group_quant_fp8(x, group_size=k)
+    w_q, w_scale = tinyops.per_token_group_quant_fp8(w, group_size=k)
+    x_scale = x_scale.reshape(-1).contiguous()
+    w_scale = w_scale.reshape(-1).contiguous()
+    bias = torch.randn(n, device=device).to(out_dtype)
+    out = tinyops.fp8_scaled_mm(x_q, x_scale, w_q, w_scale, bias, out_dtype)
+    ref = _ref_scaled_mm(x_q, x_scale, w_q, w_scale, bias, out_dtype)
+    torch.testing.assert_close(out, ref, **OUT_TOL[out_dtype])
+
+
+@pytest.mark.parametrize("device", ["cpu"] + [f"cuda:{i}" for i in range(torch.cuda.device_count())])
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 128, 256), (3, 64, 512), (5, 128, 768), (16, 64, 256), (17, 64, 256), (2, 64, 128)],
+)
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_fp8_scaled_mm_quant(device, dtype, shape, has_bias):
+    """Fused quant+GEMM on SM89+/SM120 decode shapes, fallback otherwise."""
+    torch.manual_seed(5)
+    m, n, k = shape
+    x = (torch.randn(m, k, device=device) * 2.0).to(dtype)
+    w = torch.randn(n, k, device=device) * 2.0
+    w_q, w_scale = tinyops.per_token_group_quant_fp8(w, group_size=k)
+    w_scale = w_scale.reshape(-1).contiguous()
+    bias = torch.randn(n, device=device).to(dtype) if has_bias else None
+    out = tinyops.fp8_scaled_mm_quant(x, w_q, w_scale, bias, out_dtype=dtype)
+    # Reference via the separate quant + mm pair (bitwise identical to fused).
+    x_q, x_scale = tinyops.per_token_group_quant_fp8(x, group_size=k)
+    ref = tinyops.fp8_scaled_mm(x_q, x_scale.reshape(-1), w_q, w_scale, bias, out_dtype=dtype)
+    assert out.shape == (m, n) and out.dtype == dtype
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    out_bf = tinyops.fp8_scaled_mm_quant(x, w_q, w_scale, bias)
+    assert out_bf.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("device", ["cpu"] + [f"cuda:{i}" for i in range(torch.cuda.device_count())])
+@pytest.mark.parametrize("dtype", DTYPES, ids=str)
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 128, 256), (3, 64, 512), (5, 128, 768), (16, 64, 256), (17, 64, 256), (2, 64, 128)],
+)
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_fp8_scaled_mm_quant_silu_mul(device, dtype, shape, has_bias):
+    """Fused gate_up GEMM + SwiGLU matches fp8_scaled_mm_quant + gated_activation."""
+    torch.manual_seed(6)
+    m, n, k = shape
+    x = (torch.randn(m, k, device=device) * 0.5).to(dtype)
+    w = torch.randn(2 * n, k, device=device) * 0.5
+    w_q, w_scale = tinyops.per_token_group_quant_fp8(w, group_size=k)
+    w_scale = w_scale.reshape(-1).contiguous()
+    bias = (torch.randn(2 * n, device=device) * 0.5).to(dtype) if has_bias else None
+    out = tinyops.fp8_scaled_mm_quant_silu_mul(x, w_q, w_scale, bias, out_dtype=dtype)
+    ref = tinyops.gated_activation(
+        tinyops.fp8_scaled_mm_quant(x, w_q, w_scale, bias, out_dtype=dtype), "silu"
+    )
+    assert out.shape == (m, n) and out.dtype == dtype
+    if dtype == torch.float32:
+        torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
+    else:
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    out_bf = tinyops.fp8_scaled_mm_quant_silu_mul(x, w_q, w_scale, bias)
+    assert out_bf.dtype == torch.bfloat16 and out_bf.shape == (m, n)
 
 
 def _ref_mxfp8_quant(x):
@@ -133,6 +224,14 @@ def test_fp8_validation():
         tinyops.fp8_scaled_mm(q, torch.ones(2), w, torch.ones(4), torch.ones(3))
     with pytest.raises(RuntimeError, match="tinyops.fp8_scaled_mm"):
         tinyops.fp8_scaled_mm(q.float(), torch.ones(2), w, torch.ones(4))
+    with pytest.raises(RuntimeError, match="tinyops.fp8_scaled_mm_quant"):
+        tinyops.fp8_scaled_mm_quant(x, w, torch.ones(3))
+    with pytest.raises(RuntimeError, match="tinyops.fp8_scaled_mm_quant"):
+        tinyops.fp8_scaled_mm_quant(x.to(torch.float8_e4m3fn), w, torch.ones(4))
+    with pytest.raises(RuntimeError, match="tinyops.fp8_scaled_mm_quant_silu_mul"):
+        tinyops.fp8_scaled_mm_quant_silu_mul(x, w[:3], torch.ones(3))
+    with pytest.raises(RuntimeError, match="tinyops.fp8_scaled_mm_quant_silu_mul"):
+        tinyops.fp8_scaled_mm_quant_silu_mul(x, w, torch.ones(2))
     with pytest.raises(RuntimeError, match="tinyops.mxfp8_group_quant"):
         tinyops.mxfp8_group_quant(torch.randn(2, 48))
     with pytest.raises(RuntimeError, match="tinyops.mxfp8_dequantize"):

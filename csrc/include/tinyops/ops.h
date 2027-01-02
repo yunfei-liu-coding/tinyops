@@ -1593,6 +1593,35 @@ torch::Tensor Fp8ScaledMm(const torch::Tensor& x_q, const torch::Tensor& x_scale
                           const std::optional<at::ScalarType>& out_dtype);
 
 /*!
+ * \brief Fused per-token FP8 quantization + scaled GEMM:
+ *   (x_q, x_scale) = per_token_group_quant_fp8(x, K)
+ *   y = (x_q @ w_q^T) * x_scale * w_scale + bias
+ * x: (M, K) float32/float16/bfloat16; w_q: (N, K) float8_e4m3fn; w_scale:
+ * scalar or per-column (N,) fp32. On SM89+/SM120 CUDA with M <= 16 and
+ * K % 256 == 0 the quantization is fused into the mma.sync GEMM kernel
+ * (per-row amax + inline A-fragment quantization); otherwise falls back to
+ * PerTokenGroupQuantFp8 + Fp8ScaledMm. Output dtype defaults to bfloat16.
+ */
+torch::Tensor Fp8ScaledMmQuant(const torch::Tensor& x, const torch::Tensor& w_q,
+                               const torch::Tensor& w_scale,
+                               const std::optional<torch::Tensor>& bias,
+                               const std::optional<at::ScalarType>& out_dtype);
+
+/*!
+ * \brief Fused quantized gate_up GEMM + SwiGLU epilogue.
+ * w_q: (2N, K) float8_e4m3fn holding merged [gate (N rows); up (N rows)];
+ * w_scale/bias: scalar or (2N,). Returns (M, N) where
+ *   y = silu(round(gate)) * round(up)
+ * with the same rounding boundaries as fp8_scaled_mm_quant + gated_activation.
+ * Native fused kernel on SM89+/SM120 CUDA for M <= 16, K % 256 == 0;
+ * otherwise falls back to fp8_scaled_mm_quant + gated_activation.
+ */
+torch::Tensor Fp8ScaledMmQuantSiluMul(const torch::Tensor& x, const torch::Tensor& w_q,
+                                      const torch::Tensor& w_scale,
+                                      const std::optional<torch::Tensor>& bias,
+                                      const std::optional<at::ScalarType>& out_dtype);
+
+/*!
  * \brief MXFP8 group quantization (OCP 1x32 block, E8M0 scale):
  * per 32-element block along the last dim: amax = max|x|;
  * scale = 2^ceil(log2(max(amax, 2^-126) / 448)) stored as biased E8M0 uint8

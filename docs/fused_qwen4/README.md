@@ -46,7 +46,7 @@ ids = tinyops.fused_sampler(
 
 | 参数 | 说明 |
 |---|---|
-| `q_gate` / `k` / `q_weight` / `k_weight` | 连续张量，CPU/CUDA，f32/f16/bf16（权重 dtype 同输入） |
+| `q_gate` / `k` / `q_weight` / `k_weight` | CPU/CUDA，f32/f16/bf16（权重 dtype 同输入）；`q_gate` / `k` 为 2-D 且最后一维连续，可传入 merged qkv 的列切片（允许任意行 stride） |
 | `cos_sin_cache` / `positions` / `mrope_axis_map` | 同 `qsa_index_*`：fp32 `(cap, rot)`、int32/int64、`(rot/2,)` int32/int64 |
 | `q/k/v` / `cos/sin` | 3-D `(T, H, D)` 与 fp32 `(T, R)` 或 `(T, 1, R)`，`R` 为偶数且 `<= D` |
 | `k_cache` / `v_cache` | 连续 `(num_blocks, Hk, block_size, D)`，f32/f16/bf16/fp8_e4m3fn |
@@ -58,7 +58,7 @@ ids = tinyops.fused_sampler(
 
 ## 设计思路
 
-- **`fused_qk_gemma_rmsnorm_rope_gate` CUDA**：grid = tokens，4 warps；每个 warp 依次处理 query head（可选同时拷出 gate）与 KV head；warp shuffle 归约平方和，GemmaNorm 结果缓存 shared 后做部分 RoPE（逐轴 cos/sin 按 `EagerRound` 舍入）；与 `qsa_indexer` 共享相同的舍入语义。
+- **`fused_qk_gemma_rmsnorm_rope_gate` CUDA**：grid = `(tokens, ceil((nq + nk) / 4))`，4 warps/block，每个 warp 处理一个 head（query 或 KV，query 可选同时拷出 gate），因此 decode 单 token 也能把 head 分散到多个 SM；warp shuffle 归约平方和，GemmaNorm 结果缓存 shared 后做部分 RoPE（逐轴 cos/sin 按 `EagerRound` 舍入）；与 `qsa_indexer` 共享相同的舍入语义。输入支持任意行 stride（如直接传 merged qkv 的列切片，省去拷贝）。
 - **`fused_hc_mix`**：直接复用 `GroupedGemmaRmsNorm` 与 `HcMix` 两个实现（无额外中间 kernel 修改），返回 normed 便于调用方复用；因此数值与分步调用逐位一致。
 - **`rope_norm_store_kv`**：每 token 一个 block 处理 q/k/v 的所有 head；按 policy 组合 RoPE 与 RMSNorm（阶段间舍入回输入 dtype），q/k 输出与 cache 写入使用同一份计算结果（k_out 即写入前的 k 值）；cache 写入支持 fp32/fp16/bf16/fp8 与 scale 乘法，fp8 通过 `c10::Float8_e4m3fn` 转换（不依赖原生指令）。
 - **`fused_qkvzba_split_reshape_cat`**：纯索引重排拷贝 kernel（CPU/CUDA 相同索引公式），与 sglang 交错 checkpoint 布局逐元素一致。
@@ -67,9 +67,9 @@ ids = tinyops.fused_sampler(
 
 ## 测试
 
-[tests/test_fused_qwen4.py](../../tests/test_fused_qwen4.py) 共 110 个用例：
+[tests/test_fused_qwen4.py](../../tests/test_fused_qwen4.py) 共 116 个用例：
 
-- `fused_qk_gemma_rmsnorm_rope_gate`：3 dtype × CPU/CUDA × `has_gate ∈ {True, False}` × 1-D/2-D M-RoPE（含 `axis_map`），与 torch 参考对比（f32 1e-4 / f16 3e-3 / bf16 2e-2），gate 逐位相等；
+- `fused_qk_gemma_rmsnorm_rope_gate`：3 dtype × CPU/CUDA × `has_gate ∈ {True, False}` × 1-D/2-D M-RoPE（含 `axis_map`），与 torch 参考对比（f32 1e-4 / f16 3e-3 / bf16 2e-2），gate 逐位相等；另有 merged qkv 非连续行切片输入与连续输入逐位一致；
 - `fused_hc_mix`：3 dtype × 2 组 shape，与 torch 参考对比，并与 `grouped_gemma_rmsnorm` + `hc_mix` 分步结果逐位相等；
 - `rope_norm_store_kv`：3 dtype × 3 种 policy × 3 种 cache dtype（f32/bf16/fp8），校验 q_out/k_out 与 cache 写入（scale 与 fp8 转换逐位精确）；
 - `fused_qkvzba_split_reshape_cat`：3 dtype × CPU/CUDA，逐位精确；

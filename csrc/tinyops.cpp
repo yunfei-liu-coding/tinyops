@@ -355,6 +355,10 @@ TORCH_LIBRARY(tinyops, m) {
         "bool scale_ue8m0=False) -> (Tensor, Tensor)");
   m.def("fp8_scaled_mm(Tensor x_q, Tensor x_scale, Tensor w_q, Tensor w_scale, "
         "Tensor? bias=None, ScalarType? out_dtype=None) -> Tensor");
+  m.def("fp8_scaled_mm_quant(Tensor x, Tensor w_q, Tensor w_scale, "
+        "Tensor? bias=None, ScalarType? out_dtype=None) -> Tensor");
+  m.def("fp8_scaled_mm_quant_silu_mul(Tensor x, Tensor w_q, Tensor w_scale, "
+        "Tensor? bias=None, ScalarType? out_dtype=None) -> Tensor");
   m.def("mxfp8_group_quant(Tensor x) -> (Tensor, Tensor)");
   m.def("mxfp8_dequantize(Tensor q, Tensor scale, ScalarType? out_dtype=None) -> Tensor");
   // Qwen4 fused operators
@@ -518,6 +522,8 @@ TORCH_LIBRARY_IMPL(tinyops, CPU, m) {
   m.impl("dequant_compressed_kv_fp4", &tinyops::DequantCompressedKvFp4);
   m.impl("per_token_group_quant_fp8", &tinyops::PerTokenGroupQuantFp8);
   m.impl("fp8_scaled_mm", &tinyops::Fp8ScaledMm);
+  m.impl("fp8_scaled_mm_quant", &tinyops::Fp8ScaledMmQuant);
+  m.impl("fp8_scaled_mm_quant_silu_mul", &tinyops::Fp8ScaledMmQuantSiluMul);
   m.impl("mxfp8_group_quant", &tinyops::Mxfp8GroupQuant);
   m.impl("mxfp8_dequantize", &tinyops::Mxfp8Dequantize);
   m.impl("fused_qk_gemma_rmsnorm_rope_gate", &tinyops::FusedQkGemmaRmsnormRopeGate);
@@ -668,6 +674,8 @@ TORCH_LIBRARY_IMPL(tinyops, CUDA, m) {
   m.impl("dequant_compressed_kv_fp4", &tinyops::DequantCompressedKvFp4);
   m.impl("per_token_group_quant_fp8", &tinyops::PerTokenGroupQuantFp8);
   m.impl("fp8_scaled_mm", &tinyops::Fp8ScaledMm);
+  m.impl("fp8_scaled_mm_quant", &tinyops::Fp8ScaledMmQuant);
+  m.impl("fp8_scaled_mm_quant_silu_mul", &tinyops::Fp8ScaledMmQuantSiluMul);
   m.impl("mxfp8_group_quant", &tinyops::Mxfp8GroupQuant);
   m.impl("mxfp8_dequantize", &tinyops::Mxfp8Dequantize);
   m.impl("fused_qk_gemma_rmsnorm_rope_gate", &tinyops::FusedQkGemmaRmsnormRopeGate);

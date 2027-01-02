@@ -47,16 +47,75 @@ def fp8_scaled_mm(
     """Scaled FP8 GEMM: ``y = (x_q @ w_q.T) * x_scale * w_scale + bias``.
 
     ``x_q`` is ``(M, K)`` and ``w_q`` is ``(N, K)`` float8_e4m3fn; scales are
-    fp32 scalar or per-row ``(M,)`` / per-column ``(N,)``. Implemented with a
-    software dequantizing fallback (fp32 accumulation) so it runs on any CUDA
-    architecture; native FP8 Tensor Cores require SM90+. ``out_dtype`` defaults
-    to ``torch.bfloat16``.
+    fp32 scalar or per-row ``(M,)`` / per-column ``(N,)``. On SM89+/SM120 CUDA
+    with ``K % 128 == 0`` this uses native FP8 Tensor Core ``mma.sync``; other
+    cases fall back to a software dequantizing kernel (fp32 accumulation) so it
+    runs on any CUDA architecture. ``out_dtype`` defaults to ``torch.bfloat16``.
     """
     return call_with_stream(
         stream,
         _ext.get_namespace().fp8_scaled_mm,
         x_q,
         x_scale,
+        w_q,
+        w_scale,
+        bias,
+        out_dtype,
+    )
+
+
+def fp8_scaled_mm_quant(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> torch.Tensor:
+    """Fused per-token FP8 quantization + scaled GEMM.
+
+    ``x`` is ``(M, K)`` float32/float16/bfloat16; ``w_q`` is ``(N, K)``
+    float8_e4m3fn and ``w_scale`` fp32 scalar or per-column ``(N,)``.
+    Equivalent to ``fp8_scaled_mm(per_token_group_quant_fp8(x, K), ...)``.
+    On SM89+/SM120 CUDA with ``M <= 16`` and ``K % 256 == 0`` quantization is
+    fused into the mma.sync GEMM kernel; otherwise falls back to the separate
+    quantize + GEMM pair. ``out_dtype`` defaults to ``torch.bfloat16``.
+    """
+    return call_with_stream(
+        stream,
+        _ext.get_namespace().fp8_scaled_mm_quant,
+        x,
+        w_q,
+        w_scale,
+        bias,
+        out_dtype,
+    )
+
+
+def fp8_scaled_mm_quant_silu_mul(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    *,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> torch.Tensor:
+    """Fused per-token FP8 quant + gate_up GEMM + SwiGLU epilogue.
+
+    ``w_q`` is ``(2N, K)`` float8_e4m3fn holding the merged ``[gate; up]``
+    weight (``N`` gate rows followed by ``N`` up rows); ``w_scale`` / ``bias``
+    are scalar or per-column ``(2N,)``. Returns ``(M, N)`` equal to
+    ``gated_activation(fp8_scaled_mm_quant(x, w_q, ...), "silu")``.
+    On SM89+/SM120 CUDA with ``M <= 16`` and ``K % 256 == 0`` both GEMM halves
+    and the SwiGLU epilogue run in one kernel; otherwise falls back to the
+    separate GEMM + activation pair. ``out_dtype`` defaults to bfloat16.
+    """
+    return call_with_stream(
+        stream,
+        _ext.get_namespace().fp8_scaled_mm_quant_silu_mul,
+        x,
         w_q,
         w_scale,
         bias,
